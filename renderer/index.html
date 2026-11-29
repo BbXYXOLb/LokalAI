@@ -27,6 +27,17 @@
         </div>
       </div>
       <div id="chat-meta" class="muted"></div>
+      <div id="agent-ctrl" hidden>
+        <button id="btn-continue" class="mini">Продолжить выполнение</button>
+        <span class="muted">Лимит шагов агента:</span>
+        <select id="agent-limits">
+          <option value="10">10</option>
+          <option value="25" selected>25</option>
+          <option value="50">50</option>
+          <option value="100">100</option>
+          <option value="200">200</option>
+        </select>
+      </div>
     </section>
     <aside id="dash-panel">
       <h2>Движок</h2>

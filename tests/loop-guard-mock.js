@@ -56,7 +56,42 @@ const r2 = g.check({ tool: 'terminal.run', args: { cmd: 'ls' } }, 'total 0');
 ok(r1.reason === 'repeated-result' || r2.reason === 'repeated-result', 'повторный результат обнаружен');
 ok(r2.ok === true, 'repeated-result — мягкий сигнал (цикл может продолжить)');
 
-// 7) reset
+// 7) action-cycle: чередование A-B-A-B с неизменным результатом → жёсткий стоп
+g = guard.createLoopGuard({ maxSameActionRepeats: 10, maxLoops: 100 });
+g.check({ tool: 'a', args: {} }, 'R');
+g.check({ tool: 'b', args: {} }, 'R');
+g.check({ tool: 'a', args: {} }, 'R');
+const cyc2 = g.check({ tool: 'b', args: {} }, 'R');
+ok(cyc2.ok === false && cyc2.reason === 'action-cycle', 'A-B-A-B (результат неизмен) -> action-cycle');
+ok(cyc2.period === 2, 'action-cycle: период 2');
+
+// 8) постоянная серия — не цикл (повтором управляет noProgress)
+g = guard.createLoopGuard({ maxSameActionRepeats: 10, maxLoops: 100 });
+let constIsCycle = false;
+for (let i = 0; i < 6; i++) {
+  const v = g.check({ tool: 'a', args: {} }, 'R');
+  if (v.reason === 'action-cycle') constIsCycle = true;
+}
+ok(!constIsCycle, 'постоянная серия не считается циклом');
+
+// 9) период 3: A-B-C-A-B-C
+g = guard.createLoopGuard({ maxSameActionRepeats: 10, maxLoops: 100 });
+let cyc3 = null;
+for (let i = 0; i < 6; i++) {
+  cyc3 = g.check({ tool: 'abc' + (i % 3), args: {} }, 'R');
+}
+ok(cyc3.ok === false && cyc3.reason === 'action-cycle' && cyc3.period === 3, 'A-B-C-A-B-C -> action-cycle, период 3');
+
+// 10) чередование, но результат каждый раз меняется — прогресс, не цикл
+g = guard.createLoopGuard({ maxSameActionRepeats: 10, maxLoops: 100 });
+let progIsCycle = false;
+for (let i = 0; i < 6; i++) {
+  const v = g.check({ tool: i % 2 ? 'a' : 'b', args: {} }, 'R' + i);
+  if (v.reason === 'action-cycle') progIsCycle = true;
+}
+ok(!progIsCycle, 'чередование с меняющимся результатом не считается циклом');
+
+// 11) reset
 g.reset();
 const z = g.check({ tool: 't', args: {} });
 ok(z.ok && z.step === 1, 'reset обнуляет счётчики');

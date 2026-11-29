@@ -9,6 +9,8 @@ const INVOKE_CHANNELS = [
   'engine:stop',
   'chat:send',
   'emergency:stop',
+  'agent:continue',
+  'agent:limits',
   'app:quit',
   'win:minimize',
   'win:close',

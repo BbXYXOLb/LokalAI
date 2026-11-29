@@ -28,6 +28,8 @@ function createChatTurnManager(opts) {
       usage: t.usage,
       timing: t.timing,
       error: t.error,
+      resumable: t.resumable || false,
+      resumed: t.resumed || null,
       startedAt: t.startedAt,
       finishedAt: t.finishedAt,
     };
@@ -74,6 +76,9 @@ function createChatTurnManager(opts) {
       if (result && result.usage) active.usage = result.usage;
       if (result && result.timing) active.timing = result.timing;
       if (result && result.aborted) active.error = 'stopped';
+      // Агент исчерпал лимит шагов (reason=max-steps): UI предложит
+      // «Продолжить выполнение» (continue_()).
+      if (result && result.resumable) active.resumable = true;
       return true;
     },
     // Terminal: user pressed Stop / emergency stop. Idempotent.
@@ -85,11 +90,39 @@ function createChatTurnManager(opts) {
       return true;
     },
     // Terminal: network / server error. Idempotent.
-    fail(message) {
+    // result (необязательно): если result.resumable === true (агент —
+    // максимум шагов), ход помечается как продолжаемый.
+    fail(message, result) {
       if (!active) return false;
       active.phase = 'error';
       active.finishedAt = Date.now();
       active.error = message || 'error';
+      if (result && result.resumable) active.resumable = true;
+      return true;
+    },
+    // Повторный ход после «максимум шагов агента» (result.resumable ===
+    // true). Запускает новый ход, помеченный resumed (id предыдущего), —
+    // UI не создаёт новое сообщение пользователя. Пока ход активен или
+    // предыдущий ход не resumable — no-op (возврат false). Каждый ход
+    // продолжается не более одного раза.
+    continue_() {
+      if (active) return false;
+      const prev = history[history.length - 1];
+      if (!prev || !prev.resumable) return false;
+      prev.resumable = false;
+      active = {
+        id: newId(),
+        phase: 'reasoning',
+        user: prev.user,
+        reasoning: '',
+        assistant: '',
+        usage: null,
+        timing: null,
+        error: null,
+        startedAt: Date.now(),
+        finishedAt: null,
+        resumed: prev.id,
+      };
       return true;
     },
     // Common finalizer: moves the turn to history, resets the manager.

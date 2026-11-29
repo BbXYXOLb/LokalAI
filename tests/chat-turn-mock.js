@@ -118,6 +118,45 @@ function testTurnMachine() {
     mgr2.finalize();
   }
   ok(mgr2.history().length === 3, 'история обрезается до maxTurns');
+
+  // 8) resumable: «максимум шагов агента» -> continue_()
+  const mgr3 = createChatTurnManager();
+  mgr3.start('задача');
+  mgr3.assistantDelta('частичный прогресс');
+  ok(mgr3.fail('максимум шагов агента', { resumable: true }) === true, 'fail с resumable принят');
+  const f8 = mgr3.finalize();
+  ok(f8.resumable === true, 'в finalize виден resumable');
+  ok(mgr3.continue_() === true, 'continue_ стартовал повторный ход');
+  ok(mgr3.isActive() === true, 'повторный ход активен');
+  const cont = mgr3.activeTurn();
+  ok(cont.resumed != null && cont.user === 'задача', 'повторный ход помечен resumed, пользователь не повторяется');
+  ok(mgr3.continue_() === false, 'continue_ во время активного хода — no-op');
+  mgr3.assistantDelta('продолжил');
+  mgr3.done({ usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
+  const f9 = mgr3.finalize();
+  ok(f9.phase === 'done' && f9.assistant === 'продолжил', 'повторный ход завершился');
+  ok(f9.resumable === false, 'повторный ход сам не resumable');
+  ok(mgr3.continue_() === false, 'continue_ после завершения повторного хода — no-op');
+
+  // 9) resumable через done() + каждый ход продолжается один раз
+  const mgr4 = createChatTurnManager();
+  mgr4.start('x');
+  mgr4.done({ ok: false, resumable: true });
+  mgr4.finalize();
+  ok(mgr4.continue_() === true, 'continue_ после done(resumable) работает');
+  const st4 = mgr4._state();
+  ok(st4.history[st4.history.length - 1].resumable === false, 'предыдущий ход больше не resumable (один раз)');
+  mgr4.fail('стоп');
+  mgr4.finalize();
+  ok(mgr4.continue_() === false, 'повторное continue_ того же хода — no-op');
+
+  // 10) fail без result -> не resumable
+  const mgr5 = createChatTurnManager();
+  mgr5.start('y');
+  mgr5.fail('обычная ошибка');
+  const f10 = mgr5.finalize();
+  ok(f10.resumable === false, 'fail без result: resumable = false');
+  ok(mgr5.continue_() === false, 'continue_ не-resumable хода — no-op');
 }
 
 // --- тесты llm.chatStream (async) ---------------------------------------

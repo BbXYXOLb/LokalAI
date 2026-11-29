@@ -56,6 +56,195 @@ function makeSummarizer() {
   };
 }
 
+// ---------- агент: лимиты, состояние задачи, запуск хода ----------
+// Разрешённые лимиты шагов в UI (config.limits.maxAgentSteps).
+const AGENT_STEP_LIMITS = [25, 50, 100, 150, 200];
+const RESUME_DIR = path.join(config.ROOT, 'data', 'agent-resume');
+
+// Состояние задачи при остановке по лимиту/loop-guard (для «Продолжить
+// выполнение»): полная история агентного хода, исходный вопрос, причина.
+function resumeFile(convId) {
+  return path.join(RESUME_DIR, String(convId) + '.json');
+}
+function saveAgentResume(convId, state) {
+  try {
+    fs.mkdirSync(RESUME_DIR, { recursive: true });
+    fs.writeFileSync(resumeFile(convId), JSON.stringify(state), 'utf8');
+    console.log('[lokalai] состояние задачи сохранено (conv ' + convId + ', причина: ' + (state.reason || '?') + ')');
+  } catch (e) {
+    console.error('[lokalai] saveAgentResume:', e);
+  }
+}
+function loadAgentResume(convId) {
+  try {
+    const f = resumeFile(convId);
+    if (!fs.existsSync(f)) return null;
+    return JSON.parse(fs.readFileSync(f, 'utf8'));
+  } catch (e) {
+    return null;
+  }
+}
+function deleteAgentResume(convId) {
+  try {
+    fs.unlinkSync(resumeFile(convId));
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+// Короткая строка результата шага для UI/SQLite (не больше 200 символов).
+function stepSummary(s) {
+  const raw = s && s.kind === 'tool' ? (s.ok ? s.result : s.error) : undefined;
+  if (raw == null) return undefined;
+  let str;
+  try {
+    str = typeof raw === 'string' ? raw : JSON.stringify(raw);
+  } catch (e) {
+    str = String(raw);
+  }
+  return String(str).slice(0, 200);
+}
+
+// Причины остановки, при которых задачу можно продолжить.
+function isResumableReason(reason) {
+  return reason === 'max-steps' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
+}
+
+// Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
+// задачи + стриминг финального ответа. Возвращает объект результата
+// (та же форма, что и chat:send для агентного пути).
+async function runAgentTurn({ convId, prompt, history }) {
+  const controller = new AbortController();
+  currentAbort = controller;
+  const t0 = Date.now();
+  try {
+    const cfg = config.getConfig();
+    let compression = { did: false, before: 0, after: 0 };
+    const ag = agentMod.createAgent({
+      llm,
+      tools: toolRegistry,
+      safety: cfg.safety || {},
+      limits: cfg.limits || {},
+      signal: controller.signal,
+      // Автоматическое сжатие контекста внутри цикла (ARCHITECTURE.md §4).
+      compression: {
+        budgetTokens: (cfg.limits && cfg.limits.defaultTokenBudget) || 24000,
+        summarizer: makeSummarizer(),
+      },
+      onCompressed: (s) => {
+        if (store && convId && s) {
+          try {
+            store.setConversationSummary(convId, s);
+          } catch (e) {
+            /* ignore */
+          }
+        }
+      },
+      onStep: (s) => {
+        if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+          win.webContents.send('chat:step', s);
+        }
+      },
+    });
+    const r = await ag.run({ prompt, history: history || [] });
+    // Сжатие ВНУТРИ цикла — в общий статус хода.
+    if (r.compression && r.compression.did) {
+      compression.did = true;
+      compression.before = Math.max(compression.before || 0, r.compression.before);
+      compression.after = r.compression.after;
+    }
+    const resumable = isResumableReason(r.reason);
+    if (resumable && Array.isArray(r.history) && r.history.length) {
+      saveAgentResume(convId, { prompt, history: r.history, reason: r.reason, limit: r.limit, at: Date.now() });
+    } else if (r.reason === 'done') {
+      deleteAgentResume(convId);
+    }
+    const agentInfo = {
+      reason: r.reason,
+      llmCalls: r.llmCalls,
+      limit: r.limit,
+      resumable,
+      partial: !!r.partial,
+      compression: r.compression || null,
+      steps: (r.steps || []).map((s) => ({
+        kind: s.kind,
+        name: s.name || null,
+        ok: s.ok,
+        ms: s.ms,
+        error: s.error || undefined,
+        summary: stepSummary(s),
+        guard: s.guard && s.guard.reason !== 'ok' ? s.guard.reason : undefined,
+        limit: s.limit,
+      })),
+    };
+    // Сохраняем ответ ассистента (usage — сумма всех LLM-вызовов хода).
+    if (store && convId) {
+      store.addMessage(convId, {
+        role: 'assistant',
+        content: r.content || '',
+        usage: r.usage && (r.usage.prompt_tokens != null || r.usage.total_tokens != null) ? r.usage : null,
+        meta: { kind: 'agent', timing: { ms: Date.now() - t0 }, aborted: r.reason === 'aborted', agent: agentInfo },
+      });
+      store.touchConversation(convId);
+    }
+    // Финальный ответ в UI через стриминговый канал (renderer копит дельты).
+    if (r.content && win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send('chat:delta', { delta: r.content, content: r.content });
+    }
+    let result;
+    if (r.reason === 'aborted' || controller.signal.aborted) {
+      result = {
+        ok: false,
+        aborted: true,
+        error: 'остановлено',
+        convId,
+        content: r.content || null,
+        usage: r.usage || null,
+        compression,
+        agent: agentInfo,
+        resumable: false,
+        partial: false,
+        limit: r.limit,
+      };
+    } else if (r.reason === 'done') {
+      result = {
+        ok: true,
+        content: r.content,
+        reasoning: null,
+        usage: r.usage || null,
+        timing: { ms: Date.now() - t0, tokPerSec: null },
+        convId,
+        compression,
+        agent: agentInfo,
+        resumable: false,
+        partial: false,
+        limit: r.limit,
+      };
+    } else {
+      const stopText = r.reason === 'max-steps' ? 'лимит шагов (' + (r.limit || '?') + ')' : 'loop-guard: ' + r.reason;
+      result = {
+        ok: false,
+        error: 'агент остановлен: ' + stopText + (r.partial ? ', частичный результат сохранён' : ''),
+        convId,
+        content: r.content || null,
+        usage: r.usage || null,
+        compression,
+        agent: agentInfo,
+        resumable,
+        partial: !!r.partial,
+        limit: r.limit,
+      };
+    }
+    lastChatResult = result; // --agent-verify читает результат на main-стороне
+    return result;
+  } catch (e) {
+    if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
+    return { ok: false, error: String(e && e.message ? e.message : e), convId };
+  } finally {
+    if (currentAbort === controller) currentAbort = null;
+  }
+}
+
 function ipcConversationsItems() {
   try {
     return store ? store.listConversations().map((c) => ({ id: c.id, title: c.title, updated: c.updated })) : [];
@@ -183,6 +372,8 @@ function registerIpc() {
         store.addMessage(convId, { role: 'user', content: userText });
         autoTitleConversation(convId, userText);
       }
+      // Новый вопрос = новая задача: старое состояние для «Продолжить» не актуально.
+      if (store && convId && userText) deleteAgentResume(convId);
       const cfg = config.getConfig();
       // 2) Сжатие контекста до запроса (ARCHITECTURE.md §4).
       //    Ошибка сжатия не должна ломать чат — откат на полный список.
@@ -210,7 +401,6 @@ function registerIpc() {
       //    и включён config.agent.enabled; иначе обычный стриминг.
       const agentEnabled = !!(toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText);
       if (agentEnabled) {
-        const t0 = Date.now();
         // Агент сам добавляет текущий вопрос (prompt) — передаём историю без него.
         let splitAt = msgs.length;
         for (let i = msgs.length - 1; i >= 0; i--) {
@@ -221,70 +411,15 @@ function registerIpc() {
         }
         const prompt = splitAt < msgs.length ? String((msgs[splitAt] && msgs[splitAt].content) || userText) : userText;
         const history = msgs.slice(0, splitAt);
-        const ag = agentMod.createAgent({
-          llm,
-          tools: toolRegistry,
-          safety: cfg.safety || {},
-          limits: cfg.limits || {},
-          signal: controller.signal,
-          onStep: (s) => {
-            if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-              win.webContents.send('chat:step', s);
-            }
-          },
-        });
-        const r = await ag.run({ prompt, history });
-        const agentInfo = {
-          reason: r.reason,
-          llmCalls: r.llmCalls,
-          steps: (r.steps || []).map((s) => ({ kind: s.kind, name: s.name || null, ok: s.ok, ms: s.ms, error: s.error || undefined })),
-        };
-        // 4) Сохраняем ответ ассистента (usage — сумма всех LLM-вызовов хода).
-        if (store && convId) {
-          store.addMessage(convId, {
-            role: 'assistant',
-            content: r.content || '',
-            usage: r.usage && (r.usage.prompt_tokens != null || r.usage.total_tokens != null) ? r.usage : null,
-            meta: { kind: 'agent', timing: { ms: Date.now() - t0 }, aborted: r.reason === 'aborted', agent: agentInfo },
-          });
-          store.touchConversation(convId);
+        const r = await runAgentTurn({ convId, prompt, history });
+        // Слияние: сжатие контекста ДО запроса (шаг 2) + сжатие внутри цикла.
+        if (r && compression.did) {
+          if (!r.compression) r.compression = { did: true, before: 0, after: 0 };
+          r.compression.did = true;
+          r.compression.before = Math.max(r.compression.before || 0, compression.before || 0);
+          r.compression.after = Math.min(r.compression.after || compression.after || 0, compression.after || Infinity);
         }
-        // Финальный ответ в UI через стриминговый канал (renderer копит дельты).
-        if (r.content && win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-          win.webContents.send('chat:delta', { delta: r.content, content: r.content });
-        }
-        if (r.reason === 'aborted' || controller.signal.aborted) {
-          return {
-            ok: false,
-            aborted: true,
-            error: 'остановлено',
-            convId,
-            content: r.content || null,
-            usage: r.usage || null,
-            agent: agentInfo,
-          };
-        }
-        if (r.reason === 'done') {
-          return {
-            ok: true,
-            content: r.content,
-            reasoning: null,
-            usage: r.usage || null,
-            timing: { ms: Date.now() - t0, tokPerSec: null },
-            convId,
-            compression,
-            agent: agentInfo,
-          };
-        }
-        return {
-          ok: false,
-          error: 'агент остановлен: ' + r.reason,
-          convId,
-          content: r.content || null,
-          usage: r.usage || null,
-          compression,
-          agent: agentInfo,
-        };
+        return r;
       }
       // Обычный стриминг (агент выключен или инструменты не собраны).
       const result = await llm.chatStream(msgs, {
@@ -401,6 +536,48 @@ function registerIpc() {
   ipcMain.handle('loop:reset', () => {
     if (loopGuard) loopGuard.reset();
     return { ok: true };
+  });
+  // Продолжение агентной задачи после остановки по лимиту/loop-guard.
+  // Считывает сохранённое состояние (data/agent-resume/<convId>.json) и
+  // запускает агентный цикл с той же историей (новое окно лимита шагов).
+  ipcMain.handle('agent:continue', async () => {
+    const convId = currentConvId;
+    const state = loadAgentResume(convId);
+    if (!state || !Array.isArray(state.history) || state.history.length === 0) {
+      return { ok: false, error: 'нет сохранённого состояния задачи', convId };
+    }
+    if (store && convId) {
+      try {
+        store.addMessage(convId, { role: 'user', content: '⟳ Продолжить выполнение' });
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    const prompt =
+      'Продолжи выполнение задания с места остановки (причина: ' +
+      (state.reason || 'max-steps') +
+      '). Не повторяй уже выполненные шаги; доделай задание и дай краткий итог.';
+    return await runAgentTurn({ convId, prompt, history: state.history });
+  });
+  // Лимит шагов агента: без payload — читать; { maxAgentSteps } — установить.
+  ipcMain.handle('agent:limits', (evt, p) => {
+    const cfg = config.getConfig();
+    const cur = (cfg.limits && cfg.limits.maxAgentSteps) || 100;
+    if (p && p.maxAgentSteps != null) {
+      const v = Number(p.maxAgentSteps);
+      if (AGENT_STEP_LIMITS.indexOf(v) < 0) {
+        return { ok: false, error: 'недопустимый лимит шагов: ' + v, maxAgentSteps: cur };
+      }
+      cfg.limits = cfg.limits || {};
+      cfg.limits.maxAgentSteps = v;
+      try {
+        config.saveConfig();
+      } catch (e) {
+        console.error('[lokalai] saveConfig:', e);
+      }
+      return { ok: true, maxAgentSteps: v };
+    }
+    return { ok: true, maxAgentSteps: AGENT_STEP_LIMITS.indexOf(cur) >= 0 ? cur : 100 };
   });
   ipcMain.handle('compression:status', () => lastCompression);
 

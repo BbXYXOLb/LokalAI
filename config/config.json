@@ -27,7 +27,7 @@
     "nvidiaSmiQuery": "memory.used,memory.total,temperature.gpu,utilization.gpu,power.draw"
   },
   "limits": {
-    "maxAgentSteps": 40,
+    "maxAgentSteps": 100,
     "maxToolResultChars": 20000,
     "historyMaxMessages": 1000,
     "defaultTokenBudget": 24000,

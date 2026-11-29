@@ -224,14 +224,16 @@ async function main() {
   }
 
   // 8) maxAgentSteps: модель всё время вызывает инструменты.
+  //    Действия с прогрессом (каждый раз новый результат) — loop-guard
+  //    такое не зацикливанием не считает, сработает только лимит шагов.
   {
     const { reg } = makeTools();
     const llm = scriptedLlm([
-      { toolCalls: [tc('1', 'alt', {})] },
-      { toolCalls: [tc('2', 'repeat', {})] },
-      { toolCalls: [tc('3', 'alt', {})] },
-      { toolCalls: [tc('4', 'repeat', {})] },
-      { toolCalls: [tc('5', 'alt', {})] },
+      { toolCalls: [tc('1', 'fs.write', { path: 'a1.txt', content: '1' })] },
+      { toolCalls: [tc('2', 'fs.write', { path: 'a2.txt', content: '2' })] },
+      { toolCalls: [tc('3', 'fs.write', { path: 'a3.txt', content: '3' })] },
+      { toolCalls: [tc('4', 'fs.write', { path: 'a4.txt', content: '4' })] },
+      { toolCalls: [tc('5', 'fs.write', { path: 'a5.txt', content: '5' })] },
       { content: 'не должен дойти' },
     ]);
     const agent = createAgent({ llm, tools: reg, limits: { maxAgentSteps: 5 }, safety: { maxLoops: 50, maxSameActionRepeats: 10 } });

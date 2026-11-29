@@ -93,7 +93,11 @@ function applySummary(summary, keep, head) {
   } else if (summary) {
     out.push({ role: 'system', content: summaryText });
   }
-  for (const m of keep || []) out.push({ role: m.role, content: m.content });
+  // Справа — последние keepRecent; сохраняем ВСЕ поля сообщения (у агента в
+  // keep-части могут быть assistant tool_calls и tool-сообщения —
+  // tool_calls/tool_call_id не должны теряться, иначе llama.cpp не свяжет
+  // вызовы с результатами).
+  for (const m of keep || []) out.push({ ...m, content: m.content });
   return out;
 }
 

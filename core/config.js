@@ -21,6 +21,15 @@ function resetConfig() {
   _config = null;
 }
 
+// Сохранить текущий конфиг на диск (UI-настройки: лимиты агента и т.п.).
+// Возвращает true при успехе.
+function saveConfig() {
+  const cfg = _config || loadConfig();
+  _config = cfg;
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+  return true;
+}
+
 // Относительный путь -> абсолютный от корня проекта.
 function resolvePath(p) {
   if (!p) return p;
@@ -36,4 +45,4 @@ function ensureDataDirs() {
   }
 }
 
-module.exports = { ROOT, CONFIG_PATH, getConfig, loadConfig, resetConfig, resolvePath, ensureDataDirs };
+module.exports = { ROOT, CONFIG_PATH, getConfig, loadConfig, resetConfig, saveConfig, resolvePath, ensureDataDirs };

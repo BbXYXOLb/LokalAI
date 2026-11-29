@@ -253,6 +253,36 @@
       ddg/bing, ~2 с), `web.read https://example.com` (title «Example
       Domain», HTTP 200, текст в `<<<DATA ... DATA>>>`).
 
+### Агент: continue + лимиты + loop-guard action-cycle (завершено)
+- [x] `core/loop-guard.js` — `detectCycle` (сигнал `action-cycle`) больше
+      не срабатывает на повтор одной и той же действия/результата: цикл
+      требует минимум два различных action-хэша в цикле (`pattern.length
+      >= 2`). Постоянный повтор остаётся под `maxSameActionRepeats`
+      (жёсткий) и `noProgress`/«повторный результат» (мягкие) — ложные
+      positive «застрял в цикле действий» на монотонных задачах сняты.
+- [x] `main/main.js` — IPC `agent:continue` (продолжить ход после
+      «максимум шагов»: тот же `agentState` + user-сообщение
+      «Продолжи…», без повторного системного промпта; новый
+      `AgentRunState` при успехе; busy-флаг `chatRunning`; результат —
+      обычный `chat:send`-result с сохранением в SQLite) и
+      `agent:limits` (список доступных лимитов шагов: 25/50/100/150/200
+      из `agent.continueMaxStepLimits`), whitelist в `main/preload.js`.
+- [x] `renderer/` — строка под чатом: кнопка «Продолжить выполнение»
+      (видима только при `result.resumable === true`) и селектор лимита
+      шагов агента (persist в `localStorage`, применяется к новым
+      `chat:send`), стили в `styles.css`.
+- [x] `core/chat-turn.js` — `turnView` + `resumable`/`resumed`, `done()`
+      и `fail(msg, result)` принимают `result.resumable` (максимум
+      шагов агента), новый `continue_()` — повторный ход без дубля
+      user-сообщения (idempotent, один раз на ход, помечен `resumed`).
+- [x] Тесты: `tests/loop-guard-mock.js` (A-B-A-B / A-B-C-A-B-C → цикл;
+      постоянный повтор и меняющиеся результаты → НЕ цикл),
+      `tests/agent-mock.js` (max-steps сценарий теперь использует
+      продвигающиеся `fs.write`-действия, не «цикл»),
+      `tests/chat-turn-mock.js` (+20 проверок: resumable через
+      fail/done, continue_, один-разовость, resumed-метка).
+      **RUN-ALL PASS (10 тестов)**.
+
 ## Как возобновить
 1. Прочитать `ARCHITECTURE.md` и этот файл.
 2. Проверить движок: `runtime\node\node.exe core\engine-cli.js status`.
@@ -319,3 +349,9 @@
   «System message must be at the beginning»), захват результата хода
   на main-стороне (lastChatResult), детерминированный S7-промпт.
   ARCHITECTURE.md: §4.1 (сжатие), §5 (форматы + live-режимы).
+- 2026-11-29: Агент continue/лимиты: `agent:continue` + `agent:limits`
+  (IPC/preload), UI «Продолжить выполнение» + селектор лимита шагов,
+  `core/chat-turn.js` — resumable/continue_ (повторный ход без дубля
+  user-сообщения). loop-guard: `action-cycle` теперь требует ≥2
+  различных действия в цикле (постоянный повтор — на
+  maxSameActionRepeats/noProgress). RUN-ALL PASS (10 тестов).

@@ -7,12 +7,32 @@
 //
 // Остановка:
 //   - модель вернула ответ без tool_calls → done;
-//   - maxAgentSteps (config.limits.maxAgentSteps) → max-steps;
-//   - loop-guard (core/loop-guard.js): same-action-repeated / max-loops → стоп;
-//   - signal.aborted → aborted.
+//   - maxAgentSteps (config.limits.maxAgentSteps) → max-steps — лимит ОБЩЕГО
+//     числа шагов (отдельно от loop-guard!). Браузерные задачи: первый
+//     вызов инструмента browser.* автоматически ПОДНИМАЕТ лимит до 100
+//     (никогда не понижает), событие kind='limit-raised';
+//   - loop-guard (core/loop-guard.js): same-action-repeated / action-cycle
+//     (A-B-A-B и т.п.) / max-loops (если включён) → стоп. Успешные действия
+//     с меняющимся результатом (прогресс) зацикливанием НЕ считаются;
+//   - signal.aborted → aborted (экстренный стоп, сохраняется).
 // Результат инструмента обрезается до limits.maxToolResultChars.
 // Повторный результат (loop-guard мягкий сигнал) — аннотация в tool-сообщении.
+//
+// Автоматическое сжатие контекста ВНУТРИ цикла (opts.compression =
+// { budgetTokens, summarizer }): когда оценка токенов сообщений превышает
+// бюджет, старые сообщения суммаризируются (core/compress.js). Граница
+// сжатия не разрезает блок assistant tool_calls/tool-сообщений. Событие
+// kind='compression'; сводка — через onCompressed(summary).
+//
+// При max-steps / loop-стопе возвращается частичный результат (последний
+// текст модели) и полная история (history) — main.js сохраняет состояние
+// задачи для «Продолжить выполнение» (IPC agent:continue).
 const loopguard = require('./loop-guard');
+const compress = require('./compress');
+
+// Браузерные задачи стартуют с лимита 100 шагов (данные фидбэки: при
+// 25 вызовах браузерного агента задача только разворачивается).
+const BROWSER_MIN_STEPS = 100;
 
 const AGENT_SYSTEM_PROMPT = [
   'Ты — агент LokalAI. Решай задание пользователя, используя инструменты.',
@@ -49,10 +69,30 @@ function createAgent(opts = {}) {
 
   const safety = opts.safety || {};
   const limits = opts.limits || {};
-  const maxAgentSteps = limits.maxAgentSteps || 40;
+  // Общий лимит шагов (LLM-вызовов хода). Браузерные задачи поднимают его
+  // до BROWSER_MIN_STEPS автоматически (никогда не понижают).
+  let maxAgentSteps = limits.maxAgentSteps || 40;
   const maxToolResultChars = limits.maxToolResultChars || 20000;
-  const guard = loopguard.createLoopGuard(safety);
+  // Сжатие контекста внутри цикла (необязательно):
+  // { budgetTokens, summarizer } — см. opts.compression.
+  const compressionCfg = opts.compression || null;
+  let compression = { did: false, before: 0, after: 0 };
+  // loop-guard ведёт ТОЛЬКО детекцию зацикливания: его собственный
+  // maxLoops выключен (0) — общий лимит шагов здесь maxAgentSteps.
+  const guard = loopguard.createLoopGuard(Object.assign({}, safety, { maxLoops: 0 }));
   let lastSteps = [];
+
+  // Граница сжатия: keep начинается с сообщения, перед которым блок
+  // assistant tool_calls не разрезается (предыдущее сообщение БЕЗ
+  // tool_calls — конец блока/поворота). Вернёт n, если границы нет.
+  function safeKeepStart(messages) {
+    const n = messages.length;
+    for (let b = n - 1; b >= 2; b--) {
+      const prev = messages[b - 1];
+      if (!prev || !Array.isArray(prev.tool_calls)) return b;
+    }
+    return n;
+  }
 
   function sendStep(info) {
     try {
@@ -85,19 +125,68 @@ function createAgent(opts = {}) {
     const steps = [];
     lastSteps = steps;
     const usage = {};
+    compression = { did: false, before: 0, after: 0 };
     let stepNo = 0;
     let llmCalls = 0;
     let lastContent = ''; // последний текст модели (передаётся при max-steps)
 
     const finish = (content, reason) => {
-      const r = { ok: reason === 'done', content: content || '', reason, steps, usage, llmCalls };
-      sendStep({ kind: 'final', reason, ok: r.ok, steps: steps.length });
+      // Состояние задачи можно продолжить, если остановка связана с
+      // лимитами/циклами (не с ошибкой LLM или отменой пользователем).
+      const resumable =
+        reason === 'max-steps' ||
+        reason === 'same-action-repeated' ||
+        reason === 'action-cycle' ||
+        reason === 'max-loops';
+      const r = {
+        ok: reason === 'done',
+        content: content || '',
+        reason,
+        steps,
+        usage,
+        llmCalls,
+        limit: maxAgentSteps, // фактический (учитывая подъём для browser)
+        partial: resumable && !!(content || lastContent),
+        compression,
+      };
+      if (resumable) r.history = messages.slice(); // для «Продолжить выполнение»
+      sendStep({ kind: 'final', reason, ok: r.ok, steps: steps.length, limit: maxAgentSteps });
       return r;
     };
 
     while (true) {
       if (signal && signal.aborted) return finish(null, 'aborted');
       if (llmCalls >= maxAgentSteps) return finish(lastContent || null, 'max-steps');
+      // Автоматическое сжатие контекста ВНУТРИ цикла (ARCHITECTURE.md §4):
+      // история растёт с каждым tool-результатом; при превышении бюджета
+      // старые сообщения суммаризируются основной моделью.
+      if (compressionCfg && compressionCfg.budgetTokens > 0) {
+        const est = compress.estimateTokens(messages);
+        if (est > compressionCfg.budgetTokens) {
+          const b = safeKeepStart(messages);
+          const compressible = b - 1; // system-сообщение (позиция 0) не трогаем
+          if (compressible >= 2) {
+            const prepared = await compress.prepareMessages(messages, compressionCfg.budgetTokens, {
+              keepRecent: messages.length - b,
+              summarizer: compressionCfg.summarizer || null,
+            });
+            if (prepared.did) {
+              messages = prepared.messages;
+              compression = {
+                did: true,
+                before: Math.max(compression.before, prepared.before),
+                after: prepared.after,
+              };
+              sendStep({ kind: 'compression', before: prepared.before, after: prepared.after, step: stepNo });
+              try {
+                if (opts.onCompressed) opts.onCompressed(prepared.summary || '');
+              } catch (e) {
+                /* onCompressed не должен ронять цикл */
+              }
+            }
+          }
+        }
+      }
       llmCalls++;
       let res;
       try {
@@ -143,6 +232,14 @@ function createAgent(opts = {}) {
         stepNo++;
         const name = String(tc.name || '');
         const args = tc.arguments || {};
+        // Браузерные задачи требуют длинных сессий: при первом вызове
+        // browser.* лимит шагов автоматически повышается до 100
+        // (никогда не понижается — пользовательский лимит 150/200 сохранён).
+        if (name.indexOf('browser.') === 0 && maxAgentSteps < BROWSER_MIN_STEPS) {
+          const from = maxAgentSteps;
+          maxAgentSteps = BROWSER_MIN_STEPS;
+          sendStep({ kind: 'limit-raised', from, to: BROWSER_MIN_STEPS, step: stepNo });
+        }
         const started = Date.now();
         let call;
         try {
@@ -167,6 +264,7 @@ function createAgent(opts = {}) {
           result: call.ok ? call.result : call.error,
           guard: v,
           ms: Date.now() - started,
+          limit: maxAgentSteps,
         };
         steps.push(info);
         sendStep(info);
@@ -176,7 +274,7 @@ function createAgent(opts = {}) {
         messages.push({ role: 'tool', tool_call_id: modelToolCalls[ti].id, content });
 
         if (!v.ok) {
-          return finish(null, v.reason);
+          return finish(lastContent || null, v.reason); // частичный результат
         }
       }
     }

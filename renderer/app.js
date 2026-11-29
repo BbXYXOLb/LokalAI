@@ -63,6 +63,52 @@ function metaFor(t, res) {
   $('#chat-meta').textContent = meta || 'Готово';
 }
 
+// ---------- агент (Phase 4): продолжить выполнение + лимит шагов ----------
+function setAgentCtrl(visible) {
+  $('#agent-ctrl').hidden = !visible;
+}
+// Повторный ход после «максимум шагов агента» (result.resumable === true).
+// Обработка совпадает со send(): один активный ход, один элемент ответа.
+async function continueAgent() {
+  if (generating) return;
+  if (!turn.continue_()) return;
+  $('#btn-continue').disabled = true;
+  setGenerating(true);
+  syncStatus();
+  let res = null;
+  try {
+    res = await window.api.invoke('agent:continue');
+    if (res.ok) {
+      if (res.content) {
+        messages.push({ role: 'assistant', content: res.content });
+        addMsg('assistant', res.content);
+      }
+      turn.done(res);
+    } else {
+      turn.fail(res.error || 'ошибка', res);
+    }
+  } catch (e) {
+    turn.fail(e && e.message ? e.message : String(e));
+  }
+  const t = turn.finalize();
+  if (t && t.error === 'stopped' && currentAssistantEl) {
+    currentAssistantEl.textContent += ' [остановлено]';
+  }
+  if (currentReasoningEl) currentReasoningEl.classList.add('done');
+  currentAssistantEl = null;
+  currentReasoningEl = null;
+  setGenerating(false);
+  $('#btn-continue').disabled = false;
+  setAgentCtrl(t && t.resumable === true);
+  metaFor(t, res);
+}
+async function applyAgentLimits() {
+  const value = parseInt($('#agent-limits').value, 10);
+  if (!value) return;
+  const r = await window.api.invoke('agent:limits', { maxAgentSteps: value });
+  if (r && !r.ok) $('#chat-meta').textContent = 'Ошибка: ' + (r.error || 'не удалось применить лимит');
+}
+
 async function send() {
   const input = $('#input');
   const text = input.value.trim();
@@ -70,6 +116,7 @@ async function send() {
   input.value = '';
   currentAssistantEl = null;
   currentReasoningEl = null;
+  setAgentCtrl(false);
   addMsg('user', text);
   messages.push({ role: 'user', content: text });
   turn.start(text);
@@ -89,7 +136,7 @@ async function send() {
       if (res.content) messages.push({ role: 'assistant', content: res.content });
       turn.stop();
     } else {
-      turn.fail(res.error || 'ошибка');
+      turn.fail(res.error || 'ошибка', res);
     }
   } catch (e) {
     turn.fail(e && e.message ? e.message : String(e));
@@ -102,6 +149,8 @@ async function send() {
   currentAssistantEl = null;
   currentReasoningEl = null;
   setGenerating(false);
+  // «Максимум шагов агента» (res.resumable) — предложить продолжить.
+  setAgentCtrl(t && t.resumable === true);
   metaFor(t, res);
   refreshConversations(); // автозаголовок / порядок диалогов
 }
@@ -206,6 +255,7 @@ async function openConversation(id) {
   currentConvId = r.current;
   renderHistory(r.messages);
   setGenerating(false);
+  setAgentCtrl(false);
   $('#chat-meta').textContent = '';
   refreshConversations();
 }
@@ -335,6 +385,8 @@ $('#input').addEventListener('keydown', (e) => {
   }
 });
 $('#btn-abort').addEventListener('click', () => window.api.send('chat:abort'));
+$('#btn-continue').addEventListener('click', continueAgent);
+$('#agent-limits').addEventListener('change', applyAgentLimits);
 $('#btn-emergency').addEventListener('click', async () => {
   window.api.send('chat:abort');
   await window.api.invoke('emergency:stop');
@@ -347,6 +399,7 @@ $('#btn-conv-new').addEventListener('click', async () => {
   currentConvId = r.current;
   renderHistory([]);
   setGenerating(false);
+  setAgentCtrl(false);
   $('#chat-meta').textContent = '';
   addMsg('assistant', 'Новый диалог. Чем помочь?');
   await refreshConversations();
