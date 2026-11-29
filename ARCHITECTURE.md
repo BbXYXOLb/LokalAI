@@ -167,13 +167,93 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
 ## 10. Данные и конфиг
 - `config/config.json` — пути, API, лимиты, safety, web, MCP-серверы.
 - `data/` — SQLite, профиль браузера, проекты, логи (в `.gitignore`).
+- `data/telegram/` — Telegram Remote Assistant: settings.json (0600,
+  атомарно), state.sqlite (dedup, очередь, confirms, files, audit),
+  status.json, worker-lock.sqlite. Токен — `%LOCALAPPDATA%\LokalAI-Telegram`
+  (DPAPI, не в git).
 
 ## 11. Расширение
 - Новый инструмент = файл в `core/tools/` + запись в registry (+ виджет UI при необходимости).
 - Новый MCP-сервер = строка в `config.mcp.servers` → `mcp.js` подхватит инструменты.
 - Новый модуль ядра = файл в `core/` + тест в `tests/`.
 
-## 12. Roadmap
+## 12. Telegram Remote Assistant (telegram/)
+
+Удалённый доступ из личного Telegram-чата владельца. Принципы: токен бота
+— корневой секрет (DPAPI, не в argv, не в git), один owner, только личный
+чат, ограниченные инструменты, fail-closed при любой неоднозначности.
+
+### Модель процессов
+- `worker.js` — отдельный процесс (portable node, detached; без Electron,
+  без запуска модели, без слушающих сокетов). Запуск — из GUI
+  (`telegram:save`) или Планировщика Windows (`autostart.ps1`: AtLogOn,
+  Limited, IgnoreNew, 3 рестарта).
+- Один экземпляр — SQLite-замок `gate()` на `worker-lock.sqlite`: ОС
+  освобождает блокировку при смерти процесса (без pid-файлов).
+- `status.json` — heartbeat (10 с): connecting/polling/backoff/
+  unauthorized/webhook_conflict/error/offline; показывается в GUI-панели.
+- Смена настроек (revision) или аварийное выключение (enabled=false) →
+  worker останавливается в пределах секунды (проверка `enabled()`).
+
+### Авторизация и состояние
+- `authorize()` — точный числовой owner ID, `chat.type === 'private'`,
+  `from.id === chat.id`, без ботов, без username/чужих callback'ов.
+- `data/telegram/state.sqlite` (node:sqlite, BEGIN EXCLUSIVE):
+  `seen` (dedup update_id, персистентный), `jobs` (очередь ≤5, serial),
+  `convs` (границы диалога/задач — локальные ID не раскрываются),
+  `confirms` (разовые подтверждения, TTL 2 мин), `files` (BLOB ≤2 МиБ,
+  ≤50), `audit` (последние 2000 событий, без содержимого), `prefs`.
+- `notBefore` — обновления старше момента включения игнорируются
+  (anti-replay); epoch-abort: abort активного epoch не ломает очередь
+  для следующего сообщения.
+
+### Лимиты (общие, из config.json)
+- Шаги: min(GUI 1–12, `config.limits.maxAgentSteps`).
+- Бюджет контекста: `config.limits.defaultTokenBudget`; результат
+  инструмента: `config.limits.maxToolResultChars`.
+- Частота: 20 сообщ./мин на owner (`/stop` мимо).
+- Текст: 12000 символов (отправка чанками по 3500).
+- Вложения: ≤2 МиБ, txt/png/jpg (magic-байты), ≤50 на owner.
+- Инструменты удалёнки: только `text_stats` (allowlist `safeTools`;
+  terminal/fs/browser/mcp/project запрещены).
+- Память удалёнки: kind `telegram:<owner>` (≤15 фактов в контексте,
+  100 в хранилище); локальные диалоги/задачи не раскрываются.
+- `/load`, `/unload` из удалёнки — блокируются (lifecycle — только
+  локально).
+
+### Секреты и изоляция
+- Токен: Windows DPAPI (per-user) — `%LOCALAPPDATA%\LokalAI-Telegram\token.dpapi`
+  (0600, атомарно). Не в argv, не в git. Локальный агент под тем же
+  Windows-пользователем может его прочитать — отсюда ограниченные
+  инструменты.
+- Worker отказывается работать с повышенными правами (`assertStandard`).
+- Движок — только loopback: `config.engine.host === '127.0.0.1'`.
+- Webhook бота активен → worker останавливается (`webhook_conflict`);
+  401 → `unauthorized` (стоп), 409 → `conflict` (стоп), сетевые ошибки →
+  backoff 1 с→60 с.
+
+### GUI и локальный контроль
+- Панель `renderer/telegram-panel.js`: токен, User ID, шаги, инструменты,
+  включение, автозапуск Windows (Install/Remove/Status), журнал
+  (без содержимого), «Отключить удалённый доступ».
+- IPC: `telegram:settings`, `telegram:save`, `telegram:disable`,
+  `telegram:check`, `telegram:autostart` (whitelist в `main/preload.js`).
+- CLI `telegram/control.js`: `status` / `start` / `disable` (аварийный
+  стоп без GUI) / `identify` (User ID по challenge в личном чате — только
+  при выключенной интеграции, без авто-изменений).
+
+### Тесты
+`telegram/test/remote.test.js` — 18 сценариев, все mock (локальный HTTP
+mock Bot API и llama-server, без сети): авторизация, dedup, allowlist,
+файлы, очередь, /stop, изоляция истории/памяти, temp-файлы, restart
+остановленной задачи, /load-/unload fail-closed, rate limit,
+межпроцессный gate, polling/backoff/offset, Unicode/Markdown/429,
+image types, перепрошённые ID, сжатие, реальный core llm клиент на
+изолированном HTTP mock. Windows: after-хуки node:test исполняются в
+порядке регистрации — fixture закрывает все SQLite-хэндлы перед
+удалением temp-каталога; `rmTemp()` ретраит EPERM/EBUSY.
+
+## 13. Roadmap
 - Phase 0: разведка ✅
 - Phase 1: фундамент — config, engine (wsl+local), monitor, llm-клиент, CLI-проверка ✅
 - Phase 1.5: supervisor (watchdog) + mock-тесты жизненного цикла ✅
@@ -181,9 +261,12 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
 - Phase 3: память/история/задачи (SQLite) + loop-guard ✅
 - Phase 4: инструменты (fs/terminal/browser/MCP/project) + агентный цикл ✅
 - Phase 5: безопасность/подтверждения, изоляция, electron-builder, дашборд (текущая)
+- Telegram Remote Assistant: worker, DPAPI-токен, автозапуск Windows,
+  18 mock-тестов ✅
 
-## 13. Конвенции
+## 14. Конвенции
 - Ядро не импортирует Electron; Electron импортирует ядро.
 - I/O-ошибки — в `data/*.log` + события в GUI.
-- Тесты в `tests/`, запуск `node tests/run-all.js`.
+- Тесты в `tests/` (запуск `node tests/run-all.js`) и
+  `telegram/test/remote.test.js` (Telegram, 18 сценариев).
 - Точки входа CLI: `core/engine-cli.js`, `core/llm-cli.js`.

@@ -15,6 +15,8 @@ const compress = require('../core/compress');
 const loopguard = require('../core/loop-guard');
 const toolsIndex = require('../core/tools/index');
 const agentMod = require('../core/agent');
+const telegramGate = require('../telegram/gate');
+const telegramSettings = require('../telegram/settings');
 
 const SMOKE = process.argv.includes('--smoke-test');
 const CHAT_SMOKE = process.argv.includes('--chat-smoke');
@@ -49,9 +51,9 @@ function autoTitleConversation(convId, userText) {
 
 // Суммаризатор для сжатия контекста — сама основная модель (ARCHITECTURE.md §4:
 // вторая модель не используется).
-function makeSummarizer() {
+function makeSummarizer(signal) {
   return async (prompt) => {
-    const r = await llm.chatComplete([{ role: 'user', content: prompt }], { maxTokens: 1024, temperature: 0 });
+    const r = await llm.chatComplete([{ role: 'user', content: prompt }], { maxTokens: 1024, temperature: 0, signal });
     return (r && r.content) || '';
   };
 }
@@ -129,7 +131,7 @@ async function runAgentTurn({ convId, prompt, history }) {
       // Автоматическое сжатие контекста внутри цикла (ARCHITECTURE.md §4).
       compression: {
         budgetTokens: (cfg.limits && cfg.limits.defaultTokenBudget) || 24000,
-        summarizer: makeSummarizer(),
+        summarizer: makeSummarizer(controller.signal),
       },
       onCompressed: (s) => {
         if (store && convId && s) {
@@ -305,6 +307,7 @@ function makeSolidPng(size, rgba) {
 
 // ---------- IPC ----------
 function registerIpc() {
+  require('../telegram/ipc').register(ipcMain);
   ipcMain.handle('app:ready', async () => {
     const cfg = config.getConfig();
     let history = [];
@@ -354,10 +357,7 @@ function registerIpc() {
     }
   });
 
-  const chatSendHandler = async (evt, payload) => {
-    const controller = new AbortController();
-    currentAbort = controller;
-    const convId = currentConvId;
+  const chatSendHandler = async (evt, payload, controller, convId) => {
     try {
       const reqMsgs = payload.messages || [];
       // 1) Сохраняем сообщение пользователя в историю (SQLite).
@@ -467,9 +467,24 @@ function registerIpc() {
   };
 
   ipcMain.handle('chat:send', async (evt, payload) => {
-    const r = await chatSendHandler(evt, payload);
-    lastChatResult = r; // Phase 4: --agent-verify читает результат на main-стороне
-    return r;
+    if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется' };
+    const controller = new AbortController();
+    const convId = currentConvId;
+    currentAbort = controller;
+    try {
+      const r = await telegramGate.gate(async () => {
+        if (telegramSettings.isRemoteConversation(convId) || store?.getConversation(convId)?.title === 'Telegram' || store?.listMessages(convId, 1)[0]?.meta?.kind === 'telegram-boundary') {
+          return { ok: false, error: 'Диалог Telegram доступен для просмотра. Для локального агента создайте новый диалог.' };
+        }
+        return chatSendHandler(evt, payload, controller, convId);
+      }, { signal: controller.signal });
+      lastChatResult = r; // Phase 4: --agent-verify читает результат на main-стороне
+      return r;
+    } catch (e) {
+      return { ok: false, aborted: controller.signal.aborted, error: controller.signal.aborted ? 'остановлено' : 'Очередь или проверка безопасности недоступна' };
+    } finally {
+      if (currentAbort === controller) currentAbort = null;
+    }
   });
 
   ipcMain.on('chat:abort', () => {
@@ -542,6 +557,7 @@ function registerIpc() {
   // запускает агентный цикл с той же историей (новое окно лимита шагов).
   ipcMain.handle('agent:continue', async () => {
     const convId = currentConvId;
+    if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется', convId };
     const state = loadAgentResume(convId);
     if (!state || !Array.isArray(state.history) || state.history.length === 0) {
       return { ok: false, error: 'нет сохранённого состояния задачи', convId };
@@ -557,7 +573,21 @@ function registerIpc() {
       'Продолжи выполнение задания с места остановки (причина: ' +
       (state.reason || 'max-steps') +
       '). Не повторяй уже выполненные шаги; доделай задание и дай краткий итог.';
-    return await runAgentTurn({ convId, prompt, history: state.history });
+    // Общий механизм блокировки модельного хода (Telegram + GUI): повторный
+    // агентный ход тоже не должен параллелиться с ходом из Telegram.
+    const controller = new AbortController();
+    currentAbort = controller;
+    try {
+      const r = await telegramGate.gate(async () => runAgentTurn({ convId, prompt, history: state.history }), {
+        signal: controller.signal,
+      });
+      lastChatResult = r;
+      return r;
+    } catch (e) {
+      return { ok: false, aborted: controller.signal.aborted, error: controller.signal.aborted ? 'остановлено' : 'Очередь или проверка безопасности недоступна', convId };
+    } finally {
+      if (currentAbort === controller) currentAbort = null;
+    }
   });
   // Лимит шагов агента: без payload — читать; { maxAgentSteps } — установить.
   ipcMain.handle('agent:limits', (evt, p) => {
@@ -583,6 +613,11 @@ function registerIpc() {
 
   ipcMain.handle('emergency:stop', () => {
     if (currentAbort) currentAbort.abort();
+    try {
+      telegramSettings.disable();
+    } catch (e) {
+      return { ok: false, error: 'Не удалось отключить Telegram' };
+    }
     return { ok: true };
   });
 
@@ -647,7 +682,7 @@ function updateTrayMenu(statusText) {
     { label: 'Загрузить модель', click: () => { sup.desiredOn().catch(() => {}); } },
     { label: 'Выгрузить модель', click: () => { sup.desiredOff().catch(() => {}); } },
     { type: 'separator' },
-    { label: 'Экстренный стоп', click: () => { if (currentAbort) currentAbort.abort(); } },
+    { label: 'Экстренный стоп', click: () => { if (currentAbort) currentAbort.abort(); try { telegramSettings.disable(); } catch (e) { console.error('Telegram: disable failed'); } } },
     { type: 'separator' },
     { label: 'Выход', click: () => quit() },
   ];
@@ -1502,6 +1537,13 @@ if (!gotLock) {
       runSmoke();
     } else {
       autoStartEngine();
+      if (telegramSettings.read().enabled) {
+        try {
+          telegramSettings.launch();
+        } catch (e) {
+          console.error('Telegram: launch failed');
+        }
+      }
     }
   });
 }

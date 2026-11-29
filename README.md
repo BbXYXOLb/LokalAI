@@ -14,6 +14,10 @@ LokalAI — «постоянная агентная оболочка» (дом) 
 - **Безопасность** — подтверждение опасных действий, изоляция (проект/браузер),
   защита от prompt-injection, защита от зацикливания. Агент не отключает защиту сам.
 - **Надёжность** — работа в системном трее, кнопка экстренного стопа.
+- **Telegram Remote Assistant** — отдельный worker-процесс (portable node,
+  без Electron/GUI), доступ только из личного чата владельца. Токен бота —
+  Windows DPAPI, автозапуск — Планировщик Windows, аварийный выключатель —
+  GUI или `runtime\node\node.exe telegram\control.js disable`.
 
 ## Статус
 См. `PROGRESS.md` (что сделано / что дальше) и `ARCHITECTURE.md` (проектирование).
@@ -36,10 +40,21 @@ runtime\node\node.exe core\engine-cli.js stop     # выгрузить моде�
 - Двойной клик по `launcher\LokalAI.bat` (или ярлык на рабочем столе).
 - `npm run start` (после `npm install` для Electron).
 
+## Telegram Remote Assistant
+- Тесты (без модели и сети):
+
+  runtime\node\node.exe telegram\test\remote.test.js
+
+- Включение: GUI → dashboard → «Telegram» → User ID и токен бота, включить.
+- Локальное управление: `runtime\node\node.exe telegram\control.js status|start|disable|identify`
+- Данные: `data/telegram/`; токен — `%LOCALAPPDATA%\LokalAI-Telegram` (DPAPI).
+  Подробности: PROGRESS.md и ARCHITECTURE.md §12.
+
 ## Структура
 ```
 core/       ядро агента (чистый Node, тестируемо без Electron)
 main/       Electron: окно, трей, IPC
+telegram/   удалённый ассистент: worker, Bot API, security (тесты 18 PASS)
 config/     конфигурация (config.json)
 launcher/   ярлык / .bat
 data/       данные: SQLite, профиль браузера, проекты (не в git)

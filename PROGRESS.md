@@ -9,6 +9,8 @@
 - [x] Phase 3 — Память/история/задачи (SQLite) + loop-guard
 - [x] Phase 4 — Инструменты (fs/terminal/browser/MCP/project/web) + агентный цикл
 - [ ] Phase 5 — Безопасность/подтверждения, изоляция, electron-builder, дашборд  ← ТЕКУЩАЯ
+- [x] Telegram Remote Assistant — worker, безопасность, GUI-панель,
+      автозапуск Windows, 18/18 mock-тестов PASS (раздел «Telegram» ниже)
 
 ## Факты окружения (Phase 0)
 - Корень проекта: `D:\LokalAI` (Git, ветка main). Node: **portable** в `runtime/node` (без админ-прав).
@@ -283,12 +285,81 @@
       fail/done, continue_, один-разовость, resumed-метка).
       **RUN-ALL PASS (10 тестов)**.
 
+### Telegram Remote Assistant (завершено)
+- [x] `telegram/api.js` — Bot API-клиент: long polling getUpdates с
+      backoff и дедупликацией update_id; отправка текстов (чанки 3500,
+      Markdown-сущности, 429-ретраи), фото/документы, getFile с проверкой
+      пути, download (≤20 МБ).
+- [x] `telegram/security.js` — `authorize`: точный числовой owner, только
+      личный чат (`from.id === chat.id`), без ботов; `safeTools`: агенту
+      из удалёнки только `text_stats` (без terminal/fs/browser/mcp/project).
+- [x] `telegram/state.js` — `data/telegram/state.sqlite` (node:sqlite,
+      BEGIN EXCLUSIVE): `seen` (dedup update_id, персистентный), `jobs`
+      (очередь ≤5), `convs` (границы диалога/задач — локальные ID не
+      раскрываются), `prefs`, `confirms` (разовые подтверждения, TTL 2 мин),
+      `files` (BLOB ≤2 МиБ, ≤50), `audit` (последние 2000 событий, без
+      содержимого).
+- [x] `telegram/files.js` — сохранение вложений по magic-байтам
+      (txt/png/jpg), без user-путей, квота BLOB.
+- [x] `telegram/gate.js` — межпроцессная SQLite-замок
+      (worker-lock.sqlite): один worker; ОС освобождает при смерти
+      процесса (без pid-файлов).
+- [x] `telegram/service.js` — команды /start /help /stop /new /status
+      /tasks /continue /result /files /history /memory /load /unload;
+      очередь serializована; rate-limit 20/мин на owner (/stop мимо);
+      notBefore (стале-сообщения игнорируются); epoch-abort;
+      подтверждения разовые (2 мин); сжатие через core/compress
+      (бюджет — config.limits); удалённая память kind `telegram:<owner>`;
+      /load и /unload блокируются (lifecycle — только локально).
+- [x] `telegram/settings.js` — `data/telegram/settings.json` (атомарно,
+      0600); токен бота — Windows DPAPI в
+      `%LOCALAPPDATA%\LokalAI-Telegram\token.dpapi` (не в argv, не в git);
+      worker без admin-прав (`assertStandard`); detached-запуск worker
+      (portable node); статус-heartbeat status.json (10 с).
+- [x] `telegram/worker.js` — production-вход: Windows only, loopback-only
+      (`engine.host === 127.0.0.1`), getMe + webhook-конфликт, 401/409 →
+      стоп, backoff 1 с→60 с, общие лимиты из config.limits
+      (defaultTokenBudget, maxAgentSteps, maxToolResultChars); смена
+      revision/выключение → стоп.
+- [x] `telegram/control.js` — локальный CLI: `disable` (аварийный стоп
+      без GUI), `start`, `status`, `identify` (User ID по challenge в
+      личном чате — только при выключенной интеграции, без авто-
+      изменений).
+- [x] `telegram/autostart.ps1` — Task Scheduler: задача
+      `LokalAI-Telegram-<hash>` (root+user), AtLogOn, Limited (не админ),
+      IgnoreNew, 3 рестарта, StartWhenAvailable, батарея OK.
+- [x] `telegram/ipc.js` + `main/main.js` + `main/preload.js` — каналы
+      telegram:settings/save/disable/check/autostart (whitelist).
+- [x] `renderer/telegram-panel.js` + `.css` — панель в дашборде: токен,
+      User ID, шаги (1–12), инструменты, включение, автозапуск Windows
+      (Install/Remove), журнал (без содержимого), «Отключить удалённый
+      доступ».
+- [x] `core/db.js` — close/переиспользование store для общего доступа
+      worker'а к `data/lokalai.sqlite`.
+- [x] `telegram/test/remote.test.js` — 18 mock-сценариев (локальный
+      HTTP-mock Bot API и llama-server, без сети): authorize,
+      dedup/confirms, allowlist, files, service (очередь, /stop, история/
+      память, temp-файлы, restart, fail-closed /load-/unload, rate-limit),
+      межпроцессный gate, polling/backoff/offset, Unicode/Markdown/429,
+      image types, перепрошённые ID, сжатие, core llm клиент.
+      **18/18 PASS**.
+- [x] Windows-особенность тестов: after-хуки node:test исполняются в
+      порядке регистрации — fixture закрывает все SQLite-хэндлы
+      (svc/store/state) перед удалением temp-каталога; `rmTemp()`
+      ретраит EPERM/EBUSY (ОС освобождает файлы с задержкой).
+- Известные ограничения: один owner, только личный чат; ≤20 сообщ./мин;
+  вложения ≤2 МиБ (txt/png/jpg); удалённые инструменты только
+  `text_stats`; токен DPAPI-по-пользователю (локальный агент с
+  терминалом под тем же Windows-пользователем может прочитать — поэтому
+  инструменты ограничены); /load и /unload — только локально.
+
 ## Как возобновить
 1. Прочитать `ARCHITECTURE.md` и этот файл.
 2. Проверить движок: `runtime\node\node.exe core\engine-cli.js status`.
 3. Проверить supervisor: `runtime\node\node.exe core\supervisor-cli.js status`.
 4. Прогнать тесты (мокрого цикла, реальный сервер НЕ трогают):
-   `runtime\node\node.exe tests\run-all.js`.
+   `runtime\node\node.exe tests\run-all.js` и
+   `runtime\node\node.exe telegram\test\remote.test.js`.
 5. GUI-смок (реальный сервер НЕ трогает, только запрос к модели):
    `node_modules\electron\dist\electron.exe . --smoke-test --chat-smoke`.
 6. Headless UI-проверка (нужен реальный движок с загруженной моделью!):
@@ -355,3 +426,13 @@
   user-сообщения). loop-guard: `action-cycle` теперь требует ≥2
   различных действия в цикле (постоянный повтор — на
   maxSameActionRepeats/noProgress). RUN-ALL PASS (10 тестов).
+- 2026-11-29: Telegram Remote Assistant завершён: worker (portable node,
+  без Electron), Bot API (long polling, backoff, 429), security (owner,
+  личный чат, safeTools), state.sqlite (dedup, очередь, confirms, files,
+  audit), gate (межпроцессный SQLite-замок), service (команды, rate-limit,
+  сжатие, удалённая память), DPAPI-токен, GUI-панель, автозапуск
+  (Task Scheduler), control CLI (disable/start/status/identify).
+  Тесты: telegram/test/remote.test.js — 18/18 PASS (mock, без
+  сети/модели). Исправлен Windows-особый cleanup в тесте (закрыть
+  SQLite-хэндлы перед rm, retry EPERM/EBUSY). Обновлены README/
+  PROGRESS/ARCHITECTURE.

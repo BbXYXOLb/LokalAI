@@ -29,6 +29,11 @@ const INVOKE_CHANNELS = [
   'loop:check',
   'loop:reset',
   'compression:status',
+  'telegram:settings',
+  'telegram:save',
+  'telegram:disable',
+  'telegram:check',
+  'telegram:autostart',
 ];
 const SEND_CHANNELS = ['chat:abort'];
 const ON_CHANNELS = ['monitor:tick', 'chat:delta', 'chat:reasoning', 'chat:step'];

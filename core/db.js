@@ -26,6 +26,9 @@ function openDb(file) {
   dbFile = path.resolve(dbFile);
   ensureDir(path.dirname(dbFile));
   const db = new DatabaseSync(dbFile);
+  // Совместная работа нескольких процессов с одной БД (GUI + Telegram-
+  // worker): не падаем с SQLITE_BUSY сразу, а ждём до 5 секунд.
+  db.exec('PRAGMA busy_timeout = 5000;');
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA synchronous = NORMAL;');
   return db;
