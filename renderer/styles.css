@@ -26,6 +26,7 @@ header {
   border-bottom: 1px solid var(--border);
 }
 header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+.spacer { flex: 1; }
 .muted { color: var(--muted); font-size: 12px; }
 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); display: inline-block; }
 .dot.ok { background: var(--accent); }
@@ -101,3 +102,41 @@ button.danger:hover { background: #4a2c30; }
 .row b { font-weight: 600; text-align: right; }
 .btn-row { display: flex; gap: 8px; margin-top: 8px; }
 #engine-note { font-size: 12px; min-height: 16px; margin: 8px 0 0; }
+/* --- списки: диалоги, задачи, память --- */
+.item-list { display: flex; flex-direction: column; gap: 2px; max-height: 180px; overflow-y: auto; margin: 4px 0; }
+.item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.item:hover { background: #24303c; }
+.item.active { background: #27415f; }
+.item .txt { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.item .del { border: none; background: none; color: var(--muted); padding: 0 2px; font-size: 12px; cursor: pointer; }
+.item .del:hover { color: var(--danger); }
+.item.st-in_progress { border-left: 2px solid var(--accent); }
+.item.st-failed { border-left: 2px solid var(--danger); }
+.item.st-done { opacity: .55; }
+.item.st-pending { opacity: .8; }
+.item .badge { font-size: 10px; color: var(--muted); }
+.mem-add { display: flex; gap: 6px; margin-top: 6px; }
+.mem-add input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.mem-add input:focus { outline: none; border-color: var(--accent); }
+button.mini { padding: 4px 8px; font-size: 12px; }

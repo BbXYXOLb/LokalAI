@@ -1,11 +1,17 @@
 'use strict';
 // Renderer: чат + дашборд. Общение с main-процессом — только через window.api (preload).
+// Живой ответ управляет core/chat-turn.js (window.ChatTurn): один активный
+// ход, один элемент ответа, идемпотентные терминальные события — повторные
+// ответы и «зависший» статус исключены по построению.
 const $ = (sel) => document.querySelector(sel);
 
-let messages = [];
+let messages = []; // история для LLM: [{role, content}]
 let generating = false;
+let currentConvId = null;
 let currentAssistantEl = null;
 let currentReasoningEl = null;
+
+const turn = window.ChatTurn.createChatTurnManager();
 
 function addMsg(role, text) {
   const el = document.createElement('div');
@@ -24,52 +30,69 @@ function setGenerating(g) {
   $('#btn-send').disabled = g;
   $('#btn-abort').disabled = !g;
 }
+// Статус-строка — из turn-менеджера (единственный источник истины).
+function syncStatus() {
+  const st = turn.status();
+  if (st === 'reasoning') $('#chat-meta').textContent = 'Думает…';
+  else if (st === 'streaming') $('#chat-meta').textContent = 'Генерация…';
+}
+// Итоговая строка после finalize хода.
+function metaFor(t, res) {
+  let meta = '';
+  if (res && res.aborted) {
+    meta = 'Остановлено';
+  } else if (res && res.ok) {
+    if (res.usage && res.usage.total_tokens != null) meta += res.usage.total_tokens + ' токенов';
+    if (res.timing && res.timing.ms != null) meta += (meta ? ', ' : '') + (res.timing.ms / 1000).toFixed(1) + ' с';
+    if (res.timing && res.timing.tokPerSec != null) meta += ', ' + res.timing.tokPerSec + ' ток/с';
+    if (res.compression && res.compression.did) meta += (meta ? ', ' : '') + 'контекст сжат: ' + res.compression.before + '→' + res.compression.after + ' ток.';
+  } else if (t && t.error) {
+    meta = 'Ошибка: ' + t.error;
+  }
+  $('#chat-meta').textContent = meta || 'Готово';
+}
 
 async function send() {
   const input = $('#input');
   const text = input.value.trim();
   if (!text || generating) return;
   input.value = '';
+  currentAssistantEl = null;
+  currentReasoningEl = null;
   addMsg('user', text);
   messages.push({ role: 'user', content: text });
+  turn.start(text);
   setGenerating(true);
-  currentReasoningEl = null;
-  currentAssistantEl = null;
-  $('#chat-meta').textContent = 'Подключение…';
+  syncStatus();
+  let res = null;
   try {
-    const res = await window.api.invoke('chat:send', {
+    res = await window.api.invoke('chat:send', {
       messages,
       temperature: 0.7,
       maxTokens: 4096,
     });
     if (res.ok) {
-      messages.push({ role: 'assistant', content: res.content });
-      const t = res.timing || {};
-      let meta = '';
-      if (res.usage && res.usage.total_tokens != null) meta += res.usage.total_tokens + ' токенов';
-      if (t.ms != null) meta += (meta ? ', ' : '') + (t.ms / 1000).toFixed(1) + ' с';
-      if (t.tokPerSec != null) meta += ', ' + t.tokPerSec + ' ток/с';
-      $('#chat-meta').textContent = meta;
+      if (res.content) messages.push({ role: 'assistant', content: res.content }); // в т.ч. фрагмент при «Стоп»
+      turn.done(res);
     } else if (res.aborted) {
-      if (currentAssistantEl) currentAssistantEl.textContent += ' [остановлено]';
-      else if (currentReasoningEl) currentReasoningEl.textContent += ' [остановлено]';
-      $('#chat-meta').textContent = 'Остановлено';
+      if (res.content) messages.push({ role: 'assistant', content: res.content });
+      turn.stop();
     } else {
-      if (currentAssistantEl) {
-        currentAssistantEl.textContent += (currentAssistantEl.textContent ? '\n' : '') + '[Ошибка: ' + res.error + ']';
-      }
-      $('#chat-meta').textContent = 'Ошибка: ' + res.error;
-      $('#status-dot').className = 'dot err';
+      turn.fail(res.error || 'ошибка');
     }
   } catch (e) {
-    $('#chat-meta').textContent = 'Ошибка: ' + (e && e.message ? e.message : e);
-    $('#status-dot').className = 'dot err';
-  } finally {
-    if (currentReasoningEl) currentReasoningEl.classList.add('done');
-    currentAssistantEl = null;
-    currentReasoningEl = null;
-    setGenerating(false);
+    turn.fail(e && e.message ? e.message : String(e));
   }
+  const t = turn.finalize();
+  if (t && t.error === 'stopped' && currentAssistantEl) {
+    currentAssistantEl.textContent += ' [остановлено]';
+  }
+  if (currentReasoningEl) currentReasoningEl.classList.add('done');
+  currentAssistantEl = null;
+  currentReasoningEl = null;
+  setGenerating(false);
+  metaFor(t, res);
+  refreshConversations(); // автозаголовок / порядок диалогов
 }
 
 function renderEngine(eng) {
@@ -110,26 +133,177 @@ async function engineStop() {
   setEngineBusy(r.ok ? '' : 'Ошибка: ' + r.error);
 }
 
+// ---------- стриминг (данные — из turn-менеджера) ----------
 window.api.on('chat:delta', (d) => {
   window.__lastDelta = d.content; // для smoke-теста и отладки
-  if (!currentAssistantEl) currentAssistantEl = addMsg('assistant', '');
-  currentAssistantEl.textContent = d.content;
-  $('#chat-meta').textContent = 'Генерация…';
-  scrollBottom();
+  if (turn.assistantDelta(d.delta)) {
+    if (!currentAssistantEl) currentAssistantEl = addMsg('assistant', '');
+    const a = turn.activeTurn();
+    currentAssistantEl.textContent = a.assistant;
+    syncStatus();
+    scrollBottom();
+  }
 });
 window.api.on('chat:reasoning', (d) => {
-  if (!currentReasoningEl) {
-    currentReasoningEl = addMsg('reasoning', '');
-    $('#chat-meta').textContent = 'Думает…';
+  if (turn.reasoningDelta(d.delta)) {
+    if (!currentReasoningEl) currentReasoningEl = addMsg('reasoning', '');
+    const a = turn.activeTurn();
+    currentReasoningEl.textContent = a.reasoning;
+    syncStatus();
+    scrollBottom();
   }
-  currentReasoningEl.textContent = d.content;
-  scrollBottom();
 });
 window.api.on('monitor:tick', (snap) => renderDash(snap));
 
+// ---------- история диалогов (SQLite, через main) ----------
+function renderHistory(history) {
+  turn.reset();
+  currentAssistantEl = null;
+  currentReasoningEl = null;
+  messages = [];
+  $('#messages').innerHTML = '';
+  for (const m of history || []) {
+    if (m.role === 'user') {
+      addMsg('user', m.content || '');
+      messages.push({ role: 'user', content: m.content || '' });
+    } else if (m.role === 'assistant') {
+      if (m.reasoning) {
+        const r = addMsg('reasoning', m.reasoning);
+        r.classList.add('done');
+      }
+      addMsg('assistant', m.content || '');
+      messages.push({ role: 'assistant', content: m.content || '' });
+    }
+  }
+  scrollBottom();
+}
+async function openConversation(id) {
+  if (turn.isActive()) {
+    turn.stop();
+    turn.finalize();
+  }
+  const r = await window.api.invoke('conversations:open', id);
+  currentConvId = r.current;
+  renderHistory(r.messages);
+  setGenerating(false);
+  $('#chat-meta').textContent = '';
+  refreshConversations();
+}
+async function refreshConversations() {
+  let data;
+  try {
+    data = await window.api.invoke('conversations:list');
+  } catch (e) {
+    return;
+  }
+  if (data.current != null) currentConvId = data.current;
+  const el = $('#conv-list');
+  el.innerHTML = '';
+  for (const c of data.items || []) {
+    const item = document.createElement('div');
+    item.className = 'item' + (c.id === data.current ? ' active' : '');
+    const txt = document.createElement('span');
+    txt.className = 'txt';
+    txt.textContent = c.title;
+    const del = document.createElement('button');
+    del.className = 'del';
+    del.textContent = '✕';
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      window.api.invoke('conversations:delete', c.id).then((r) => {
+        refreshConversations();
+        if (r && r.current !== currentConvId) openConversation(r.current);
+      });
+    });
+    item.appendChild(txt);
+    item.appendChild(del);
+    item.addEventListener('click', () => openConversation(c.id));
+    el.appendChild(item);
+  }
+}
+
+// ---------- задачи (включая восстановленные после перезапуска) ----------
+async function refreshTasks() {
+  let tasks;
+  try {
+    tasks = await window.api.invoke('tasks:list');
+  } catch (e) {
+    return;
+  }
+  const el = $('#tasks-list');
+  el.innerHTML = '';
+  for (const t of tasks || []) {
+    const item = document.createElement('div');
+    item.className = 'item st-' + (t.status || 'pending');
+    const txt = document.createElement('span');
+    txt.className = 'txt';
+    txt.textContent = t.title;
+    const badge = document.createElement('span');
+    badge.className = 'badge';
+    badge.textContent =
+      t.status === 'in_progress' ? 'выполняется' : t.status === 'failed' ? 'ошибка' : t.status === 'done' ? 'готово' : 'ожидает';
+    const del = document.createElement('button');
+    del.className = 'del';
+    del.textContent = '✕';
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      window.api.invoke('tasks:delete', t.id).then(refreshTasks);
+    });
+    item.appendChild(txt);
+    item.appendChild(badge);
+    item.appendChild(del);
+    el.appendChild(item);
+  }
+}
+
+// ---------- память ----------
+async function refreshMemory() {
+  let items;
+  try {
+    items = await window.api.invoke('memory:list', {});
+  } catch (e) {
+    return;
+  }
+  const el = $('#memory-list');
+  el.innerHTML = '';
+  for (const m of items || []) {
+    const item = document.createElement('div');
+    item.className = 'item';
+    const txt = document.createElement('span');
+    txt.className = 'txt';
+    txt.textContent = m.text;
+    const del = document.createElement('button');
+    del.className = 'del';
+    del.textContent = '✕';
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      window.api.invoke('memory:delete', m.id).then(refreshMemory);
+    });
+    item.appendChild(txt);
+    item.appendChild(del);
+    el.appendChild(item);
+  }
+}
+async function addMemory() {
+  const input = $('#mem-input');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  await window.api.invoke('memory:add', { text, kind: 'fact', importance: 1 });
+  refreshMemory();
+}
+
+// ---------- инициализация ----------
 window.api.invoke('app:ready').then((info) => {
   if (info.modelId) $('#model-name').textContent = info.modelId;
-  addMsg('assistant', 'Привет! Я LokalAI — локальный ИИ-ассистент. Модель работает на твоём компьютере.');
+  const hist = info.history || [];
+  renderHistory(hist);
+  if (!hist.length) {
+    addMsg('assistant', 'Привет! Я LokalAI — локальный ИИ-ассистент. Модель работает на твоём компьютере.');
+  }
+  refreshConversations();
+  refreshTasks();
+  refreshMemory();
 });
 window.api.invoke('engine:status').then((s) => renderEngine(s && s.engine));
 
@@ -148,5 +322,18 @@ $('#btn-emergency').addEventListener('click', async () => {
 });
 $('#btn-load').addEventListener('click', engineStart);
 $('#btn-unload').addEventListener('click', engineStop);
+$('#btn-conv-new').addEventListener('click', async () => {
+  const r = await window.api.invoke('conversations:new');
+  currentConvId = r.current;
+  renderHistory([]);
+  setGenerating(false);
+  $('#chat-meta').textContent = '';
+  addMsg('assistant', 'Новый диалог. Чем помочь?');
+  await refreshConversations();
+});
+$('#mem-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') addMemory();
+});
+$('#btn-mem-add').addEventListener('click', addMemory);
 $('#win-min').addEventListener('click', () => window.api.invoke('win:minimize'));
 $('#win-close').addEventListener('click', () => window.api.invoke('win:close'));

@@ -21,6 +21,13 @@ function assert(cond, msg) {
   const MOCK = `node ${path.join(__dirname, '..', 'tools', 'mock-server.js')}`;
   engine.setMode('local');
   try {
+    // Чистое состояние: тест не зависит от накопленного счёта перезапусков
+    // и от «зависшего» starting-флага предыдущих запусков.
+    const stInit = sup.readState();
+    stInit.restarts = 0;
+    stInit.starting = false;
+    sup.writeState(stInit);
+
     // 1) старт mock
     const r1 = await engine.startLocal({ command: MOCK, port: PORT, host: '127.0.0.1', force: true });
     assert(r1.status.running === true, 'mock запущен');
@@ -56,6 +63,8 @@ function assert(cond, msg) {
   } finally {
     const supst = sup.readState();
     supst.managed = false;
+    supst.restarts = 0;
+    supst.starting = false;
     sup.writeState(supst);
     engine.setMode('wsl');
   }

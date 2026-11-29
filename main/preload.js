@@ -12,6 +12,21 @@ const INVOKE_CHANNELS = [
   'app:quit',
   'win:minimize',
   'win:close',
+  'conversations:list',
+  'conversations:open',
+  'conversations:new',
+  'conversations:title',
+  'conversations:delete',
+  'tasks:list',
+  'tasks:create',
+  'tasks:update',
+  'tasks:delete',
+  'memory:list',
+  'memory:add',
+  'memory:delete',
+  'loop:check',
+  'loop:reset',
+  'compression:status',
 ];
 const SEND_CHANNELS = ['chat:abort'];
 const ON_CHANNELS = ['monitor:tick', 'chat:delta', 'chat:reasoning'];

@@ -71,7 +71,45 @@ function chatStream(messages, opts = {}) {
     body.stream_options = { include_usage: true };
     const payload = JSON.stringify(body);
 
-    const req = http.request(
+    // Один и только один исход (resolve/reject) — защита от двойного
+    // завершения и «зависшего» статуса в GUI.
+    let settled = false;
+    let content = '';
+    let reasoning = '';
+    let usage = null;
+    let firstTokenAt = null;
+    const t0 = Date.now();
+    let req = null;
+    // Сигнал отмены: принимаем и AbortSignal, и AbortController (в новых
+    // Node контроллер уже не наследует EventTarget — listener только на
+    // самом сигнале).
+    let abortSignal = null;
+    if (opts.signal) {
+      abortSignal =
+        typeof opts.signal.addEventListener === 'function'
+          ? opts.signal
+          : opts.signal.signal || null;
+    }
+    const onAbort = () => {
+      if (req) req.destroy();
+    };
+    const finish = (err, extra) => {
+      if (settled) return;
+      settled = true;
+      if (abortSignal) {
+        try {
+          abortSignal.removeEventListener('abort', onAbort);
+        } catch (err) {
+          /* ignore */
+        }
+      }
+      if (req) req.removeAllListeners();
+      if (err) reject(err);
+      else resolve(Object.assign({ content, reasoning, usage, timing: { ms: Date.now() - t0, tokPerSec: computeTiming(usage, Date.now() - t0), ttft: firstTokenAt ? firstTokenAt - t0 : null } }, extra || {}));
+    };
+    const abortedByUser = () => !!(abortSignal && abortSignal.aborted);
+
+    req = http.request(
       `${base()}/v1/chat/completions`,
       {
         method: 'POST',
@@ -85,15 +123,11 @@ function chatStream(messages, opts = {}) {
         if (res.statusCode !== 200) {
           let errd = '';
           res.on('data', (c) => (errd += c));
-          res.on('end', () => reject(new Error(`HTTP ${res.statusCode}: ${errd}`)));
+          res.on('end', () => finish(new Error(`HTTP ${res.statusCode}: ${errd}`)));
+          res.on('error', () => finish(new Error(`HTTP ${res.statusCode}`)));
           return;
         }
         let buffer = '';
-        let content = '';
-        let reasoning = '';
-        let usage = null;
-        let firstTokenAt = null;
-        const t0 = Date.now();
         res.on('data', (chunk) => {
           buffer += chunk.toString('utf8');
           let idx;
@@ -125,23 +159,26 @@ function chatStream(messages, opts = {}) {
             }
           }
         });
-        res.on('end', () => {
-          const ms = Date.now() - t0;
-          resolve({
-            content,
-            reasoning,
-            usage,
-            timing: { ms, tokPerSec: computeTiming(usage, ms), ttft: firstTokenAt ? firstTokenAt - t0 : null },
-          });
-        });
+        res.on('end', () => finish(null));
+        res.on('error', () => finish(abortedByUser() ? null : new Error('stream error (ошибка потока)')));
       }
     );
-    req.on('error', (e) => reject(e));
-    if (opts.timeoutMs) req.setTimeout(opts.timeoutMs, () => { const err = new Error('stream timeout'); req.destroy(err); });
-    if (opts.signal) {
+    req.on('error', (e) => {
+      if (abortedByUser()) finish(null, { aborted: true });
+      else finish(e);
+    });
+    // Соединение закрылось без 'end': отмена пользователем → мягкое завершение
+    // с накопленным текстом; иначе — ошибка (частичный ответ уже в UI).
+    req.on('close', () => {
+      if (abortedByUser()) finish(null, { aborted: true });
+      else finish(new Error('stream closed (поток закрыт)'));
+    });
+    if (opts.timeoutMs) req.setTimeout(opts.timeoutMs, () => req.destroy(new Error('stream timeout')));
+    if (abortSignal) {
       try {
-        opts.signal.addEventListener('abort', () => req.destroy());
-      } catch (e) {
+        if (abortSignal.aborted) req.destroy(new Error('aborted'));
+        else abortSignal.addEventListener('abort', onAbort);
+      } catch (err) {
         /* ignore */
       }
     }

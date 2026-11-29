@@ -11,7 +11,7 @@
     <span id="status-dot" class="dot"></span>
     <h1>LokalAI</h1>
     <span id="model-name" class="muted"></span>
-    <span style="flex:1"></span>
+    <span class="spacer"></span>
     <button id="btn-emergency" class="danger" title="Остановить текущее действие">■ Экстренный стоп</button>
     <button id="win-min" class="winbtn" title="Свернуть">—</button>
     <button id="win-close" class="winbtn" title="Скрыть в трей">×</button>
@@ -38,6 +38,17 @@
         <button id="btn-unload">Выгрузить</button>
       </div>
       <p id="engine-note" class="muted"></p>
+      <h2>Диалоги</h2>
+      <div id="conv-list" class="item-list"></div>
+      <div class="btn-row"><button id="btn-conv-new" class="mini">＋ Новый</button></div>
+      <h2>Задачи</h2>
+      <div id="tasks-list" class="item-list"></div>
+      <h2>Память</h2>
+      <div id="memory-list" class="item-list"></div>
+      <div class="mem-add">
+        <input id="mem-input" type="text" placeholder="Факт для памяти…" />
+        <button id="btn-mem-add" class="mini">＋</button>
+      </div>
       <h2>GPU</h2>
       <div class="row"><span>VRAM:</span><b id="vram">—</b></div>
       <div class="row"><span>Температура:</span><b id="temp">—</b></div>
@@ -45,6 +56,7 @@
       <div class="row"><span>Мощность:</span><b id="power">—</b></div>
     </aside>
   </main>
+  <script src="../core/chat-turn.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

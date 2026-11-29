@@ -1,0 +1,278 @@
+'use strict';
+// SQLite-хранилище LokalAI (node:sqlite, встроенный модуль Node.js >= 22).
+// Таблицы: conversations, messages, memory, tasks.
+// Используется в main-процессе и в тестах (ядро не импортирует Electron).
+const fs = require('fs');
+const path = require('path');
+const { DatabaseSync } = require('node:sqlite');
+const config = require('./config');
+
+function ensureDir(p) {
+  try {
+    fs.mkdirSync(p, { recursive: true });
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+function sqlNow() {
+  return new Date().toISOString().replace('T', ' ').slice(0, 23);
+}
+
+function openDb(file) {
+  let dbFile = file;
+  if (dbFile === ':memory:') return new DatabaseSync(dbFile);
+  if (!dbFile) dbFile = config.getConfig().paths.sqlite;
+  dbFile = path.resolve(dbFile);
+  ensureDir(path.dirname(dbFile));
+  const db = new DatabaseSync(dbFile);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  return db;
+}
+
+function migrate(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS conversations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL DEFAULT 'Новый диалог',
+      summary TEXT,
+      created TEXT NOT NULL,
+      updated TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      conv_id INTEGER NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL DEFAULT '',
+      reasoning TEXT,
+      usage TEXT,
+      ts TEXT NOT NULL,
+      meta TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conv_id, id);
+    CREATE TABLE IF NOT EXISTS memory (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL DEFAULT 'fact',
+      text TEXT NOT NULL,
+      importance INTEGER NOT NULL DEFAULT 0,
+      created TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS tasks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      context TEXT,
+      steps_json TEXT,
+      updated TEXT NOT NULL
+    );
+  `);
+  // Старые БД (без колонки summary): добавляем, если ещё нет.
+  try {
+    db.exec('ALTER TABLE conversations ADD COLUMN summary TEXT');
+  } catch (e) {
+    /* уже есть */
+  }
+}
+
+function rowToObj(row) {
+  if (!row) return null;
+  const out = {};
+  for (const k of Object.keys(row)) out[k] = row[k];
+  return out;
+}
+
+function jsonCol(s) {
+  if (s == null) return null;
+  try {
+    return JSON.parse(s);
+  } catch (e) {
+    return null;
+  }
+}
+
+function createStore(file) {
+  const db = openDb(file);
+  migrate(db);
+
+  const api = {
+    file: typeof file === 'string' && file !== ':memory:' ? path.resolve(file) : ':memory:',
+    close() {
+      try {
+        db.close();
+      } catch (e) {
+        /* ignore */
+      }
+    },
+
+    // --- conversations ------------------------------------------------
+    createConversation(title) {
+      const now = sqlNow();
+      const r = db.prepare('INSERT INTO conversations (title, created, updated) VALUES (?, ?, ?)').run(title || 'Новый диалог', now, now);
+      return Number(r.lastInsertRowid);
+    },
+    listConversations() {
+      return db.prepare('SELECT * FROM conversations ORDER BY updated DESC, id DESC').all();
+    },
+    getConversation(id) {
+      return rowToObj(db.prepare('SELECT * FROM conversations WHERE id = ?').get(id));
+    },
+    setConversationTitle(id, title) {
+      db.prepare('UPDATE conversations SET title = ?, updated = ? WHERE id = ?').run(title, sqlNow(), id);
+    },
+    // Сводка сжатого контекста (переносится между перезапусками,
+    // чтобы сжатие не вычиталось заново).
+    setConversationSummary(id, summary) {
+      db.prepare('UPDATE conversations SET summary = ? WHERE id = ?').run(summary || null, id);
+    },
+    getConversationSummary(id) {
+      const r = db.prepare('SELECT summary FROM conversations WHERE id = ?').get(id);
+      return r && r.summary ? r.summary : null;
+    },
+    touchConversation(id) {
+      db.prepare('UPDATE conversations SET updated = ? WHERE id = ?').run(sqlNow(), id);
+    },
+    deleteConversation(id) {
+      db.prepare('DELETE FROM messages WHERE conv_id = ?').run(id);
+      db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
+    },
+
+    // --- messages -----------------------------------------------------
+    addMessage(convId, { role, content, reasoning, usage, meta }) {
+      const r = db
+        .prepare('INSERT INTO messages (conv_id, role, content, reasoning, usage, ts, meta) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(
+          convId,
+          role,
+          content == null ? '' : content,
+          reasoning || null,
+          usage ? JSON.stringify(usage) : null,
+          sqlNow(),
+          meta ? JSON.stringify(meta) : null
+        );
+      return Number(r.lastInsertRowid);
+    },
+    listMessages(convId, limit) {
+      const lim = limit || 500;
+      const rows = db.prepare('SELECT * FROM messages WHERE conv_id = ? ORDER BY id ASC LIMIT ?').all(convId, lim);
+      return rows.map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        reasoning: m.reasoning,
+        usage: jsonCol(m.usage),
+        ts: m.ts,
+        meta: jsonCol(m.meta),
+      }));
+    },
+    countMessages(convId) {
+      const r = db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conv_id = ?').get(convId);
+      return Number(r.n);
+    },
+    lastMessagesBefore(convId, beforeId, limit) {
+      const lim = limit || 200;
+      const rows = db.prepare('SELECT * FROM messages WHERE conv_id = ? AND id < ? ORDER BY id DESC LIMIT ?').all(convId, beforeId, lim).reverse();
+      return rows.map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        reasoning: m.reasoning,
+        usage: jsonCol(m.usage),
+        ts: m.ts,
+        meta: jsonCol(m.meta),
+      }));
+    },
+
+    // --- memory -------------------------------------------------------
+    addMemory(kind, text, importance) {
+      const r = db
+        .prepare('INSERT INTO memory (kind, text, importance, created) VALUES (?, ?, ?, ?)')
+        .run(kind || 'fact', text, importance == null ? 0 : importance, sqlNow());
+      return Number(r.lastInsertRowid);
+    },
+    listMemory(limit) {
+      const lim = limit || 200;
+      return db.prepare('SELECT * FROM memory ORDER BY importance DESC, id DESC LIMIT ?').all(lim);
+    },
+    // Простой поиск по ключевым словам (без эмбеддингов — по ARCHITECTURE.md).
+    searchMemory(query, limit) {
+      const words = String(query || '')
+        .toLowerCase()
+        .split(/[^a-zа-яё0-9_]+/i)
+        .filter((w) => w.length >= 3);
+      const lim = limit || 50;
+      if (!words.length) return api.listMemory(lim);
+      const like = words.map(() => 'text LIKE ?');
+      const params = words.map((w) => `%${w}%`);
+      try {
+        return db.prepare(`SELECT * FROM memory WHERE ${like.join(' OR ')} ORDER BY importance DESC, id DESC LIMIT ?`).all(...params, lim);
+      } catch (e) {
+        return [];
+      }
+    },
+    deleteMemory(id) {
+      db.prepare('DELETE FROM memory WHERE id = ?').run(id);
+    },
+
+    // --- tasks ---------------------------------------------------------
+    createTask({ title, status, context, steps }) {
+      const r = db
+        .prepare('INSERT INTO tasks (title, status, context, steps_json, updated) VALUES (?, ?, ?, ?, ?)')
+        .run(title || 'Задача', status || 'pending', context ? JSON.stringify(context) : null, steps ? JSON.stringify(steps) : null, sqlNow());
+      return Number(r.lastInsertRowid);
+    },
+    updateTask(id, patch) {
+      const cur = rowToObj(db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
+      if (!cur) return null;
+      let ctx = patch.context != null ? patch.context : cur.context;
+      if (ctx != null && typeof ctx !== 'string') ctx = JSON.stringify(ctx);
+      let steps = patch.steps != null ? patch.steps : jsonCol(cur.steps_json);
+      const stepsStr = steps ? JSON.stringify(steps) : null;
+      db.prepare('UPDATE tasks SET title = ?, status = ?, context = ?, steps_json = ?, updated = ? WHERE id = ?').run(
+        patch.title != null ? patch.title : cur.title,
+        patch.status || cur.status,
+        ctx,
+        stepsStr,
+        sqlNow(),
+        id
+      );
+      return api.getTask(id);
+    },
+    getTask(id) {
+      const t = rowToObj(db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
+      if (t) {
+        t.steps = jsonCol(t.steps_json);
+        t.context = jsonCol(t.context);
+      }
+      return t;
+    },
+    listTasks(status) {
+      const rows = status
+        ? db.prepare('SELECT * FROM tasks WHERE status = ? ORDER BY updated DESC, id DESC').all(status)
+        : db.prepare('SELECT * FROM tasks ORDER BY updated DESC, id DESC').all();
+      return rows.map((t) => {
+        t.steps = jsonCol(t.steps_json);
+        t.context = jsonCol(t.context);
+        return t;
+      });
+    },
+    // Незавершённые задачи (для восстановления после перезапуска).
+    listPending() {
+      return db
+        .prepare("SELECT * FROM tasks WHERE status IN ('pending', 'in_progress', 'failed') ORDER BY updated ASC, id ASC")
+        .all()
+        .map((t) => {
+          t.steps = jsonCol(t.steps_json);
+          t.context = jsonCol(t.context);
+          return t;
+        });
+    },
+    deleteTask(id) {
+      db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
+    },
+  };
+
+  return api;
+}
+
+module.exports = { createStore, sqlNow };
