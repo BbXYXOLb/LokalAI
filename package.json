@@ -1,0 +1,18 @@
+{
+  "name": "lokalai",
+  "productName": "LokalAI",
+  "version": "0.1.0",
+  "description": "LokalAI — локальная агентная оболочка для локальной LLM (llama.cpp в WSL2)",
+  "main": "main/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron .",
+    "engine:status": "node core/engine-cli.js status",
+    "engine:start": "node core/engine-cli.js start",
+    "engine:stop": "node core/engine-cli.js stop",
+    "engine:chat": "node core/llm-cli.js",
+    "test": "node tests/run-all.js"
+  },
+  "license": "MIT"
+}

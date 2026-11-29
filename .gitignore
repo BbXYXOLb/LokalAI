@@ -1,0 +1,39 @@
+# Node
+node_modules/
+
+# Portable runtime (self-contained Node.js — не коммитим)
+runtime/
+
+# Runtime data (SQLite, логи, браузер, проекты)
+data/
+!data/.gitkeep
+
+# Build / packaging output
+dist/
+release/
+out/
+
+# Logs
+*.log
+logs/
+data/*.log
+
+# SQLite
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite3
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Env
+.env
+.env.*
+
+# Local Playwright browsers (если ставим локально)
+browsers/

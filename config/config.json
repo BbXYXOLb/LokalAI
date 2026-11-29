@@ -1,0 +1,66 @@
+{
+  "app": {
+    "name": "LokalAI",
+    "lang": "ru",
+    "version": "0.1.0"
+  },
+  "engine": {
+    "distro": "Ubuntu-24.04",
+    "launchScript": "/home/grigory/ai-build/recipes-qwen3.8-27b-5070ti/pi2-llama-server",
+    "serverBin": "/home/grigory/ai-build/llama.cpp/build/bin/llama-server",
+    "model": "/mnt/d/AI-Models/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF/Huihui-Qwen3.8-27B-abliterated-GSQ-RCO-IQ3_S-mtp.gguf",
+    "draftVocab": "/home/grigory/ai-build/recipes-qwen3.8-27b-5070ti/draft-vocab-generic.txt",
+    "host": "127.0.0.1",
+    "port": 8003,
+    "apiKey": "llamacpp",
+    "modelId": "huihui-qwen3.8-27b-abliterated-gsq-rco-iq3-s",
+    "contextSize": 131072,
+    "logPath": "data/llama-server.log",
+    "pidFile": "data/llama-server.pid",
+    "readyTimeoutSec": 300,
+    "reuseIfRunning": true
+  },
+  "monitor": {
+    "intervalMs": 1000,
+    "useNvidiaSmi": true,
+    "nvidiaSmiQuery": "memory.used,memory.total,temperature.gpu,utilization.gpu,power.draw"
+  },
+  "limits": {
+    "maxAgentSteps": 40,
+    "maxToolResultChars": 20000,
+    "historyMaxMessages": 1000,
+    "defaultTokenBudget": 24000,
+    "maxConcurrentTools": 1
+  },
+  "paths": {
+    "dataDir": "data",
+    "projectsDir": "data/projects",
+    "browserProfile": "data/browser",
+    "sqlite": "data/lokalai.sqlite"
+  },
+  "safety": {
+    "confirmDangerous": true,
+    "agentCanDisableSafety": false,
+    "sandboxRoot": "data/projects",
+    "allowedReadPaths": ["D:\\LokalAI"],
+    "allowedWritePaths": ["D:\\LokalAI\\data\\projects", "D:\\LokalAI\\data"],
+    "blockedCommandPatterns": [
+      "rm -rf /",
+      "rm -rf ~",
+      "rm -rf /*",
+      "mkfs",
+      "dd if=",
+      "shutdown",
+      "reboot",
+      "sudo ",
+      "chmod -R 777",
+      "> /dev/",
+      "history -c"
+    ],
+    "maxSameActionRepeats": 3,
+    "maxLoops": 25
+  },
+  "mcp": {
+    "servers": []
+  }
+}
