@@ -38,25 +38,116 @@ function computeTiming(usage, ms) {
   return tokPerSec;
 }
 
+// Нормализация tool_calls (non-stream): [{ id, type:'function', function:{name,arguments} }].
+// arguments может быть JSON-строкой — парсим в объект (не удалось — строка).
+function normalizeToolCalls(raw) {
+  if (!Array.isArray(raw)) return null;
+  const out = [];
+  for (const tc of raw) {
+    if (!tc || !tc.function || !tc.function.name) continue;
+    let args = tc.function.arguments;
+    if (typeof args === 'string') {
+      try {
+        args = JSON.parse(args);
+      } catch (e) {
+        /* оставляем строкой */
+      }
+    }
+    out.push({ id: tc.id || null, name: String(tc.function.name), arguments: args == null ? {} : args });
+  }
+  return out.length ? out : null;
+}
+
 async function chatComplete(messages, opts = {}) {
   const e = eng();
   const body = { model: opts.model || e.modelId, messages, stream: false };
   if (opts.temperature != null) body.temperature = opts.temperature;
   if (opts.maxTokens != null) body.max_tokens = opts.maxTokens;
   if (opts.stop) body.stop = opts.stop;
+  if (opts.tools) body.tools = opts.tools;
+  const payload = JSON.stringify(body);
   const t0 = Date.now();
-  const r = await net.httpJson('POST', `${base()}/v1/chat/completions`, {
-    headers: authHeaders(),
-    body,
-    timeoutMs: opts.timeoutMs || 600000,
+  const signal = opts.signal || null;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      try {
+        req.destroy();
+      } catch (er) {
+        /* ignore */
+      }
+    };
+    const finish = (err, data) => {
+      if (settled) return;
+      settled = true;
+      if (signal) {
+        try {
+          signal.removeEventListener('abort', onAbort);
+        } catch (er) {
+          /* ignore */
+        }
+      }
+      if (err || (signal && signal.aborted)) {
+        // Отмена пользователем — не ошибка (агент проверит signal сам).
+        if (signal && signal.aborted) resolve({ content: '', reasoning: '', usage: null, toolCalls: null, aborted: true, timing: { ms: Date.now() - t0, tokPerSec: null } });
+        else reject(err);
+        return;
+      }
+      const ms = Date.now() - t0;
+      const choice = data.choices && data.choices[0];
+      const msg = choice && choice.message ? choice.message : {};
+      const content = typeof msg.content === 'string' ? msg.content : '';
+      const reasoning = msg.reasoning_content || msg.reasoning || '';
+      const usage = data.usage || null;
+      resolve({ content, reasoning, usage, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: normalizeToolCalls(msg.tool_calls), raw: data });
+    };
+    const req = http.request(
+      `${base()}/v1/chat/completions`,
+      {
+        method: 'POST',
+        headers: Object.assign(
+          { 'Content-Type': 'application/json' },
+          authHeaders(),
+          { 'Content-Length': Buffer.byteLength(payload) }
+        ),
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (c) => (data += c));
+        res.on('end', () => {
+          if (res.statusCode !== 200) {
+            finish(new Error(`HTTP ${res.statusCode}: ${data.slice(0, 500)}`));
+            return;
+          }
+          let parsed;
+          try {
+            parsed = JSON.parse(data);
+          } catch (er) {
+            finish(new Error('не-JSON ответ сервера'));
+            return;
+          }
+          finish(null, parsed);
+        });
+        res.on('error', () => finish(new Error('stream error')));
+      }
+    );
+    req.on('error', (e) => {
+      // destroy() при abort даёт 'ECONNRESET' — резолвим как отменённый.
+      finish(signal && signal.aborted ? null : e);
+    });
+    req.setTimeout(opts.timeoutMs || 600000, () => req.destroy(new Error('timeout')));
+    if (signal) {
+      try {
+        if (signal.aborted) req.destroy(new Error('aborted'));
+        else signal.addEventListener('abort', onAbort);
+      } catch (er) {
+        /* ignore */
+      }
+    }
+    req.write(payload);
+    req.end();
   });
-  const ms = Date.now() - t0;
-  const choice = r.data && r.data.choices && r.data.choices[0];
-  const msg = choice && choice.message ? choice.message : {};
-  const content = typeof msg.content === 'string' ? msg.content : '';
-  const reasoning = msg.reasoning_content || msg.reasoning || '';
-  const usage = (r.data && r.data.usage) || null;
-  return { content, reasoning, usage, timing: { ms, tokPerSec: computeTiming(usage, ms) }, raw: r.data };
 }
 
 function chatStream(messages, opts = {}) {
@@ -78,6 +169,8 @@ function chatStream(messages, opts = {}) {
     let reasoning = '';
     let usage = null;
     let firstTokenAt = null;
+    // Накопление tool_calls из дельт (OpenAI-формат: index + фрагменты).
+    let toolCallsAcc = null;
     const t0 = Date.now();
     let req = null;
     // Сигнал отмены: принимаем и AbortSignal, и AbortController (в новых
@@ -93,6 +186,23 @@ function chatStream(messages, opts = {}) {
     const onAbort = () => {
       if (req) req.destroy();
     };
+    const finalizeToolCalls = () => {
+      if (!toolCallsAcc) return null;
+      const out = [];
+      for (const slot of toolCallsAcc) {
+        if (!slot || !slot.name) continue;
+        let args = slot.arguments;
+        if (typeof args === 'string') {
+          try {
+            args = JSON.parse(args);
+          } catch (err) {
+            /* оставляем строкой */
+          }
+        }
+        out.push({ id: slot.id, name: slot.name, arguments: args == null ? {} : args });
+      }
+      return out.length ? out : null;
+    };
     const finish = (err, extra) => {
       if (settled) return;
       settled = true;
@@ -105,7 +215,19 @@ function chatStream(messages, opts = {}) {
       }
       if (req) req.removeAllListeners();
       if (err) reject(err);
-      else resolve(Object.assign({ content, reasoning, usage, timing: { ms: Date.now() - t0, tokPerSec: computeTiming(usage, Date.now() - t0), ttft: firstTokenAt ? firstTokenAt - t0 : null } }, extra || {}));
+      else
+        resolve(
+          Object.assign(
+            {
+              content,
+              reasoning,
+              usage,
+              toolCalls: finalizeToolCalls(),
+              timing: { ms: Date.now() - t0, tokPerSec: computeTiming(usage, Date.now() - t0), ttft: firstTokenAt ? firstTokenAt - t0 : null },
+            },
+            extra || {}
+          )
+        );
     };
     const abortedByUser = () => !!(abortSignal && abortSignal.aborted);
 
@@ -152,6 +274,21 @@ function chatStream(messages, opts = {}) {
                 if (firstTokenAt == null) firstTokenAt = Date.now();
                 content += delta;
                 if (opts.onDelta) opts.onDelta(delta, content);
+              }
+              // tool_calls по дельтам: index + фрагменты name/arguments.
+              if (Array.isArray(d.tool_calls)) {
+                for (const t of d.tool_calls) {
+                  if (!t) continue;
+                  const idx = t.index != null ? t.index : 0;
+                  if (!toolCallsAcc) toolCallsAcc = [];
+                  if (!toolCallsAcc[idx]) toolCallsAcc[idx] = { id: null, name: '', arguments: '' };
+                  const slot = toolCallsAcc[idx];
+                  if (t.id) slot.id = t.id;
+                  if (t.function) {
+                    if (t.function.name) slot.name += t.function.name;
+                    if (typeof t.function.arguments === 'string') slot.arguments += t.function.arguments;
+                  }
+                }
               }
               if (evt.usage) usage = evt.usage;
             } catch (err) {

@@ -1,0 +1,302 @@
+'use strict';
+// Тесты агентного цикла (core/agent.js) с фейковым LLM и инструментами.
+// Без Electron, без сети, без модели.
+const assert = require('assert');
+
+const { createAgent } = require('../core/agent');
+const { createRegistry } = require('../core/tools/registry');
+
+function makeTools() {
+  const store = { files: {} };
+  const reg = createRegistry();
+  const defs = {
+    'fs.write': async (args) => {
+      store.files[args.path] = args.content;
+      return { ok: true, path: args.path };
+    },
+    'fs.read': async (args) => ({ content: store.files[args.path] || '' }),
+    'big': async () => ({ data: 'x'.repeat(30000) }),
+    'repeat': async () => ({ r: 'const' }),
+    'alt': async () => ({ r: 'const' }),
+    'boom': async () => {
+      throw new Error('внутренняя ошибка инструмента');
+    },
+  };
+  for (const n of Object.keys(defs)) {
+    reg.register({
+      name: n,
+      description: n,
+      inputSchema: { type: 'object', properties: {} },
+      run: defs[n],
+    });
+  }
+  return { reg, store };
+}
+
+function tc(id, name, args) {
+  return { id, name, arguments: args };
+}
+
+// Скриптованный фейк LLM: список ответов, каждый либо {toolCalls:[...]}, либо {content}.
+function scriptedLlm(script) {
+  const calls = [];
+  let i = 0;
+  return {
+    calls,
+    chatComplete: async (messages, opts) => {
+      calls.push({ messages: messages.slice(), opts });
+      const step = i < script.length ? script[i] : { content: 'скрипт закончился' };
+      i++;
+      if (step.throw) throw new Error(step.throw);
+      return {
+        content: step.content || '',
+        reasoning: '',
+        usage: step.usage || { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        toolCalls: step.toolCalls || null,
+      };
+    },
+  };
+}
+
+async function main() {
+  // 1) Happy path: tool call → result → финальный ответ.
+  {
+    const { reg, store } = makeTools();
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'fs.write', { path: 'a.txt', content: 'hello' })] },
+      { content: 'Готово: файл создан' },
+    ]);
+    const steps = [];
+    const agent = createAgent({
+      llm,
+      tools: reg,
+      safety: { maxSameActionRepeats: 3, maxLoops: 25 },
+      limits: { maxAgentSteps: 10, maxToolResultChars: 20000 },
+      onStep: (s) => steps.push(s),
+    });
+    const r = await agent.run({ prompt: 'создай файл' });
+    assert.ok(r.ok, 'happy: ok');
+    assert.strictEqual(r.reason, 'done', 'happy: reason done');
+    assert.ok(r.content.includes('файл создан'), 'happy: content');
+    assert.strictEqual(r.steps.length, 1, 'happy: 1 шаг');
+    assert.strictEqual(r.steps[0].kind, 'tool', 'happy: kind tool');
+    assert.strictEqual(r.steps[0].name, 'fs.write', 'happy: инструмент');
+    assert.ok(r.steps[0].ok, 'happy: инструмент ok');
+    assert.ok(store.files['a.txt'] === 'hello', 'happy: файл записан');
+    assert.strictEqual(r.llmCalls, 2, 'happy: 2 вызова LLM');
+    assert.strictEqual(r.usage.total_tokens, 30, 'happy: usage суммируется');
+    const lastMsgs = llm.calls[1].messages;
+    const toolMsg = lastMsgs[lastMsgs.length - 1];
+    assert.strictEqual(toolMsg.role, 'tool', 'happy: tool-роль');
+    assert.strictEqual(toolMsg.tool_call_id, '1', 'happy: tool_call_id');
+    assert.ok(toolMsg.content.includes('"ok":true'), 'happy: tool-результат');
+    // OpenAI-формат tool_calls в истории (llama.cpp не парсит flat-формат).
+    const asstMsg = lastMsgs[lastMsgs.length - 2];
+    assert.strictEqual(asstMsg.role, 'assistant', 'happy: assistant-роль');
+    assert.ok(asstMsg.tool_calls && asstMsg.tool_calls.length === 1, 'happy: tool_calls в истории');
+    assert.strictEqual(asstMsg.tool_calls[0].type, 'function', 'happy: type=function');
+    assert.strictEqual(asstMsg.tool_calls[0].function.name, 'fs.write', 'happy: function.name');
+    assert.strictEqual(typeof asstMsg.tool_calls[0].function.arguments, 'string', 'happy: arguments строкой');
+    assert.strictEqual(asstMsg.tool_calls[0].id, '1', 'happy: id совпадает с tool_call_id');
+    assert.strictEqual(llm.calls[0].messages[0].role, 'system', 'happy: system');
+    assert.ok(Array.isArray(llm.calls[0].opts.tools) && llm.calls[0].opts.tools.length > 0, 'happy: tools в запросе');
+    assert.ok(steps.some((s) => s.kind === 'tool'), 'happy: onStep tool');
+    assert.ok(steps.some((s) => s.kind === 'final' && s.ok === true), 'happy: onStep final');
+    console.log('ok   - agent: happy path');
+  }
+
+  // 2) История передаётся (history перед user-сообщением).
+  {
+    const { reg } = makeTools();
+    const llm = scriptedLlm([{ content: 'ок' }]);
+    const agent = createAgent({ llm, tools: reg });
+    await agent.run({ prompt: 'вопрос', history: [{ role: 'user', content: 'ранее' }, { role: 'assistant', content: 'ответ' }] });
+    const msgs = llm.calls[0].messages;
+    assert.strictEqual(msgs[msgs.length - 1].content, 'вопрос', 'history: последнее — новый вопрос');
+    assert.strictEqual(msgs[msgs.length - 2].content, 'ответ', 'history: порядок сохранён');
+    console.log('ok   - agent: history');
+  }
+
+  // 2b) Ведущий system в history (после сжатия контекста) сливается в одно
+  //     system-сообщение — иначе llama.cpp: «System message must be at the
+  //     beginning» (HTTP 500).
+  {
+    const { reg } = makeTools();
+    const llm = scriptedLlm([{ content: 'ок' }]);
+    const agent = createAgent({ llm, tools: reg });
+    await agent.run({
+      prompt: 'вопрос',
+      history: [{ role: 'system', content: 'СВОДКА: старая часть' }, { role: 'user', content: 'ранее' }, { role: 'assistant', content: 'ответ' }],
+    });
+    const msgs = llm.calls[0].messages;
+    assert.strictEqual(msgs[0].role, 'system', 'sysmerge: system первым');
+    assert.ok(msgs[0].content.indexOf('СВОДКА: старая часть') >= 0, 'sysmerge: сводка в system');
+    assert.strictEqual(msgs.filter((m) => m.role === 'system').length, 1, 'sysmerge: ровно одно system');
+    assert.strictEqual(msgs[1].role, 'user', 'sysmerge: user после system');
+    console.log('ok   - agent: ведущий system из history слит в один');
+  }
+
+  // 3) Ошибка инструмента → agent продолжает (модель видит ошибку).
+  {
+    const { reg } = makeTools();
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'boom', {})] },
+      { content: 'исправил' },
+    ]);
+    const agent = createAgent({ llm, tools: reg });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(r.ok, 'tool-error: ok');
+    assert.ok(!r.steps[0].ok && /внутренняя ошибка инструмента/.test(r.steps[0].result), 'tool-error: шаг с ошибкой');
+    const toolMsg = llm.calls[1].messages[llm.calls[1].messages.length - 1];
+    assert.ok(toolMsg.content.includes('внутренняя ошибка инструмента'), 'tool-error: модель видит ошибку');
+    console.log('ok   - agent: ошибка инструмента');
+  }
+
+  // 4) Неизвестный инструмент → continues.
+  {
+    const { reg } = makeTools();
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'nope', {})] },
+      { content: 'ок' },
+    ]);
+    const agent = createAgent({ llm, tools: reg });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(r.ok, 'unknown-tool: ok');
+    assert.ok(/неизвестный/.test(r.steps[0].result), 'unknown-tool: ошибка в шаге');
+    console.log('ok   - agent: неизвестный инструмент');
+  }
+
+  // 5) Обрезка результата инструмента.
+  {
+    const { reg } = makeTools();
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'big', {})] },
+      { content: 'ок' },
+    ]);
+    const agent = createAgent({ llm, tools: reg, limits: { maxToolResultChars: 5000 } });
+    await agent.run({ prompt: 't' });
+    const toolMsg = llm.calls[1].messages[llm.calls[1].messages.length - 1];
+    assert.ok(toolMsg.content.length < 6000, 'truncate: длина ограничена');
+    assert.ok(/обрезано/.test(toolMsg.content), 'truncate: пометка');
+    console.log('ok   - agent: truncation результата');
+  }
+
+  // 6) loop-guard: одно и то же действие 4 раза подряд → same-action-repeated.
+  {
+    const { reg } = makeTools();
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'repeat', { i: 1 })] },
+      { toolCalls: [tc('2', 'repeat', { i: 1 })] },
+      { toolCalls: [tc('3', 'repeat', { i: 1 })] },
+      { toolCalls: [tc('4', 'repeat', { i: 1 })] },
+      { content: 'не должен дойти' },
+    ]);
+    const agent = createAgent({ llm, tools: reg, safety: { maxSameActionRepeats: 3, maxLoops: 25 } });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(!r.ok, 'guard: не ok');
+    assert.strictEqual(r.reason, 'same-action-repeated', 'guard: reason');
+    assert.strictEqual(r.steps.length, 4, 'guard: 4 действия');
+    assert.ok(r.steps[3].guard && r.steps[3].guard.ok === false, 'guard: вердикт в шаге');
+    console.log('ok   - agent: loop-guard same-action');
+  }
+
+  // 7) loop-guard: повторяющийся результат (мягкий сигнал) — аннотация, цикл жив.
+  {
+    // maxSameActionRepeats=10, maxSameResultRepeats=3: одно и то же действие
+    // с тем же результатом 4 раза подряд → repeated-result (мягкий, ok=true),
+    // а hard-stop (same-action) пока не сработал.
+    const { reg } = makeTools();
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'repeat', {})] },
+      { toolCalls: [tc('2', 'repeat', {})] },
+      { toolCalls: [tc('3', 'repeat', {})] },
+      { toolCalls: [tc('4', 'repeat', {})] },
+      { content: 'остановился' },
+    ]);
+    const agent = createAgent({ llm, tools: reg, safety: { maxSameActionRepeats: 10, maxSameResultRepeats: 3, maxLoops: 25 } });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(r.ok, 'soft-signal: цикл завершился');
+    assert.strictEqual(r.steps.length, 4, 'soft-signal: 4 действия');
+    assert.ok(r.steps[3].guard && r.steps[3].guard.reason === 'repeated-result' && r.steps[3].guard.ok === true, 'soft-signal: вердикт repeated-result');
+    const lastTool = llm.calls[4].messages[llm.calls[4].messages.length - 1];
+    assert.ok(/\[loop-guard:/.test(lastTool.content), 'soft-signal: аннотация в tool-сообщении');
+    console.log('ok   - agent: loop-guard repeated-result (мягкий)');
+  }
+
+  // 8) maxAgentSteps: модель всё время вызывает инструменты.
+  {
+    const { reg } = makeTools();
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'alt', {})] },
+      { toolCalls: [tc('2', 'repeat', {})] },
+      { toolCalls: [tc('3', 'alt', {})] },
+      { toolCalls: [tc('4', 'repeat', {})] },
+      { toolCalls: [tc('5', 'alt', {})] },
+      { content: 'не должен дойти' },
+    ]);
+    const agent = createAgent({ llm, tools: reg, limits: { maxAgentSteps: 5 }, safety: { maxLoops: 50, maxSameActionRepeats: 10 } });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(!r.ok, 'max-steps: не ok');
+    assert.strictEqual(r.reason, 'max-steps', 'max-steps: reason');
+    assert.strictEqual(r.llmCalls, 5, 'max-steps: ровно 5 вызовов');
+    console.log('ok   - agent: maxAgentSteps');
+  }
+
+  // 9) Ошибка LLM → reason llm-error, ok=false, без исключения.
+  {
+    const { reg } = makeTools();
+    const llm = scriptedLlm([{ throw: 'сервер недоступен' }]);
+    const agent = createAgent({ llm, tools: reg });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(!r.ok, 'llm-error: не ok');
+    assert.strictEqual(r.reason, 'llm-error', 'llm-error: reason');
+    assert.ok(/сервер недоступен/.test(r.steps[r.steps.length - 1].error), 'llm-error: текст в шаге');
+    console.log('ok   - agent: llm-error');
+  }
+
+  // 10) Abort до старта → aborted (LLM не вызывался).
+  {
+    const { reg } = makeTools();
+    const llm = scriptedLlm([{ content: 'не должен' }]);
+    const controller = new AbortController();
+    controller.abort();
+    const agent = createAgent({ llm, tools: reg, signal: controller.signal });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(!r.ok, 'abort: не ok');
+    assert.strictEqual(r.reason, 'aborted', 'abort: reason');
+    assert.strictEqual(r.llmCalls, 0, 'abort: LLM не вызывался');
+    console.log('ok   - agent: abort');
+  }
+
+  // 11) Abort во время выполнения (после первого tool-ответа модели).
+  {
+    const { reg } = makeTools();
+    const controller = new AbortController();
+    let callNo = 0;
+    const llm = {
+      chatComplete: async () => {
+        callNo++;
+        if (callNo === 1) return { content: '', toolCalls: [tc('1', 'alt', {})], usage: null };
+        controller.abort(); // отмена между первым tool-результатом и вторым вызовом
+        return { content: '', toolCalls: [tc('2', 'repeat', {})], usage: null };
+      },
+    };
+    const agent = createAgent({ llm, tools: reg, signal: controller.signal });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(!r.ok, 'abort-mid: не ok');
+    assert.strictEqual(r.reason, 'aborted', 'abort-mid: reason');
+    assert.strictEqual(r.llmCalls, 2, 'abort-mid: два вызова LLM');
+    console.log('ok   - agent: abort посреди цикла');
+  }
+}
+
+main().then(
+  () => {
+    console.log('AGENT-MOCK PASS');
+    process.exit(0);
+  },
+  (e) => {
+    console.error('AGENT-MOCK FAIL:', e && e.stack ? e.stack : e);
+    process.exit(1);
+  }
+);

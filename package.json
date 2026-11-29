@@ -17,5 +17,8 @@
   "license": "MIT",
   "devDependencies": {
     "electron": "^45.5.0"
+  },
+  "optionalDependencies": {
+    "playwright": "^1.65.1"
   }
 }

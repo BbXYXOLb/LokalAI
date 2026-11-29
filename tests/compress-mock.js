@@ -42,9 +42,11 @@ function bigMsgs(n) {
   ok(r.did === true, 'сжатие сработало при превышении бюджета');
   ok(calls.length === 1, 'summarizer вызван один раз');
   ok(calls[0].indexOf('Сожми диалог') === 0, 'промпт для суммаризации корректен');
-  ok(r.messages[0].role === 'system' && r.messages[0].content.indexOf('Ты помощник') >= 0, 'ведущий system сохранён');
-  ok(r.messages[1].role === 'system' && r.messages[1].content.indexOf('СВОДКА') >= 0, 'сводка вставлена после system');
-  ok(r.messages.length === 1 + 1 + 4, 'system + сводка + последние 4 сообщения');
+  // Сводка прибита к ведущему system (отдельное system после начала
+  // ломает Jinja-шаблон llama.cpp: «System message must be at the beginning»).
+  ok(r.messages[0].role === 'system' && r.messages[0].content.indexOf('Ты помощник') >= 0 && r.messages[0].content.indexOf('СВОДКА') >= 0, 'ведущий system сохранён со сводкой');
+  ok(r.messages.filter((m) => m.role === 'system').length === 1, 'ровно одно system-сообщение');
+  ok(r.messages.length === 1 + 4, 'system (со сводкой) + последние 4 сообщения');
   ok(r.messages[r.messages.length - 1].content.indexOf('20') >= 0, 'последнее сообщение сохранено');
   ok(r.after < r.before, 'размер уменьшился: ' + r.before + ' -> ' + r.after);
   ok(r.summary && r.summary.indexOf('СВОДКА') >= 0, 'сводка возвращена');
@@ -58,7 +60,20 @@ function bigMsgs(n) {
       return 'НОВАЯ СВОДКА';
     },
   });
-  ok(r2.messages[1].content.indexOf('НОВАЯ СВОДКА') >= 0, 'новая сводка применена');
+  ok(r2.messages[0].content.indexOf('НОВАЯ СВОДКА') >= 0, 'новая сводка применена');
+
+  // 4b) Нет ведущего system: сводка — первое и единственное system-сообщение.
+  const r2b = await compress.prepareMessages(bigMsgs(20), 500, {
+    keepRecent: 4,
+    summarizer: async () => 'СВОДКА БЕЗ HEAD',
+  });
+  ok(r2b.messages[0].role === 'system' && r2b.messages[0].content.indexOf('СВОДКА БЕЗ HEAD') >= 0, 'без head: сводка первым system');
+  ok(r2b.messages.filter((m) => m.role === 'system').length === 1, 'без head: ровно одно system');
+
+  // 4c) applySummary напрямую: head получает сводку, без дублирования system.
+  const merged = compress.applySummary('СВ', [{ role: 'user', content: 'u' }], [{ role: 'system', content: 'head' }]);
+  ok(merged[0].role === 'system' && merged[0].content.indexOf('head') >= 0 && merged[0].content.indexOf('СВ') >= 0, 'applySummary: сводка в head');
+  ok(merged.length === 2, 'applySummary: head + keep, без отдельного system');
 
   // 5) без summarizer — жёсткое урезание (без ошибок)
   const r3 = await compress.prepareMessages(big, 500, { keepRecent: 4, summarizer: null });

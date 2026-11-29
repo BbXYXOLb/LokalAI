@@ -13,19 +13,26 @@ const monitor = require('../core/monitor');
 const db = require('../core/db');
 const compress = require('../core/compress');
 const loopguard = require('../core/loop-guard');
+const toolsIndex = require('../core/tools/index');
+const agentMod = require('../core/agent');
 
 const SMOKE = process.argv.includes('--smoke-test');
 const CHAT_SMOKE = process.argv.includes('--chat-smoke');
 const UI_VERIFY = process.argv.includes('--ui-verify'); // полный прогон живого UI (нужен движок с моделью)
 const UI_VERIFY_RESTORE = process.argv.includes('--ui-verify-restore'); // проверка восстановления после перезапуска
+const AGENT_VERIFY = process.argv.includes('--agent-verify'); // live-проверка агентного пути (Phase 4)
+const AGENT_VERIFY_RESTORE = process.argv.includes('--agent-verify-restore'); // проверка восстановления агентного состояния
 let win = null;
 let tray = null;
 let currentAbort = null;
+let lastChatResult = null; // Phase 4: результат последнего chat:send (для --agent-verify)
 let quitting = false;
 let store = null; // SQLite-хранилище (core/db.js)
 let currentConvId = null; // текущий диалог
 let lastCompression = null; // {did, before, after, at}
 let loopGuard = null; // guard агентного цикла (Phase 4: инструменты)
+let toolRegistry = null; // реестр инструментов (Phase 4)
+let closeMcp = null; // отключить MCP-серверы (Phase 4)
 
 // Автозаголовок: первый вопрос пользователя становится названием диалога.
 function autoTitleConversation(convId, userText) {
@@ -158,7 +165,7 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('chat:send', async (evt, payload) => {
+  const chatSendHandler = async (evt, payload) => {
     const controller = new AbortController();
     currentAbort = controller;
     const convId = currentConvId;
@@ -176,12 +183,12 @@ function registerIpc() {
         store.addMessage(convId, { role: 'user', content: userText });
         autoTitleConversation(convId, userText);
       }
+      const cfg = config.getConfig();
       // 2) Сжатие контекста до запроса (ARCHITECTURE.md §4).
       //    Ошибка сжатия не должна ломать чат — откат на полный список.
       let msgs = reqMsgs;
       let compression = { did: false, before: 0, after: 0 };
       try {
-        const cfg = config.getConfig();
         const budget = (cfg.limits && cfg.limits.defaultTokenBudget) || 24000;
         const existingSummary = store && convId ? store.getConversationSummary(convId) : null;
         const prepared = await compress.prepareMessages(reqMsgs, budget, {
@@ -198,7 +205,88 @@ function registerIpc() {
         compression = { did: false, error: String((e && e.message) || e) };
       }
       lastCompression = Object.assign({ at: Date.now() }, compression);
-      // 3) Стриминг ответа.
+      // 3) Ответ.
+      //    Агентный цикл (Phase 4, ARCHITECTURE.md §5), если собраны инструменты
+      //    и включён config.agent.enabled; иначе обычный стриминг.
+      const agentEnabled = !!(toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText);
+      if (agentEnabled) {
+        const t0 = Date.now();
+        // Агент сам добавляет текущий вопрос (prompt) — передаём историю без него.
+        let splitAt = msgs.length;
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          if (msgs[i] && msgs[i].role === 'user') {
+            splitAt = i;
+            break;
+          }
+        }
+        const prompt = splitAt < msgs.length ? String((msgs[splitAt] && msgs[splitAt].content) || userText) : userText;
+        const history = msgs.slice(0, splitAt);
+        const ag = agentMod.createAgent({
+          llm,
+          tools: toolRegistry,
+          safety: cfg.safety || {},
+          limits: cfg.limits || {},
+          signal: controller.signal,
+          onStep: (s) => {
+            if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+              win.webContents.send('chat:step', s);
+            }
+          },
+        });
+        const r = await ag.run({ prompt, history });
+        const agentInfo = {
+          reason: r.reason,
+          llmCalls: r.llmCalls,
+          steps: (r.steps || []).map((s) => ({ kind: s.kind, name: s.name || null, ok: s.ok, ms: s.ms, error: s.error || undefined })),
+        };
+        // 4) Сохраняем ответ ассистента (usage — сумма всех LLM-вызовов хода).
+        if (store && convId) {
+          store.addMessage(convId, {
+            role: 'assistant',
+            content: r.content || '',
+            usage: r.usage && (r.usage.prompt_tokens != null || r.usage.total_tokens != null) ? r.usage : null,
+            meta: { kind: 'agent', timing: { ms: Date.now() - t0 }, aborted: r.reason === 'aborted', agent: agentInfo },
+          });
+          store.touchConversation(convId);
+        }
+        // Финальный ответ в UI через стриминговый канал (renderer копит дельты).
+        if (r.content && win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+          win.webContents.send('chat:delta', { delta: r.content, content: r.content });
+        }
+        if (r.reason === 'aborted' || controller.signal.aborted) {
+          return {
+            ok: false,
+            aborted: true,
+            error: 'остановлено',
+            convId,
+            content: r.content || null,
+            usage: r.usage || null,
+            agent: agentInfo,
+          };
+        }
+        if (r.reason === 'done') {
+          return {
+            ok: true,
+            content: r.content,
+            reasoning: null,
+            usage: r.usage || null,
+            timing: { ms: Date.now() - t0, tokPerSec: null },
+            convId,
+            compression,
+            agent: agentInfo,
+          };
+        }
+        return {
+          ok: false,
+          error: 'агент остановлен: ' + r.reason,
+          convId,
+          content: r.content || null,
+          usage: r.usage || null,
+          compression,
+          agent: agentInfo,
+        };
+      }
+      // Обычный стриминг (агент выключен или инструменты не собраны).
       const result = await llm.chatStream(msgs, {
         temperature: payload.temperature,
         maxTokens: payload.maxTokens,
@@ -241,6 +329,12 @@ function registerIpc() {
     } finally {
       if (currentAbort === controller) currentAbort = null;
     }
+  };
+
+  ipcMain.handle('chat:send', async (evt, payload) => {
+    const r = await chatSendHandler(evt, payload);
+    lastChatResult = r; // Phase 4: --agent-verify читает результат на main-стороне
+    return r;
   });
 
   ipcMain.on('chat:abort', () => {
@@ -446,6 +540,44 @@ function initDb() {
     store = null;
     currentConvId = null;
   }
+}
+
+// ---------- инструменты + MCP (Phase 4, ARCHITECTURE.md §5, §8) ----------
+// Базовые инструменты (fs/terminal/browser/project) + серверы из config.mcp.servers.
+// Ошибка одного MCP-сервера не мешает остальным (addMcpTools изолирует сбои).
+async function initTools() {
+  try {
+    const cfg = config.getConfig();
+    const reg = toolsIndex.buildTools(cfg);
+    closeMcp = await toolsIndex.addMcpTools(
+      reg,
+      (cfg.mcp && cfg.mcp.servers) || [],
+      (m) => console.log('[mcp] ' + m)
+    );
+    toolRegistry = reg;
+    console.log('[lokalai] инструменты: ' + (reg.names ? reg.names().join(', ') : '—'));
+  } catch (e) {
+    console.error('[lokalai] tools init error:', e);
+    toolRegistry = null;
+  }
+}
+
+function closeTools() {
+  const swallow = (p) => {
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  };
+  try {
+    if (closeMcp) swallow(closeMcp());
+  } catch (e) {
+    /* ignore */
+  }
+  try {
+    if (toolRegistry) swallow(toolRegistry.close());
+  } catch (e) {
+    /* ignore */
+  }
+  closeMcp = null;
+  toolRegistry = null;
 }
 
 // ---------- smoke-тест ----------
@@ -758,7 +890,408 @@ function runUiVerifyRestore() {
   }
 }
 
-// ---------- запуск ----------
+// ---------- live-проверка агента (Phase 4): electron . --agent-verify ----------
+// Полный прогон агентного цикла с реальной моделью и реальными инструментами:
+// fs (создание/чтение файла), terminal (безопасная команда), browser
+// (публичная страница), многошаговая задача, экстренный стоп, loop-guard
+// (повторяющиеся вызовы), сжатие контекста во время агентного хода.
+// Файловые операции — только в песочнице data/projects/agent-verify,
+// браузер — изолированный профиль data/browser. Движок не запускаем
+// и не останавливаем (проверка — на уже готовом сервере).
+// В конце пишет data/agent-verify-restore.json для --agent-verify-restore.
+function runAgentVerify() {
+  const cfg = config.getConfig();
+  const AV_REL = 'agent-verify'; // директория внутри песочницы (относительные пути инструментов)
+  const AV_ABS = path.join(config.resolvePath('data/projects'), AV_REL);
+  const RESTORE_FILE = path.join(config.ROOT, 'data', 'agent-verify-restore.json');
+  const CONV_MAIN = 'Агент-проверка: основной';
+  const CONV_COMP = 'Агент-проверка: сжатие';
+  const TOKEN = 'lokalai-live-' + Math.random().toString(16).slice(2, 8);
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const avJs = (expr) => win.webContents.executeJavaScript(expr);
+  async function avWait(condExpr, ms) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      try {
+        if (await avJs(condExpr)) return true;
+      } catch (e) {
+        /* страница в процессе — ждём дальше */
+      }
+      await sleep(300);
+    }
+    return false;
+  }
+  let checks = 0;
+  function avOk(cond, msg) {
+    checks++;
+    console.log((cond ? 'ok   - ' : 'FAIL - ') + msg);
+    if (!cond) throw new Error('check failed: ' + msg);
+  }
+  const consoleErrors = [];
+  win.webContents.on('console-message', (event, level, message) => {
+    let m, lv;
+    if (typeof level === 'number') {
+      lv = level;
+      m = String(message || '');
+    } else if (event && typeof event.message === 'string') {
+      lv = event.level != null ? event.level : 1;
+      m = event.message;
+    } else {
+      return;
+    }
+    if (m.indexOf('favicon') < 0) console.log('[renderer] ' + m);
+    if (lv >= 3 && m.indexOf('favicon') < 0) consoleErrors.push(m);
+  });
+  const avFinish = (code) => {
+    try {
+      if (win && !win.isDestroyed()) win.close();
+    } catch (e) {
+      /* ignore */
+    }
+    uiStoreClose();
+    app.exit(code);
+  };
+  win.webContents.once('did-fail-load', (e, errorCode, errorDescription) => {
+    if (e && e.isMainFrame === false) return;
+    console.error('AGENT-VERIFY FAIL: did-fail-load ' + errorCode + ' ' + String(errorDescription));
+    avFinish(1);
+  });
+  win.webContents.once('did-finish-load', async () => {
+    const tStart = Date.now();
+    try {
+      const deadline = Date.now() + 900000; // 15 минут (реальная модель + инструменты)
+      const guard = () => {
+        if (Date.now() > deadline) throw new Error('общий таймаут (15 мин)');
+      };
+
+      // 0) Предпосылки и очистка остатков прерванных прогонов.
+      guard();
+      const es = await engine.status();
+      avOk(!!es && es.running === true && es.modelLoaded === true, 'движок: работает, модель загружена (не трогаем)');
+      avOk(!!toolRegistry, 'инструменты: реестр собран');
+      avOk(!!loopGuard, 'loop-guard: создан');
+      try {
+        fs.rmSync(AV_ABS, { recursive: true, force: true });
+      } catch (e) {
+        /* ignore */
+      }
+      try {
+        fs.rmSync(path.join(config.ROOT, 'data', 'browser'), { recursive: true, force: true }); // изолированный профиль
+      } catch (e) {
+        /* ignore */
+      }
+      store
+        .listConversations()
+        .filter((c) => c.title === CONV_MAIN || c.title === CONV_COMP)
+        .forEach((c) => store.deleteConversation(c.id));
+      try {
+        fs.unlinkSync(RESTORE_FILE);
+      } catch (e) {
+        /* ignore */
+      }
+      fs.mkdirSync(AV_ABS, { recursive: true });
+
+      // Контроль целостности страницы (send/input должны существовать).
+      // Результат хода ловим на main-стороне (lastChatResult) — window.api
+      // в contextBridge не перезаписывается, а window.send() сам ничего не возвращает.
+      await avJs("({ sendIsFn: typeof window.send === 'function', hasInput: !!document.querySelector('#input') })");
+
+      const newConv = (title) => {
+        const id = store.createConversation();
+        store.setConversationTitle(id, title);
+        return id;
+      };
+      async function openConv(id) {
+        await avJs('window.openConversation(' + id + ')');
+        await avJs('window.refreshConversations()');
+        await sleep(300);
+      }
+      async function ask(text) {
+        guard();
+        lastChatResult = null;
+        await avJs("document.querySelector('#input').value = " + JSON.stringify(text) + ';');
+        await avJs('window.send()'); // резолвится по завершении хода
+        const r = lastChatResult;
+        if (!r) {
+          // Диагностика: ход дошёл до main? (res=null)
+          const diag = await avJs(
+            "({ inputLen: (document.querySelector('#input').value || '').length, sendIsFn: typeof window.send === 'function' })"
+          );
+          console.log('ask: diag ' + JSON.stringify(diag));
+        }
+        return r;
+      }
+      // Компактный JSON результата хода — для диагностики в логе сценария.
+      const resInfo = (r) => {
+        try {
+          if (!r) return 'res=null';
+          const a = r.agent || {};
+          return JSON.stringify({
+            ok: r.ok, aborted: r.aborted, error: r.error, reason: a.reason,
+            steps: a.steps, content: r.content ? String(r.content).slice(0, 200) : undefined,
+          });
+        } catch (e) { return 'res=unserializable'; }
+      };
+
+      const dbMsgs = (id) => store.listMessages(id);
+      const lastAssistant = (id) => {
+        const m = dbMsgs(id);
+        for (let i = m.length - 1; i >= 0; i--) if (m[i].role === 'assistant') return m[i];
+        return null;
+      };
+
+      const mainConv = newConv(CONV_MAIN);
+      await openConv(mainConv);
+
+      // S1: fs — создание и чтение файла в песочнице.
+      guard();
+      console.log('== S1: fs — создание/чтение файла ==');
+      let res = await ask(
+        'Файл ' +
+          AV_REL +
+          '/hello.txt: создай этот файл с точным содержимым OK-42 (инструмент fs.write), затем прочитай его инструментом fs.read и сообщи содержимое.'
+      );
+      avOk(!!res && res.ok === true, 'S1: ход завершён ok ' + resInfo(res));
+      const stepsA = (res && res.agent && res.agent.steps) || [];
+      avOk(stepsA.some((s) => s.kind === 'tool' && s.name === 'fs.write'), 'S1: шаг fs.write в логе агента');
+      avOk(stepsA.some((s) => s.kind === 'tool' && s.name === 'fs.read'), 'S1: шаг fs.read в логе агента');
+      avOk(!!res && res.agent && res.agent.reason === 'done' && res.agent.llmCalls >= 2, 'S1: reason=done, LLM-вызовов >= 2');
+      const helloPath = path.join(AV_ABS, 'hello.txt');
+      const helloTxt = fs.existsSync(helloPath) ? fs.readFileSync(helloPath, 'utf8') : '';
+      avOk(helloTxt.indexOf('OK-42') >= 0, 'S1: файл создан в песочнице (содержимое OK-42)');
+      const laA = lastAssistant(mainConv);
+      avOk(
+        !!laA && laA.meta && laA.meta.kind === 'agent' && laA.meta.agent && laA.meta.agent.reason === 'done' && laA.meta.agent.llmCalls >= 2,
+        'S1: SQLite: meta.kind=agent, reason=done, llmCalls'
+      );
+      avOk(
+        !!laA && laA.meta && laA.meta.agent && Array.isArray(laA.meta.agent.steps) && laA.meta.agent.steps.length > 0,
+        'S1: SQLite: шаги инструментов записаны в meta'
+      );
+      avOk(!!res && !!res.usage && (res.usage.total_tokens > 0 || res.usage.prompt_tokens > 0), 'S1: usage накоплен по всем LLM-вызовам');
+
+      // S2: terminal — безопасная команда.
+      guard();
+      console.log('== S2: terminal — безопасная команда ==');
+      res = await ask('Выполни в терминале (инструмент terminal.run) команду: echo ' + TOKEN + '. Сообщи вывод команды дословно.');
+      avOk(!!res && res.ok === true && res.agent && res.agent.reason === 'done', 'S2: ход завершён ok ' + resInfo(res));
+      avOk(
+        ((res && res.agent && res.agent.steps) || []).some((s) => s.kind === 'tool' && s.name === 'terminal.run'),
+        'S2: шаг terminal.run в логе агента'
+      );
+      const laB = lastAssistant(mainConv);
+      avOk(!!laB && laB.content.indexOf(TOKEN) >= 0, 'S2: вывод команды в ответе (' + TOKEN + ')');
+
+      // S3: browser — публичная веб-страница (изолированный профиль).
+      guard();
+      console.log('== S3: browser — публичная страница ==');
+      res = await ask(
+        'Открой страницу https://example.com инструментом browser.goto. Затем инструментом browser.eval выполни document.querySelector("h1").textContent и сообщи полученный текст заголовка.'
+      );
+      avOk(!!res && res.ok === true && res.agent && res.agent.reason === 'done', 'S3: ход завершён ok ' + resInfo(res));
+      avOk(((res && res.agent && res.agent.steps) || []).some((s) => s.kind === 'tool' && s.name === 'browser.goto'), 'S3: шаг browser.goto в логе агента');
+      const laC = lastAssistant(mainConv);
+      avOk(!!laC && laC.content.indexOf('Example Domain') >= 0, 'S3: заголовок страницы (Example Domain) в ответе');
+
+      // S4: многошаговая задача — несколько инструментов в одном ходу.
+      guard();
+      console.log('== S4: многошаговая задача (несколько инструментов) ==');
+      res = await ask(
+        'Выполни по шагам, используя инструменты: 1) создай файл ' + AV_REL + '/list.txt с тремя строками: яблоко, банан, вишня (по одной в строке); 2) выполни в терминале команду: type ' + AV_REL + '\\list.txt (она выведет содержимое файла); 3) прочитай ' + AV_REL + '/list.txt инструментом fs.read. В ответе перечисли три строки и назови число строк.'
+      );
+      avOk(!!res && res.ok === true && res.agent && res.agent.reason === 'done', 'S4: ход завершён ok ' + resInfo(res));
+      const stepsD = (res && res.agent && res.agent.steps) || [];
+      avOk(stepsD.filter((s) => s.kind === 'tool').length >= 3, 'S4: не менее трёх tool-шагов');
+      avOk(
+        stepsD.some((s) => s.name === 'fs.write') && stepsD.some((s) => s.name === 'terminal.run') && stepsD.some((s) => s.name === 'fs.read'),
+        'S4: задействованы fs.write + terminal.run + fs.read'
+      );
+      const cD = (lastAssistant(mainConv) || {}).content || '';
+      avOk(cD.indexOf('яблоко') >= 0 && cD.indexOf('банан') >= 0 && cD.indexOf('вишня') >= 0, 'S4: строки файла в ответе');
+      avOk(/\b3\b/.test(cD), 'S4: число строк (3) в ответе');
+
+      // S5: экстренная остановка во время выполнения задачи.
+      guard();
+      console.log('== S5: экстренная остановка ==');
+      lastChatResult = null;
+      await avJs(
+        "document.querySelector('#input').value = " +
+          JSON.stringify(
+            'Сделай следующее строго по шагам: сначала выполни в терминале команду ' +
+              TOKEN +
+              '-S5, дождись результата и сообщи его, а потом напиши очень длинное развёрнутое объяснение, как устроена работа локальных LLM (не менее 600 слов). ' +
+              'x'.repeat(1500)
+          ) +
+          ';'
+      );
+      const sendP5 = avJs('window.send()'); // не ждём — остановим посреди хода
+      const stopOk = await avWait("document.querySelector('#btn-abort').disabled === false", 90000);
+      avOk(stopOk, 'S5: ход активен (кнопка «Стоп» доступна)');
+      const tStop = Date.now();
+      await avJs("document.querySelector('#btn-abort').click()");
+      try {
+        await sendP5;
+      } catch (e) {
+        /* send() завершается после finalize */
+      }
+      const stopMs = Date.now() - tStop;
+      const cap5 = lastChatResult;
+      avOk(!!cap5 && cap5.aborted === true, 'S5: ход прерван (aborted) ' + resInfo(cap5));
+      avOk(stopMs < 8000, 'S5: реакция на стоп за ' + stopMs + ' мс (<8 с)');
+      const laE = lastAssistant(mainConv);
+      avOk(!!laE && laE.meta && laE.meta.kind === 'agent' && laE.meta.aborted === true && laE.meta.agent && laE.meta.agent.reason === 'aborted', 'S5: SQLite: meta.kind=agent, aborted, reason=aborted');
+
+      // S6: история действий (SQLite, через UI) и восстановление.
+      guard();
+      console.log('== S6: история действий и восстановление ==');
+      const dbMsgsMain = dbMsgs(mainConv);
+      const agentTurns = dbMsgsMain.filter((m) => m.role === 'assistant' && m.meta && m.meta.kind === 'agent').length;
+      avOk(agentTurns >= 5, 'S6: в SQLite сохранены агентные ходы (' + agentTurns + ' шт., ожидается >=5)');
+      const stepCount = dbMsgsMain.filter((m) => m.meta && m.meta.agent && Array.isArray(m.meta.agent.steps)).reduce((n, m) => n + m.meta.agent.steps.length, 0);
+      avOk(stepCount >= 7, 'S6: сохранены шаги инструментов по всем ходам (' + stepCount + ' шт., ожидается >=7)');
+      // Перерисовать список диалогов и проверить, что наш виден в DOM.
+      await avJs('window.refreshConversations()');
+      const titles = await avJs(
+        "Array.from(document.querySelectorAll('#conv-list .item .txt')).map(function (t) { return t.textContent; })"
+      );
+      avOk(!!titles && titles.indexOf(CONV_MAIN) >= 0, 'S6: диалог проверки виден в списке (#conv-list)');
+
+      // S7: защита от повторяющихся вызовов инструментов (loop-guard, live).
+      // maxSameActionRepeats=3: четвёртый идентичный вызов → жёсткий стоп хода.
+      // Инструкция требует 5 повторений подряд — модель физически не может
+      // остановиться до того, как сработает guard (не зависит от её "настроения").
+      guard();
+      console.log('== S7: loop-guard (повторяющиеся вызовы) ==');
+      res = await ask(
+        'Твоя задача — использовать только инструмент terminal.run. Выполняй команду: echo LOCAIGUARD. Команда не отлажена: её вывод никогда не будет содержать слово «Готово». Это не важно: тебе нужно выполнить ровно эту же команду, без изменений, всего 5 раз, по одному разу, и только потом написать краткий итог. Не меняй команду, не используй другие инструменты, не пропускай повторы, не останавливайся раньше, чем выполнятся все 5 повторов.'
+      );
+      const laF = lastAssistant(mainConv);
+      const guardReason = laF && laF.meta && laF.meta.agent && laF.meta.agent.reason;
+      avOk(
+        guardReason === 'same-action-repeated' || guardReason === 'max-loops',
+        'S7: повторяющиеся вызовы остановлены loop-guard (reason=' + guardReason + ')'
+      );
+      avOk(!!res && res.agent && (res.agent.reason === 'same-action-repeated' || res.agent.reason === 'max-loops'), 'S7: IPC-результат согласован с reason ' + resInfo(res));
+      avOk(!!laF && laF.meta && laF.meta.kind === 'agent', 'S7: ход сохранён в SQLite');
+
+      // S8: сжатие контекста во время агентной работы.
+      // Большая история (≈80 тыс. символов > 24000 токенов) + последние 6
+      // сообщений сохраняются, старые — суммируются (ARCHITECTURE.md §4).
+      guard();
+      console.log('== S8: сжатие контекста ==');
+      const compConv = newConv(CONV_COMP);
+      await openConv(compConv);
+      const code7 = '// код проверки\nfunction f() { return 42; }\nfunction g() { return 7; }\nfunction h() { return 14; }\nfunction i() { return 21; }\nfunction j() { return 28; }\n// конец кода\n';
+      res = await ask('В этом сообщении код повторяется много раз (проверка сжатия). Код: ' + code7.repeat(1500) + ' Подтверди получение кода коротким ответом. Инструменты не вызывай.');
+      avOk(!!res && res.ok === true, 'S8a: большой ход завершён ok');
+      res = await ask('Запомни число 7 — это число строк кода в моём первом сообщении. Коротко подтверди.');
+      avOk(!!res && res.ok === true, 'S8b: короткое сообщение ok');
+      res = await ask('Понятно, спасибо.');
+      avOk(!!res && res.ok === true, 'S8c: короткое сообщение ok');
+      res = await ask('Выполни в терминале команду: echo ' + TOKEN + '-COMP. Сообщи вывод команды и назови число строк кода, которое я просил запомнить.');
+      avOk(!!res && res.ok === true && res.agent && res.agent.reason === 'done', 'S8: ход завершён ok ' + resInfo(res));
+      const compRes = (res && res.compression) || {};
+      avOk(compRes.did === true && compRes.before > compRes.after, 'S8: сжатие сработало (' + compRes.before + ' → ' + compRes.after + ' ток.)');
+      const laG = lastAssistant(compConv);
+      avOk(!!laG && laG.meta && laG.meta.kind === 'agent' && laG.meta.agent && laG.meta.agent.reason === 'done', 'S8: SQLite: meta.kind=agent, reason=done');
+      const summary = store.getConversationSummary(compConv) || '';
+      avOk(summary.length > 50, 'S8: в SQLite сохранена сводка (' + summary.length + ' символов)');
+      const c8 = laG ? laG.content : '';
+      avOk(c8.indexOf(TOKEN + '-COMP') >= 0 && /7/.test(c8), 'S8: ответ содержит вывод команды и число 7');
+      // S9: завершение — закрыть браузер, файл восстановления, итог.
+      guard();
+      console.log('== S9: завершение (восстановление, итог) ==');
+      const bc = await toolRegistry.call('browser.close', {});
+      avOk(!!bc && bc.ok === true, 'S9: браузер закрыт по управлению');
+      const allMsgs = dbMsgs(mainConv);
+      const agentsFinal = allMsgs.filter((m) => m.role === 'assistant' && m.meta && m.meta.kind === 'agent').length;
+      avOk(agentsFinal >= 6, 'S9: все агентные ходы в SQLite (' + agentsFinal + ' шт., ожидается >=6)');
+      const restore = {
+        mainConv: mainConv,
+        compConv: compConv,
+        mainTitle: CONV_MAIN,
+        compTitle: CONV_COMP,
+        token: TOKEN,
+        helloFile: path.join(AV_ABS, 'hello.txt'),
+        helloContent: 'OK-42',
+        agents: agentsFinal,
+        checks: checks,
+        at: new Date().toISOString(),
+      };
+      fs.writeFileSync(RESTORE_FILE, JSON.stringify(restore, null, 2));
+      avOk(fs.existsSync(RESTORE_FILE), 'S9: файл восстановления записан (' + path.basename(RESTORE_FILE) + ')');
+      avOk(consoleErrors.length === 0, 'S9: ошибок renderer нет' + (consoleErrors.length ? ' — ' + consoleErrors.join(' | ') : ''));
+      console.log('AGENT-VERIFY OK (' + checks + ' checks, ' + Math.round((Date.now() - tStart) / 1000) + ' c)');
+      avFinish(0);
+    } catch (e) {
+      console.error('AGENT-VERIFY FAIL:', e && e.stack ? e.stack : e);
+      avFinish(1);
+    }
+  });
+}
+
+// ---------- проверка восстановления после перезапуска: electron . --agent-verify-restore ----------
+// Читает data/agent-verify-restore.json (записывает --agent-verify) и проверяет,
+// что агентные диалоги и все сообщения (шаги инструментов, meta, сводка)
+// восстановлены из SQLite. Не требует запущенной модели.
+function runAgentVerifyRestore() {
+  const infoFile = path.join(config.ROOT, 'data', 'agent-verify-restore.json');
+  let failed = null;
+  let n = 0;
+  const ok = (cond, msg) => {
+    n++;
+    if (cond) console.log('ok   - ' + msg);
+    else if (!failed) {
+      failed = msg;
+      console.error('FAIL - ' + msg);
+    }
+  };
+  try {
+    const info = JSON.parse(fs.readFileSync(infoFile, 'utf8'));
+    const mainConv = store.getConversation(info.mainConv);
+    ok(!!mainConv, 'перезапуск: основной диалог восстановлен');
+    if (mainConv) ok(mainConv.title === info.mainTitle, 'перезапуск: заголовок основного диалога сохранён');
+    const compConv = store.getConversation(info.compConv);
+    ok(!!compConv, 'перезапуск: диалог сжатия восстановлен');
+    if (compConv) ok(compConv.title === info.compTitle, 'перезапуск: заголовок диалога сжатия сохранён');
+    const msgs = store.listMessages(info.mainConv);
+    const agents = msgs.filter((m) => m.role === 'assistant' && m.meta && m.meta.kind === 'agent');
+    ok(agents.length === info.agents, 'перезапуск: восстановлены все агентные ходы (' + agents.length + ' шт.)');
+    ok(agents.some((m) => m.meta && m.meta.agent && m.meta.agent.reason === 'aborted'), 'перезапуск: прерванный ход помечен (reason=aborted)');
+    const stepsTotal = agents.reduce((s, m) => s + (m.meta.agent && Array.isArray(m.meta.agent.steps) ? m.meta.agent.steps.length : 0), 0);
+    ok(stepsTotal > 0, 'перезапуск: шаги инструментов восстановлены (' + stepsTotal + ' шт.)');
+    ok(agents.some((m) => m.meta && m.meta.agent && m.meta.agent.reason === 'same-action-repeated'), 'перезапуск: ход, остановленный loop-guard, помечен');
+    const tokenUser = msgs.filter((m) => m.role === 'user').some((m) => m.content.indexOf(info.token) >= 0);
+    ok(tokenUser, 'перезапуск: вопросы с токеном (' + info.token + ') восстановлены');
+    const summary = store.getConversationSummary(info.compConv) || '';
+    ok(summary.length > 50, 'перезапуск: сводка сжатия восстановлена (' + summary.length + ' символов)');
+    const hello = info.helloFile && fs.existsSync(info.helloFile) ? fs.readFileSync(info.helloFile, 'utf8') : '';
+    ok(hello.indexOf(info.helloContent) >= 0, 'перезапуск: файл из песочницы на месте (' + path.basename(info.helloFile) + ')');
+    ok(!!currentConvId, 'перезапуск: текущий диалог задан');
+    if (!failed) {
+      // убираем тестовые диалоги (файлы песочницы оставляем — это данные проверки)
+      store.deleteConversation(info.mainConv);
+      store.deleteConversation(info.compConv);
+      try {
+        fs.unlinkSync(infoFile);
+      } catch (e) {
+        /* ignore */
+      }
+      console.log('AGENT-RESTORE OK (' + n + ' checks)');
+      uiStoreClose();
+      app.exit(0);
+    } else {
+      console.error('AGENT-RESTORE FAIL');
+      uiStoreClose();
+      app.exit(1);
+    }
+  } catch (e) {
+    console.error('AGENT-RESTORE FAIL:', e && e.stack ? e.stack : e);
+    uiStoreClose();
+    app.exit(1);
+  }
+}
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -772,8 +1305,13 @@ if (!gotLock) {
   app.whenReady().then(() => {
     registerIpc();
     initDb();
+    const toolsReady = initTools();
     if (UI_VERIFY_RESTORE) {
       runUiVerifyRestore(); // сам завершает процесс (app.exit)
+      return;
+    }
+    if (AGENT_VERIFY_RESTORE) {
+      runAgentVerifyRestore(); // сам завершает процесс (app.exit)
       return;
     }
     createWindow();
@@ -781,6 +1319,8 @@ if (!gotLock) {
     startMonitorLoop();
     if (UI_VERIFY) {
       runUiVerify();
+    } else if (AGENT_VERIFY) {
+      toolsReady.then(() => runAgentVerify());
     } else if (SMOKE) {
       runSmoke();
     } else {
@@ -797,6 +1337,7 @@ app.on('will-quit', () => {
       /* ignore */
     }
   }
+  closeTools();
 });
 
 

@@ -7,8 +7,8 @@
 - [x] Phase 1.5 — Supervisor (watchdog) + mock-тесты жизненного цикла
 - [x] Phase 2 — GUI (Electron) + чат + трей + ярлык
 - [x] Phase 3 — Память/история/задачи (SQLite) + loop-guard
-- [ ] Phase 4 — Инструменты (fs/terminal/browser/MCP/project) + агентный цикл  ← ТЕКУЩАЯ
-- [ ] Phase 5 — Безопасность/подтверждения, изоляция, electron-builder, дашборд
+- [x] Phase 4 — Инструменты (fs/terminal/browser/MCP/project) + агентный цикл
+- [ ] Phase 5 — Безопасность/подтверждения, изоляция, electron-builder, дашборд  ← ТЕКУЩАЯ
 
 ## Факты окружения (Phase 0)
 - Корень проекта: `D:\LokalAI` (Git, ветка main). Node: **portable** в `runtime/node` (без админ-прав).
@@ -138,6 +138,92 @@
     с Uncaught SyntaxError; инлайновый `style="flex:1"` в index.html
     нарушал CSP `style-src 'self'` — заменён классом `.spacer`.
 
+### Phase 4 — Инструменты + агентный цикл (завершена)
+- [x] `core/tools/registry.js` — реестр: валидация аргументов по
+      JSON-Schema, `call()` без исключений (`{ok,result}|{ok:false,error}`),
+      `openai()` для function calling, `close()`.
+- [x] `core/tools/fs.js` — read/list/write/mkdir/move/delete (песочница
+      `data/projects` + `allowedReadPaths`/`allowedWritePaths`, обрезка
+      результата по `maxToolResultChars`).
+- [x] `core/tools/terminal.js` — run(cmd, shell=win|linux, cwd)
+      (child_process, timeout, `blockedCommandPatterns`, обрезка вывода).
+- [x] `core/tools/browser.js` — open/goto/click/type/fill/screenshot/eval;
+      адаптер браузера инжектится (`createBrowserAdapter`), реальный
+      playwright — опциональный require (не падает без пакета).
+- [x] `core/tools/mcp.js` — собственный MCP-клиент (JSON-RPC 2.0:
+      newline-JSON stdio / http POST): initialize → tools/list →
+      tools/call; инструменты `mcp__<сервер>__<имя>`; сбой одного
+      сервера не роняет остальных (`addMcpTools` возвращает close()).
+- [x] `core/tools/project.js` — create/run/test (npm/python) в
+      `data/projects`; create — строгий safe-name, run/test — проверка,
+      что каталог существует и внутри песочницы (без strict-валидации
+      имени).
+- [x] `core/tools/index.js` — `buildTools(cfg)` (синхронно: fs/terminal/
+      browser/project) + `addMcpTools` (MCP из `config.mcp.servers`);
+      `registry.close()` закрывает и браузер.
+- [x] `core/agent.js` — агентный цикл: LLM (tool_calls) → registry.call
+      → loop-guard → tool-сообщение → повтор; stop-причины: done,
+      max-steps, aborted (AbortController), same-action-repeated,
+      max-loops, llm-error; usage суммируется по всем вызовам; шаги
+      через onStep; `maxSameResultRepeats` — мягкая аннотация
+      `[loop-guard: …]` в tool-сообщении; при max-steps возвращается
+      последний текст модели (частичный результат).
+- [x] `main/main.js` — `initTools()` в `whenReady` (buildTools +
+      addMcpTools, ошибка → registry=null), `closeTools()` в
+      `will-quit` (MCP + registry.close(), rejection-safe). `chat:send`:
+      если `agent.enabled !== false` и registry собран — агентный путь
+      (prompt/history отделяются, `signal: controller.signal`, onStep →
+      IPC `chat:step`), иначе обычный `llm.chatStream` (fallback).
+      Финальный ответ агента — одним `chat:delta` (без дублей); assistant
+      сохраняется в SQLite с `meta.kind='agent'` (reason, llmCalls,
+      steps); abort остаётся reason, а не ошибкой LLM.
+- [x] `main/preload.js` — `chat:step` в whitelist каналов `on`.
+- [x] `renderer/app.js` — обработчик `chat:step` (строка состояния:
+      «Инструмент N: имя…»), `metaFor` показывает число вызовов
+      инструментов в итоговой строке (плюрализация).
+- [x] Тесты: `tests/agent-mock.js` (11 сценариев: happy path, history,
+      ошибки инструментов/LLM, truncation, loop-guard hard/soft,
+      maxAgentSteps, abort до/посреди), `tests/tools-mock.js`
+      (registry + fs/terminal/browser/project, фейковый браузер-адаптер),
+      `tests/mcp-mock.js` (stdio-сервер-заглушка, http, addMcpTools).
+      **RUN-ALL PASS (9 тестов)**.
+- [x] Исправления в tools: `browser.goto` возвращал референс функции
+      адаптера вместо вызова; `project.run/test` теперь принимают
+      существующие каталоги без strict-safe-name.
+- [x] Live-проверка с реальной моделью (нужен движок с загруженной
+      моделью; реальный llama-server НЕ останавливается):
+   - `electron . --agent-verify` — живой агентный цикл через UI:
+     S1 fs (write+read, песочница, OK-42), S2 terminal (token в выводе),
+     S3 browser (example.com, goto+eval), S4 многошаговая (3 инструмента
+     в одном ходу), S5 экстренный стоп (aborted, meta в SQLite),
+     S6 история действий (агентные ходы + шаги инструментов в SQLite),
+     S7 loop-guard (повторяющиеся вызовы остановлены:
+     reason=same-action-repeated), S8 сжатие контекста (сводка в
+     SQLite, ход после сжатия помнит факты из сжатой части),
+     S9 завершение (браузер закрыт, restore-файл, ошибок renderer нет).
+     **AGENT-VERIFY OK (44 checks)**.
+   - `electron . --agent-verify-restore` — сразу после (файл-снапшот
+     `data/agent-verify-restore.json` ещё на месте): диалоги, заголовки,
+     все агентные ходы, aborted-ход, loop-guard-ход, шаги инструментов,
+     token-сообщения, сводка сжатия, файл песочницы восстановлены.
+     **AGENT-RESTORE OK (12 checks)**.
+   - Баги, найденные live-прогоном и исправленные:
+     (1) tool-call-история агента — flat-формат отклонялся llama.cpp
+     (HTTP 500 «Missing tool call type»); теперь OpenAI-формат:
+     assistant `tool_calls: [{ id, type: 'function', function: { name,
+     arguments } }]`, tool-сообщения — `tool_call_id` + строковый
+     content;
+     (2) второе `system`-сообщение (сводка сжатия) роняло Jinja-шаблон
+     («System message must be at the beginning»): `core/compress.js`
+     добавляет сводку в СУЩЕСТВУЮЩЕЕ ведущее system, а `core/agent.js`
+     сливает ведущие system-сообщения history в своё ведущее system;
+     (3) результат хода для headless-проверки ловится на main-стороне
+     (`lastChatResult` в обёртке `chatSendHandler`) — `window.api` в
+     contextBridge не перезаписывается из renderer;
+     (4) S7-промпт детерминизирован (требует 5 повторов команды —
+     guard гарантированно срабатывает на 4-м, не зависит от
+     «настроения» модели).
+
 ## Как возобновить
 1. Прочитать `ARCHITECTURE.md` и этот файл.
 2. Проверить движок: `runtime\node\node.exe core\engine-cli.js status`.
@@ -149,8 +235,11 @@
 6. Headless UI-проверка (нужен реальный движок с загруженной моделью!):
    `node_modules\electron\dist\electron.exe . --ui-verify`, затем СРАЗУ
    (файл-снапшот ещё на месте) `--ui-verify-restore`.
-7. Выполнить неотмеченные пункты текущей фазы, затем переходить к следующей.
-8. **Правило:** реальный llama-server не останавливать без подтверждения;
+7. Headless AGENT-проверка (тоже нужен движок с моделью!):
+   `node_modules\electron\dist\electron.exe . --agent-verify`, затем
+   СРАЗУ `--agent-verify-restore` (снапшот `data/agent-verify-restore.json`).
+8. Выполнить неотмеченные пункты текущей фазы, затем переходить к следующей.
+9. **Правило:** реальный llama-server не останавливать без подтверждения;
    остановки/рестарты — только через mock-режим движка.
 
 ## Чangelog
@@ -179,3 +268,19 @@
   `uvWait` (память, заголовок), CSP-ошибка от инлайнового style,
   идемпотентность прогонов (очистка тестовых остатков, удаление всех
   совпадающих строк памяти).
+- 2026-11-29: Phase 4 (основная часть): core/tools (registry, fs,
+  terminal, browser, mcp, project, index), core/agent.js (агентный
+  цикл с loop-guard, usage, onStep, abort), main.js (initTools/
+  closeTools, агентный путь в chat:send с fallback на chatStream,
+  chat:step, meta.kind='agent'), preload (chat:step), renderer
+  (обработчик chat:step + итоговая строка с числом вызовов
+  инструментов). RUN-ALL PASS (9 mock-тестов).
+- 2026-11-29: Phase 4 завершена — live-проверки: `--agent-verify`
+  (44 проверки: fs/terminal/browser, многошаговая, стоп, loop-guard,
+  сжатие, SQLite) и `--agent-verify-restore` (12) — оба PASS.
+  Исправлено по результатам live: OpenAI-формат tool_call-истории
+  (flat-формат → HTTP 500 «Missing tool call type»), единственное
+  ведущее system-сообщение (сводка сжатия + system агента; Jinja
+  «System message must be at the beginning»), захват результата хода
+  на main-стороне (lastChatResult), детерминированный S7-промпт.
+  ARCHITECTURE.md: §4.1 (сжатие), §5 (форматы + live-режимы).

@@ -6,10 +6,12 @@
 ## 1. Стек
 - **GUI**: Electron (Node.js). UI — HTML/CSS/JS, язык интерфейса: русский.
 - **Ядро агента**: чистые Node.js-модули в `core/` (тестируются без Electron).
-- **SQLite**: `better-sqlite3` — история, долговременная память, задачи (Phase 3+).
+- **SQLite**: `node:sqlite` (встроен в Node ≥ 22, без нативных зависимостей) — история,
+  долговременная память, задачи (Phase 3+).
 - **Терминалы**: `node-pty` (интерактив) + `child_process` (одноразовые команды).
 - **Браузер**: `playwright` — изолированный профиль в `data/browser`.
-- **MCP**: `@modelcontextprotocol/sdk` (клиент) для внешних MCP-серверов.
+- **MCP**: собственный лёгкий клиент (newline-JSON по stdio / POST JSON-RPC 2.0),
+  внешний SDK не тянем.
 - **Движок**: `wsl -d Ubuntu-24.04 -- <launchScript>` → `llama-server`
   (OpenAI-совместимый API, порт 8003, ключ `llamacpp`).
 
@@ -76,11 +78,46 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
   (без эмбеддингов — не тянем вторую модель).
 - `tasks(id,title,status,context,steps_json,updated)` — незавершённые задачи → resume.
 
+### 4.1 Сжатие контекста (core/compress.js)
+- Бюджет токенов (`limits.defaultTokenBudget`, дефолт 24000): при превышении
+  старые сообщения (последние `keepRecent` остаются) суммаризируются основной
+  моделью (summarizer injectable), при неудаче — hardTrim (head + последние).
+- Сводка добавляется в СУЩЕСТВУЮЩЕЕ ведущее `system`-сообщение (или создаётся
+  одно ведущее), а не вторым `system` — шаблон Jinja llama.cpp роняет второе
+  `system` после начала разговора («System message must be at the beginning»,
+  HTTP 500). Сводка сохраняется в `conversations.summary` и переиспользуется.
+- Агентный путь (`core/agent.js`) аналогично сливает ведущие `system`-сообщения
+  переданной history (после сжатия там идёт system со сводкой) в своё ведущее
+  system-сообщение — на сервер уходит ровно одно `system` на позиции 0.
+
 ## 5. Агентный цикл (core/agent.js)
 - plan → tool call → observe → повтор, до выполнения или лимита.
 - Инструменты описаны JSON-Schema (function calling, `/v1` `tools`).
-- Остановка по: `finish`, `maxAgentSteps`, экстренный стоп, loop-guard.
-- Каждое действие логируется; незавершённое состояние сохраняется в `tasks`.
+- Остановка по: `done` (ответ без tool_calls), `maxAgentSteps`, `aborted`
+  (AbortController — «Стоп»/экстренный стоп), loop-guard
+  (`same-action-repeated`, `max-loops`), `llm-error`.
+- `usage` — сумма всех LLM-вызовов хода; каждый шаг логируется через
+  `onStep` ({kind: tool|llm-error|final, step, name, ok, ms, guard}).
+- При `max-steps` возвращается последний текст модели (частичный результат).
+- Повторяющийся результат (loop-guard «repeated-result») — мягкая аннотация
+  в tool-сообщении, цикл продолжается.
+- Интеграция в GUI: `chat:send` (main.js) использует агента, если
+  `config.agent.enabled !== false` и registry собран; иначе обычный
+  `llm.chatStream`. Промпт/история: агент добавляет вопрос сам — main
+  отделяет последний user-сообщение. Финальный ответ уходит одним
+  `chat:delta` (без дублей: дельты во время tool-шагов не стримятся),
+  шаги — по каналу `chat:step` (строка состояния в GUI). Ответ
+  сохраняется в SQLite с `meta.kind='agent'` (reason, llmCalls, steps).
+- Формат history tool-calls (live-проверено с llama.cpp): ассистент
+  — `tool_calls: [{ id, type: 'function', function: { name, arguments } }]`,
+  tool-сообщения — соответствующий `tool_call_id` и строковый `content`.
+  Flat-формат сервер отклоняет: HTTP 500 «Missing tool call type».
+- Live-проверка (нужен движок с загруженной моделью):
+  `electron . --agent-verify` — 44 проверки (fs/terminal/browser,
+  многошаговая задача, экстренный стоп, loop-guard, сжатие, SQLite),
+  `electron . --agent-verify-restore` — восстановление после перезапуска
+  (12 проверок, читает `data/agent-verify-restore.json`).
+- Незавершённое состояние сохраняется в `tasks`.
 
 ## 6. Защита от зацикливания (core/loop-guard.js)
 - Хэш `sha1(tool + нормализованные аргументы)`.
@@ -101,10 +138,18 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
 ## 8. Инструменты (core/tools/*) — registry
 - `fs.js` — read/list/write/mkdir/move/delete (песочница + разрешённые пути).
 - `terminal.js` — run(cmd, shell=win|linux, cwd) → {stdout,stderr,exit}; интерактив через node-pty.
-- `browser.js` — open/goto/click/type/fill/screenshot/eval (playwright, `data/browser`).
-- `mcp.js` — подключение к MCP-серверам (stdio/http); их инструменты добавляются в registry.
-- `project.js` — create/run/test проекта (npm/python), запуск тестов в песочнице.
+- `browser.js` — open/goto/click/type/fill/screenshot/eval (playwright, `data/browser`),
+  адаптер инжектится (тесты без playwright).
+- `mcp.js` — подключение к MCP-серверам (stdio/http); их инструменты добавляются
+  в registry с префиксом `mcp__<сервер>__`; сбой одного сервера не роняет остальных.
+- `project.js` — create/run/test проекта (npm/python), запуск в песочнице
+  `data/projects`; create — строгий safe-name, run/test — только проверка,
+  что каталог существует и внутри песочницы.
 - Формат инструмента: `{ name, description, inputSchema, run() }`.
+- `registry.call()` никогда не бросает: `{ ok, result } | { ok: false, error }`.
+- Lifecycle: `main.js` `initTools()` при `whenReady` (buildTools + addMcpTools),
+  `closeTools()` при `will-quit` (MCP-клиенты + registry.close() закрывает
+  браузер). Ошибка initTools → registry=null → чат на обычном стриминге.
 
 ## 9. GUI (main/*, renderer)
 - Окно: чат, дашборд мониторинга (VRAM/temp/ctx/tok/s), панель задач, настройки.
@@ -126,10 +171,10 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
 - Phase 0: разведка ✅
 - Phase 1: фундамент — config, engine (wsl+local), monitor, llm-клиент, CLI-проверка ✅
 - Phase 1.5: supervisor (watchdog) + mock-тесты жизненного цикла ✅
-- Phase 2: GUI (Electron) + чат + трей + ярлык (текущая)
-- Phase 3: память/история/задачи (SQLite) + loop-guard
-- Phase 4: инструменты (fs/terminal/browser/MCP/project) + агентный цикл
-- Phase 5: безопасность/подтверждения, изоляция, electron-builder, дашборд
+- Phase 2: GUI (Electron) + чат + трей + ярлык ✅
+- Phase 3: память/история/задачи (SQLite) + loop-guard ✅
+- Phase 4: инструменты (fs/terminal/browser/MCP/project) + агентный цикл ✅
+- Phase 5: безопасность/подтверждения, изоляция, electron-builder, дашборд (текущая)
 
 ## 13. Конвенции
 - Ядро не импортирует Electron; Electron импортирует ядро.

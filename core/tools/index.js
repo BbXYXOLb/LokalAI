@@ -1,0 +1,60 @@
+'use strict';
+// Сборка реестра инструментов из config (ARCHITECTURE.md §8, §10).
+// buildTools(cfg) — синхронно: fs, terminal, browser, project.
+// addMcpTools(registry, cfg.mcp.servers) — асинхронно (подключение серверов).
+const config = require('../config');
+const registryMod = require('./registry');
+const fsTools = require('./fs');
+const terminalTools = require('./terminal');
+const browserTools = require('./browser');
+const mcp = require('./mcp');
+const projectTools = require('./project');
+
+function buildTools(cfg, opts = {}) {
+  const cfg2 = cfg || config.getConfig();
+  const safety = cfg2.safety || {};
+  const limits = cfg2.limits || {};
+  const paths = cfg2.paths || {};
+  const sandboxRoot = config.resolvePath(safety.sandboxRoot || paths.projectsDir || 'data/projects');
+  const projectsDir = config.resolvePath(paths.projectsDir || 'data/projects');
+  const profileDir = config.resolvePath(paths.browserProfile || 'data/browser');
+
+  const registry = registryMod.createRegistry();
+
+  const browser = browserTools.createBrowserTools({ profileDir, createAdapter: opts.createBrowserAdapter });
+
+  const fsList = fsTools.createFsTools({
+    sandboxRoot,
+    allowedReadPaths: safety.allowedReadPaths || [],
+    allowedWritePaths: safety.allowedWritePaths || [],
+    maxReadChars: limits.maxToolResultChars || 20000,
+  });
+
+  const termList = terminalTools.createTerminalTools({
+    sandboxRoot,
+    timeoutMs: 60000,
+    maxOutputChars: limits.maxToolResultChars || 20000,
+    blockedPatterns: safety.blockedCommandPatterns || [],
+  });
+
+  const projList = projectTools.createProjectTools({
+    projectsDir,
+    runTerminal: (cmd, cwd) => {
+      const tool = registry.get('terminal.run');
+      return tool.run({ cmd, cwd });
+    },
+  });
+
+  const browserList = browser.tools.map((t) => Object.assign({}, t));
+
+  for (const t of fsList.concat(termList, projList, browserList)) registry.register(t);
+  if (browser.close) {
+    // Браузер (playwright) закрывается вместе с реестром инструментов.
+    const origClose = registry.close.bind(registry);
+    const bc = browser.close;
+    registry.close = () => origClose().then(() => bc().catch(() => {}));
+  }
+  return registry;
+}
+
+module.exports = { buildTools, addMcpTools: mcp.addMcpTools };

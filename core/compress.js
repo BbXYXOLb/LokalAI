@@ -61,7 +61,10 @@ function needsCompression(messages, budgetTokens) {
 // Промпт для суммаризации (на русском, модель — та же).
 function buildSummaryPrompt(oldMessages, existingSummary) {
   const lines = (oldMessages || [])
-    .map((m) => `${m.role === 'user' ? 'Пользователь' : m.role === 'assistant' ? 'Ассистент' : m.role || 'system'}: ${m.content}`)
+    .map((m) => {
+      const who = m.role === 'user' ? 'Пользователь' : m.role === 'assistant' ? 'Ассистент' : m.role === 'tool' ? 'Результат инструмента' : m.role || 'system';
+      return `${who}: ${textLen(m.content) ? m.content : '(пусто)'}`;
+    })
     .join('\n');
   const prev = existingSummary ? `\nПредшествующая сводка (объедини с новой):\n${existingSummary}\n` : '';
   return (
@@ -74,10 +77,22 @@ function buildSummaryPrompt(oldMessages, existingSummary) {
   );
 }
 
-// Применяет сводку: [system-сообщение со сводкой, ...keep] (head уже учтён).
-function applySummary(summary, keep) {
+// Применяет сводку: head (ведущие system) + сводка + keep.
+// Сводка прибивается К ПОСЛЕДНЕМУ head-сообщению — отдельное system-сообщение
+// после начала диалога ломает Jinja-шаблон модели (llama.cpp:
+// «System message must be at the beginning», HTTP 500).
+// Если head пуст — сводка идёт первым system-сообщением.
+function applySummary(summary, keep, head) {
   const out = [];
-  if (summary) out.push({ role: 'system', content: 'Сводка предыдущей части разговора:\n' + summary });
+  const summaryText = 'Сводка предыдущей части разговора:\n' + summary;
+  const h = head || [];
+  if (h.length > 0) {
+    for (let i = 0; i < h.length; i++) {
+      out.push(i === h.length - 1 ? { ...h[i], content: h[i].content + '\n\n' + summaryText } : { ...h[i] });
+    }
+  } else if (summary) {
+    out.push({ role: 'system', content: summaryText });
+  }
   for (const m of keep || []) out.push({ role: m.role, content: m.content });
   return out;
 }
@@ -113,7 +128,7 @@ async function prepareMessages(messages, budgetTokens, opts) {
   }
   let out;
   if (usedSummary) {
-    out = plan.head.concat([{ role: 'system', content: 'Сводка предыдущей части разговора:\n' + summary }]).concat(plan.keep);
+    out = applySummary(summary, plan.keep, plan.head);
   } else {
     out = hardTrim(messages, keepRecent);
   }

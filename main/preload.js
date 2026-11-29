@@ -29,7 +29,7 @@ const INVOKE_CHANNELS = [
   'compression:status',
 ];
 const SEND_CHANNELS = ['chat:abort'];
-const ON_CHANNELS = ['monitor:tick', 'chat:delta', 'chat:reasoning'];
+const ON_CHANNELS = ['monitor:tick', 'chat:delta', 'chat:reasoning', 'chat:step'];
 
 contextBridge.exposeInMainWorld('api', {
   invoke(ch, payload) {

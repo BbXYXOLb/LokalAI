@@ -37,6 +37,13 @@ function syncStatus() {
   else if (st === 'streaming') $('#chat-meta').textContent = 'Генерация…';
 }
 // Итоговая строка после finalize хода.
+function pluralTools(n) {
+  const m10 = n % 10;
+  const m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return 'вызов';
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return 'вызова';
+  return 'вызовов';
+}
 function metaFor(t, res) {
   let meta = '';
   if (res && res.aborted) {
@@ -46,6 +53,10 @@ function metaFor(t, res) {
     if (res.timing && res.timing.ms != null) meta += (meta ? ', ' : '') + (res.timing.ms / 1000).toFixed(1) + ' с';
     if (res.timing && res.timing.tokPerSec != null) meta += ', ' + res.timing.tokPerSec + ' ток/с';
     if (res.compression && res.compression.did) meta += (meta ? ', ' : '') + 'контекст сжат: ' + res.compression.before + '→' + res.compression.after + ' ток.';
+    if (res.agent && res.agent.steps) {
+      const nTools = res.agent.steps.filter((s) => s && s.kind === 'tool').length;
+      if (nTools) meta += (meta ? ', ' : '') + 'агент: ' + nTools + ' ' + pluralTools(nTools);
+    }
   } else if (t && t.error) {
     meta = 'Ошибка: ' + t.error;
   }
@@ -151,6 +162,15 @@ window.api.on('chat:reasoning', (d) => {
     currentReasoningEl.textContent = a.reasoning;
     syncStatus();
     scrollBottom();
+  }
+});
+// Агент (Phase 4): текущая операция — в строку состояния (без изменения хода).
+window.api.on('chat:step', (s) => {
+  if (!s || !turn.isActive()) return;
+  if (s.kind === 'tool') {
+    $('#chat-meta').textContent = 'Инструмент ' + (s.step || '') + ': ' + (s.name || '?') + '…';
+  } else if (s.kind === 'llm-error') {
+    $('#chat-meta').textContent = 'Ошибка LLM';
   }
 });
 window.api.on('monitor:tick', (snap) => renderDash(snap));
