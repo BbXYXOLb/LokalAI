@@ -5,7 +5,7 @@ node_modules/
 runtime/
 
 # Runtime data (SQLite, логи, браузер, проекты)
-data/
+data/*
 !data/.gitkeep
 
 # Build / packaging output

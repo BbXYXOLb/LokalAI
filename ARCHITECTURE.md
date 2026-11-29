@@ -26,16 +26,43 @@
 - Модель `huihui-qwen3.8-27b-abliterated-gsq-rco-iq3-s`: `n_ctx=131072`, `n_params≈27.3B`,
   файл 11.56 GiB, квант `IQ3_S 3.4375 bpw`.
 
-**Логика:**
-- `start()`: (1) если `http://127.0.0.1:8003/health` → `ok` и `reuseIfRunning` → **переиспользовать**
+**Логика (режим `wsl`, продакшн):**
+- `startWsl()`: (1) если `http://127.0.0.1:8003/health` → `ok` и модель на месте → **переиспользовать**
   (модель ~12 GiB в VRAM, не грузить дважды); (2) иначе в WSL
-  `PI2_*=... setsid <script> > <log> 2>&1 & echo $! > <pidfile>` (отцепить от tty);
-  (3) поллинг `/health` до `ok` (timeout `readyTimeoutSec`), следим за логом.
-- `stop()`: `kill -TERM <pid>` из pidfile (скрипт делает `exec`, pid = llama-server),
+  `PI2_*=... nohup <script> > <log> 2>&1 & echo $! > <pidfile>`;
+  (3) поллинг `/health` + `/v1/models` до готовности (timeout `readyTimeoutSec`).
+- `stopWsl()`: `kill -TERM <pid>` из pidfile (скрипт делает `exec`, pid = llama-server),
   ждать закрытия порта; фолбэк `pkill -f 'llama-server --model <model>'`.
-- `status()`: `{ running, modelLoaded, ctx, vramUsedMib, tempC, utilPct, tokPerSec }`
-  из `/health` + `nvidia-smi` + `/metrics`.
-- **Не пересобираем** llama.cpp, **не меняем** драйверы.
+- `status()`: `{ running, modelLoaded, ctx, model, host, port, pid, mode }`
+  из `/health` + `/v1/models` (+ pidfile).
+
+**Режим `local` (тесты/mock):** `engine-state.json` в `data/` хранит
+`{ mode, pid, host, port, command, log }`. `startLocal()` спавнит команду
+(по умолчанию `engine.localCommand`) прямо в проекте, `node` подменяется
+`process.execPath` (portable runtime, Windows). `stopLocal()` — `SIGTERM` по pid.
+`status()` в режиме `local` смотрит только host/port из state — реальный
+сервер на 8003 не затрагивается. `setMode('wsl'|'local')` переключает режим.
+
+### 2.1 Supervisor (core/supervisor.js)
+Независимый от LLM watchdog (отдельный процесс, может жить без UI):
+- Состояние: `data/supervisor-state.json`
+  `{ desired: 'on'|'off', managed, restarts, lastError, lastReady, since, pid }`.
+- `run()` — цикл каждые `SUP_TICK_MS` (15 с по умолчанию):
+  - `desired=on` и движок не готов → `engine.start({force:true})`,
+    счётчик `restarts`, после 10 попыток — backoff (ждёт ручного вмешательства).
+  - `desired=off`, `managed=true` и движок работает → `engine.stop()`.
+  - `managed=false` (стартовое) — уже работающий сервер НЕ трогаем.
+- `starting`-флаг защищает от двойного запуска в соседних тиках.
+- `supervisor-cli.js`: `run` / `on` / `off` / `status`.
+- **Правило разработки:** реальный server не останавливаем без подтверждения
+  пользователя; жизненный цикл тестируется mock-сервером (`tools/mock-server.js`)
+  и тестами `tests/lifecycle-mock.js`, `tests/supervisor-mock.js`.
+
+### 2.2 Mock-сервер (tools/mock-server.js)
+OpenAI-совместимый заглушка llama-server: `/health`, `/v1/models`,
+`/v1/chat/completions`; имитирует задержку загрузки (`--ready-delay`);
+пишет события в `data/mock-server-events.jsonl` (доказательство запуска/остановки
+процесса). Экспорт `createServer()` для тестов + CLI-обёртка (`require.main`).
 
 ## 3. Мониторинг (core/monitor.js)
 - VRAM/температура/утилизация/мощность — `nvidia-smi --query-gpu=... --format=csv,noheader`.
@@ -97,8 +124,9 @@
 
 ## 12. Roadmap
 - Phase 0: разведка ✅
-- Phase 1: фундамент — config, engine, monitor, llm-клиент, CLI-проверка (текущая)
-- Phase 2: GUI (Electron) + чат + трей + ярлык
+- Phase 1: фундамент — config, engine (wsl+local), monitor, llm-клиент, CLI-проверка ✅
+- Phase 1.5: supervisor (watchdog) + mock-тесты жизненного цикла ✅
+- Phase 2: GUI (Electron) + чат + трей + ярлык (текущая)
 - Phase 3: память/история/задачи (SQLite) + loop-guard
 - Phase 4: инструменты (fs/terminal/browser/MCP/project) + агентный цикл
 - Phase 5: безопасность/подтверждения, изоляция, electron-builder, дашборд
