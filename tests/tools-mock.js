@@ -13,6 +13,18 @@ const browserMod = require('../core/tools/browser');
 const projectMod = require('../core/tools/project');
 
 async function main() {
+  // Self-cleaning: remove temp directories left behind by previous
+  // (forcibly killed) runs — the cleanup at the end of main doesn't always finish.
+  const tmpRoot = os.tmpdir();
+  for (const p of fs.readdirSync(tmpRoot)) {
+    if (p.startsWith('lokalai-fs-') || p.startsWith('lokalai-out-') || p.startsWith('lokalai-proj-')) {
+      try {
+        fs.rmSync(path.join(tmpRoot, p), { recursive: true, force: true });
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
   // ---------- registry ----------
   const reg = registryMod.createRegistry();
   reg.register({

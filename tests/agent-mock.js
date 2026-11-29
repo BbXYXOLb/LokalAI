@@ -2,6 +2,9 @@
 // Тесты агентного цикла (core/agent.js) с фейковым LLM и инструментами.
 // Без Electron, без сети, без модели.
 const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 const { createAgent } = require('../core/agent');
 const { createRegistry } = require('../core/tools/registry');
@@ -289,6 +292,115 @@ async function main() {
     assert.strictEqual(r.reason, 'aborted', 'abort-mid: reason');
     assert.strictEqual(r.llmCalls, 2, 'abort-mid: два вызова LLM');
     console.log('ok   - agent: abort посреди цикла');
+  }
+
+  // 12) РЕГРЕССИЯ (длинная задача): сжатие ВНУТРИ цикла. До фикса
+  //     (`const messages` + `messages = prepared.messages`) цикл падал
+  //     TypeError: Assignment to constant variable, как только оценка
+  //     токенов превышала бюджет (реальные длинные задачи).
+  {
+    const { reg } = makeTools();
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'big', {})] },
+      { toolCalls: [tc('2', 'big', {})] },
+      { content: 'готово: сжатие применено' },
+    ]);
+    let compressed = '';
+    const agent = createAgent({
+      llm,
+      tools: reg,
+      limits: { maxAgentSteps: 10 },
+      compression: { budgetTokens: 100, summarizer: async () => 'СВОДКА-РЕГРЕСС' },
+      onCompressed: (s) => {
+        compressed = s;
+      },
+    });
+    const r = await agent.run({ prompt: 'длинная задача' });
+    assert.ok(r.ok, 'comp-inloop: ok');
+    assert.strictEqual(r.reason, 'done', 'comp-inloop: reason done');
+    assert.ok(r.compression && r.compression.did === true, 'comp-inloop: сжатие выполнено');
+    assert.ok(r.compression.after < r.compression.before, 'comp-inloop: контекст уменьшился');
+    assert.ok(compressed.indexOf('СВОДКА-РЕГРЕСС') >= 0, 'comp-inloop: onCompressed вызван');
+    assert.strictEqual(llm.calls.length, 3, 'comp-inloop: 3 вызова модели');
+    // В финальном запросе сводка прижата к ЕДИНСТВЕННому ведущему system,
+    // а сжатая часть истории убрана.
+    const lastMsgs = llm.calls[2].messages;
+    assert.strictEqual(lastMsgs[0].role, 'system', 'comp-inloop: system первым');
+    assert.ok(lastMsgs[0].content.indexOf('СВОДКА-РЕГРЕСС') >= 0, 'comp-inloop: сводка в system');
+    assert.ok(lastMsgs.length < 6, 'comp-inloop: история сжата');
+    console.log('ok   - agent: сжатие внутри цикла (длинная задача)');
+  }
+
+  // 13) Сжатие внутри цикла: summarizer упал → hardTrim (fallback),
+  //     цикл продолжает работу без ошибки.
+  {
+    const { reg } = makeTools();
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'big', {})] },
+      { toolCalls: [tc('2', 'big', {})] },
+      { content: 'готово' },
+    ]);
+    const agent = createAgent({
+      llm,
+      tools: reg,
+      limits: { maxAgentSteps: 10 },
+      compression: { budgetTokens: 100, summarizer: async () => { throw new Error('summarizer недоступен'); } },
+    });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(r.ok, 'comp-fallback: ok');
+    assert.strictEqual(r.reason, 'done', 'comp-fallback: done');
+    assert.ok(r.compression && r.compression.did === true, 'comp-fallback: сжатие выполнено (hardTrim)');
+    assert.strictEqual(llm.calls.length, 3, 'comp-fallback: 3 вызова модели');
+    console.log('ok   - agent: сжатие без summarizer (fallback)');
+  }
+
+  // 14) Неожидаленная ошибка ВНУТРИ цикла → reason 'agent-error', полный
+  //     stack trace в локальный журнал, исключение НЕ уходит наружу.
+  {
+    const { reg } = makeTools();
+    const logFile = path.join(os.tmpdir(), 'lokalai-agent-errors-' + process.pid + '.log');
+    try {
+      fs.rmSync(logFile, { force: true });
+    } catch (e) {
+      /* ignore */
+    }
+    const prevEnv = process.env.LOKALAI_ERRORS_FILE;
+    process.env.LOKALAI_ERRORS_FILE = logFile;
+    try {
+      // Сообщение, чей getter content роняет ошибку при оценке токенов
+      // (имитация бага в вспомогательной функции внутри цикла).
+      const exploding = { role: 'user' };
+      Object.defineProperty(exploding, 'content', {
+        get() {
+          throw new Error('взрыв в оценке токенов (репро)');
+        },
+      });
+      const llm = scriptedLlm([{ content: 'не должен дойти' }]);
+      const agent = createAgent({
+        llm,
+        tools: reg,
+        compression: { budgetTokens: 100, summarizer: async () => 'сводка' },
+      });
+      const r = await agent.run({ prompt: 't', history: [exploding] });
+      assert.ok(!r.ok, 'agent-error: не ok');
+      assert.strictEqual(r.reason, 'agent-error', 'agent-error: reason');
+      assert.ok(/взрыв в оценке токенов/.test(r.error || ''), 'agent-error: текст в результате');
+      assert.strictEqual(llm.calls.length, 0, 'agent-error: модель не вызывалась');
+      assert.ok(r.steps.some((s) => s.kind === 'agent-error'), 'agent-error: шаг в steps');
+      const logged = fs.readFileSync(logFile, 'utf8');
+      assert.ok(logged.indexOf('взрыв в оценке токенов (репро)') >= 0, 'errorlog: сообщение');
+      assert.ok(/\[agent\]/.test(logged), 'errorlog: тег agent');
+      assert.ok(/\bat /.test(logged), 'errorlog: полный stack trace');
+      console.log('ok   - agent: неожиданная ошибка → agent-error + журнал');
+    } finally {
+      if (prevEnv == null) delete process.env.LOKALAI_ERRORS_FILE;
+      else process.env.LOKALAI_ERRORS_FILE = prevEnv;
+      try {
+        fs.rmSync(logFile, { force: true });
+      } catch (e) {
+        /* ignore */
+      }
+    }
   }
 }
 

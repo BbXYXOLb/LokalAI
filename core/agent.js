@@ -27,8 +27,14 @@
 // При max-steps / loop-стопе возвращается частичный результат (последний
 // текст модели) и полная история (history) — main.js сохраняет состояние
 // задачи для «Продолжить выполнение» (IPC agent:continue).
+//
+// Неожидаленная ошибка ВНУТРИ цикла (баг сжатия, колбэк и т.п.) не
+// выбрасывается наружу из run(): полный stack trace пишется в локальный
+// журнал data/errors.log (core/error-log.js, без секретов), ход
+// завершается reason='agent-error' (в r.error — текст ошибки).
 const loopguard = require('./loop-guard');
 const compress = require('./compress');
+const errorlog = require('./error-log');
 
 // Браузерные задачи стартуют с лимита 100 шагов (данные фидбэки: при
 // 25 вызовах браузерного агента задача только разворачивается).
@@ -117,7 +123,12 @@ function createAgent(opts = {}) {
       sysCount++;
     }
     if (sysCount) hist.splice(0, sysCount);
-    const messages = [
+    // `messages` — LET, а не const: автоматическое сжатие ВНУТРИ цикла
+    // (блок compression ниже) ЦЕЛИКОМ заменяет массив на сжатый
+    // (prepared.messages — новый массив). Это перебиндинг, а не мутирование,
+    // и раньше из-за const здесь падало «Assignment to constant variable»
+    // на длинных задачах, где сжатие реально срабатывало.
+    let messages = [
       { role: 'system', content: systemContent },
       ...hist,
       { role: 'user', content: String(prompt) },
@@ -130,7 +141,7 @@ function createAgent(opts = {}) {
     let llmCalls = 0;
     let lastContent = ''; // последний текст модели (передаётся при max-steps)
 
-    const finish = (content, reason) => {
+    const finish = (content, reason, error) => {
       // Состояние задачи можно продолжить, если остановка связана с
       // лимитами/циклами (не с ошибкой LLM или отменой пользователем).
       const resumable =
@@ -142,6 +153,7 @@ function createAgent(opts = {}) {
         ok: reason === 'done',
         content: content || '',
         reason,
+        error: error ? String((error && error.message) || error) : undefined,
         steps,
         usage,
         llmCalls,
@@ -154,6 +166,7 @@ function createAgent(opts = {}) {
       return r;
     };
 
+    try {
     while (true) {
       if (signal && signal.aborted) return finish(null, 'aborted');
       if (llmCalls >= maxAgentSteps) return finish(lastContent || null, 'max-steps');
@@ -199,7 +212,12 @@ function createAgent(opts = {}) {
         const info = { kind: 'llm-error', step: llmCalls, error: String((e && e.message) || e) };
         steps.push(info);
         sendStep(info);
-        return finish(null, 'llm-error');
+        try {
+          errorlog.logError('agent-llm', e, { step: llmCalls });
+        } catch (e2) {
+          /* журнал не должен ронять цикл */
+        }
+        return finish(null, 'llm-error', e);
       }
       accumulateUsage(usage, res.usage);
       // Отмена пользователем во время LLM-вызова — корректное завершение, не 'done'.
@@ -277,6 +295,22 @@ function createAgent(opts = {}) {
           return finish(lastContent || null, v.reason); // частичный результат
         }
       }
+    }
+    } catch (e) {
+      // Неожидаленная ошибка ВНУТРИ цикла (сжатие, оценка токенов,
+      // вспомогательные функции): не выбрасываем наружу — полный
+      // stack trace в локальный журнал, ход останавливается как
+      // 'agent-error' (GUI: «внутренняя ошибка агента», см. data/errors.log).
+      const err = e instanceof Error ? e : new Error(String(e));
+      const info = { kind: 'agent-error', step: llmCalls, error: String(err.message || err) };
+      steps.push(info);
+      sendStep(info);
+      try {
+        errorlog.logError('agent', err, { step: llmCalls, llmCalls });
+      } catch (e2) {
+        /* журнал не должен ронять цикл */
+      }
+      return finish(lastContent || null, 'agent-error', err);
     }
   }
 

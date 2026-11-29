@@ -6,6 +6,7 @@ const { createAgent } = require('../core/agent');
 const compress = require('../core/compress');
 const os = require('node:os');
 const { randomUUID } = require('node:crypto');
+const errorlog = require('../core/error-log');
 function service({ api, state, store, owner, bot, llm, monitor, enabled = () => true, signal, notBefore = 0, onConnection = () => { }, backoffBase = 1000, steps = 8, tools = true, contextBudget = 12000, maxToolResultChars = 4000, lock = gate }) {
     const db = state.db;
     // Общие настройки (config.limits): контекстный бюджет задаёт сжатие ДО
@@ -64,6 +65,13 @@ function service({ api, state, store, owner, bot, llm, monitor, enabled = () => 
                 throw Error('cancelled'); const answer = String(r.content || 'Нет ответа.').slice(0, 32000); store.addMessage(job.conv, { role: 'assistant', content: answer, meta: { source: 'telegram', job: job.id, reason: r.reason } }); store.touchConversation(job.conv); set(job.id, r.ok ? 'done' : 'interrupted', answer); taskStatus(job, r.ok ? 'done' : 'pending'); state.audit(r.ok ? 'job_done' : 'job_interrupted'); void safeSend(answer + '\n\nЗадача №' + job.id + ' · ' + (r.ok ? 'готово' : 'прервана') + ' · шагов: ' + count, [{ text: 'Ответ файлом', callback_data: 'export:' + job.id }]); }, { signal: s });
         }
         catch (e) {
+            // Неожидаленный сбой задачи (не /stop и не «отменено»): полный
+            // stack trace в локальный журнал data/errors.log.
+            if (!s.aborted && !(e && e.message === 'cancelled')) {
+                try {
+                    errorlog.logError('telegram-job', e, { job: job.id });
+                } catch (e2) { }
+            }
             set(job.id, s.aborted ? 'cancelled' : 'interrupted');
             taskStatus(job, 'pending');
             await safeSend(s.aborted ? 'Задача остановлена.' : 'Задача прервана. /continue для повторного запуска.');

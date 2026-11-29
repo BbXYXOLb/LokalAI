@@ -57,7 +57,7 @@ main/       Electron: окно, трей, IPC
 telegram/   удалённый ассистент: worker, Bot API, security (тесты 18 PASS)
 config/     конфигурация (config.json)
 launcher/   ярлык / .bat
-data/       данные: SQLite, профиль браузера, проекты (не в git)
+data/       данные: SQLite, профиль браузера, проекты, журнал ошибок (не в git)
 tests/      модульные и интеграционные тесты
 runtime/    portable Node.js (не в git)
 ```

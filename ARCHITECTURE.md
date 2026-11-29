@@ -95,12 +95,22 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
 - Инструменты описаны JSON-Schema (function calling, `/v1` `tools`).
 - Остановка по: `done` (ответ без tool_calls), `maxAgentSteps`, `aborted`
   (AbortController — «Стоп»/экстренный стоп), loop-guard
-  (`same-action-repeated`, `max-loops`), `llm-error`.
+  (`same-action-repeated`, `max-loops`), `llm-error`, `agent-error`
+  (неожидаленный сбой внутри цикла — stack trace в `data/errors.log`).
 - `usage` — сумма всех LLM-вызовов хода; каждый шаг логируется через
   `onStep` ({kind: tool|llm-error|final, step, name, ok, ms, guard}).
 - При `max-steps` возвращается последний текст модели (частичный результат).
 - Повторяющийся результат (loop-guard «repeated-result») — мягкая аннотация
   в tool-сообщении, цикл продолжается.
+- Сжатие ВНУТРИ цикла при превышении `limits.defaultTokenBudget`:
+  `messages` — `let` (при сжатии массив ЦЕЛИКОМ заменяется на сжатый;
+  раньше `const` ронял «Assignment to constant variable» на длинных
+  задачах — regression-тесты `tests/agent-mock.js` №12–13).
+- Неожидаленная ошибка ВНУТРИ цикла (сжатие, вспомогательные функции)
+  не уходит наружу: полный stack trace — в `data/errors.log`
+  (`core/error-log.js`), ход завершается `reason='agent-error'`
+  (GUI: «внутренняя ошибка агента», регрессия — `agent-mock.js` №14).
+  `llm-error` также пишется в журнал (`agent-llm`).
 - Интеграция в GUI: `chat:send` (main.js) использует агента, если
   `config.agent.enabled !== false` и registry собран; иначе обычный
   `llm.chatStream`. Промпт/история: агент добавляет вопрос сам — main
@@ -167,6 +177,12 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
 ## 10. Данные и конфиг
 - `config/config.json` — пути, API, лимиты, safety, web, MCP-серверы.
 - `data/` — SQLite, профиль браузера, проекты, логи (в `.gitignore`).
+- `data/errors.log` — локальный журнал ошибок (`core/error-log.js`):
+  полный stack trace + тег + контекст; секреты вычищаются (Telegram-токен,
+  `Bearer`, `api_key/token/secret/password/authorization`). Точки записи:
+  agent-цикл (`agent`, `agent-llm`), ходы чата (`chat`, `chat-turn`,
+  `agent-continue`), Telegram-задачи (`telegram-job`). Переопределяется
+  `LOKALAI_ERRORS_FILE` (тесты).
 - `data/telegram/` — Telegram Remote Assistant: settings.json (0600,
   атомарно), state.sqlite (dedup, очередь, confirms, files, audit),
   status.json, worker-lock.sqlite. Токен — `%LOCALAPPDATA%\LokalAI-Telegram`
@@ -189,7 +205,9 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
   (`telegram:save`) или Планировщика Windows (`autostart.ps1`: AtLogOn,
   Limited, IgnoreNew, 3 рестарта).
 - Один экземпляр — SQLite-замок `gate()` на `worker-lock.sqlite`: ОС
-  освобождает блокировку при смерти процесса (без pid-файлов).
+  освобождает блокировку при смерти процесса (без pid-файлов). Замок
+  надёжно освобождается и после исключения из задачи (`finally`),
+  регрессия — `tests/gate-lock.js`.
 - `status.json` — heartbeat (10 с): connecting/polling/backoff/
   unauthorized/webhook_conflict/error/offline; показывается в GUI-панели.
 - Смена настроек (revision) или аварийное выключение (enabled=false) →

@@ -353,6 +353,34 @@
   терминалом под тем же Windows-пользователем может прочитать — поэтому
   инструменты ограничены); /load и /unload — только локально.
 
+### Баг «Assignment to constant variable» в агенте при длинных задачах (завершено)
+- **Причина** (stack trace): `core/agent.js` — `const messages` +
+  `messages = prepared.messages` в блоке сжатия ВНУТРИ цикла: на
+  длинных задачах (история > `limits.defaultTokenBudget`) массив
+  сообщений при сжатии ЦЕЛИКОМ заменялся новым — перебиндинг const.
+  Падало ровно там, где сжатие реально срабатывало; короткие задачи
+  и mock-тесты (история < бюджета) баг не видели. `core/compress.js`
+  и блокировка модельных запросов (`gate`) проверены — чисты.
+- **Фикс**: `messages` → `let` (это и есть перебиндинг, не «все
+  const на let»); неожиданные ошибки ВНУТРИ цикла больше не убегают
+  наружу из `agent.run()`: полный stack trace пишется в новый
+  локальный журнал `data/errors.log` (`core/error-log.js`, без
+  секретов: Telegram-токен/Bearer/`api_key/token/secret/password`),
+  ход завершается `reason='agent-error'`; `llm-error` тоже в журнал.
+- `main/main.js`: catch хода пишет `data/errors.log` (теги
+  `chat`/`chat-turn`/`agent-continue`), GUI-текст для
+  `agent-error`/`llm-error`; `telegram/service.js`: сбой задачи →
+  тег `telegram-job`.
+- Тесты (regression): `tests/agent-mock.js` №12 (длинная задача +
+  сжатие внутри цикла: до фикса падает TypeError), №13 (fallback
+  hardTrim), №14 (неожиданная ошибка → `agent-error` + запись в
+  журнал с полным stack); `tests/gate-lock.js` (замок gate
+  освобождается ПОСЛЕ исключения, сериализация, отмена ожидания,
+  внешний держатель). Самоочистка temp-каталогов в
+  `tests/tools-mock.js` и `tests/mcp-mock.js`. **RUN-ALL PASS
+  (11 тестов), Telegram 18/18 PASS.** Реальный llama-server не
+  трогали (`/health` ok до/после).
+
 ## Как возобновить
 1. Прочитать `ARCHITECTURE.md` и этот файл.
 2. Проверить движок: `runtime\node\node.exe core\engine-cli.js status`.
@@ -436,3 +464,4 @@
   сети/модели). Исправлен Windows-особый cleanup в тесте (закрыть
   SQLite-хэндлы перед rm, retry EPERM/EBUSY). Обновлены README/
   PROGRESS/ARCHITECTURE.
+- 2026-11-29: Базовый фикс: const messages → let (сжатие внутри цикла, stack trace agent.js:174) + data/errors.log (core/error-log.js) + reason=agent-error. RUN-ALL PASS (11), Telegram 18/18.

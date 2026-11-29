@@ -45,6 +45,18 @@ process.stdin.on('data', (c) => {
 `;
 
 async function main() {
+  // Self-cleaning: remove temp directories left behind by previous
+  // (forcibly killed) runs — the cleanup at the end of main doesn't always finish.
+  const tmpRoot = os.tmpdir();
+  for (const p of fs.readdirSync(tmpRoot)) {
+    if (p.startsWith('lokalai-mcp-')) {
+      try {
+        fs.rmSync(path.join(tmpRoot, p), { recursive: true, force: true });
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-mcp-'));
   const serverFile = path.join(tmp, 'fake-mcp-server.js');
   fs.writeFileSync(serverFile, FAKE_SERVER, 'utf8');

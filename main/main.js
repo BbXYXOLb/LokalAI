@@ -15,6 +15,7 @@ const compress = require('../core/compress');
 const loopguard = require('../core/loop-guard');
 const toolsIndex = require('../core/tools/index');
 const agentMod = require('../core/agent');
+const errorlog = require('../core/error-log');
 const telegramGate = require('../telegram/gate');
 const telegramSettings = require('../telegram/settings');
 
@@ -223,7 +224,11 @@ async function runAgentTurn({ convId, prompt, history }) {
         limit: r.limit,
       };
     } else {
-      const stopText = r.reason === 'max-steps' ? 'лимит шагов (' + (r.limit || '?') + ')' : 'loop-guard: ' + r.reason;
+      let stopText;
+      if (r.reason === 'max-steps') stopText = 'лимит шагов (' + (r.limit || '?') + ')';
+      else if (r.reason === 'agent-error') stopText = 'внутренняя ошибка агента: ' + (r.error || 'см. data/errors.log');
+      else if (r.reason === 'llm-error') stopText = 'ошибка модели: ' + (r.error || 'неизвестно');
+      else stopText = 'loop-guard: ' + r.reason;
       result = {
         ok: false,
         error: 'агент остановлен: ' + stopText + (r.partial ? ', частичный результат сохранён' : ''),
@@ -241,6 +246,11 @@ async function runAgentTurn({ convId, prompt, history }) {
     return result;
   } catch (e) {
     if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
+    try {
+      errorlog.logError('chat-turn', e, { convId });
+    } catch (e2) {
+      /* журнал не должен ломать ход */
+    }
     return { ok: false, error: String(e && e.message ? e.message : e), convId };
   } finally {
     if (currentAbort === controller) currentAbort = null;
@@ -460,6 +470,11 @@ function registerIpc() {
       };
     } catch (e) {
       if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
+      try {
+        errorlog.logError('chat', e, { convId });
+      } catch (e2) {
+        /* журнал не должен ломать ход */
+      }
       return { ok: false, error: String(e && e.message ? e.message : e), convId };
     } finally {
       if (currentAbort === controller) currentAbort = null;
@@ -584,6 +599,13 @@ function registerIpc() {
       lastChatResult = r;
       return r;
     } catch (e) {
+      if (!controller.signal.aborted) {
+        try {
+          errorlog.logError('agent-continue', e, { convId });
+        } catch (e2) {
+          /* журнал не должен ломать ход */
+        }
+      }
       return { ok: false, aborted: controller.signal.aborted, error: controller.signal.aborted ? 'остановлено' : 'Очередь или проверка безопасности недоступна', convId };
     } finally {
       if (currentAbort === controller) currentAbort = null;
