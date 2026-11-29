@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'">
+  <title>LokalAI</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <span id="status-dot" class="dot"></span>
+    <h1>LokalAI</h1>
+    <span id="model-name" class="muted"></span>
+    <span style="flex:1"></span>
+    <button id="btn-emergency" class="danger" title="Остановить текущее действие">■ Экстренный стоп</button>
+    <button id="win-min" class="winbtn" title="Свернуть">—</button>
+    <button id="win-close" class="winbtn" title="Скрыть в трей">×</button>
+  </header>
+  <main>
+    <section id="chat-panel">
+      <div id="messages"></div>
+      <div id="chat-input-row">
+        <textarea id="input" rows="2" placeholder="Сообщение… (Enter — отправить, Shift+Enter — новая строка)"></textarea>
+        <div class="btn-col">
+          <button id="btn-send">Отправить</button>
+          <button id="btn-abort" disabled>Стоп</button>
+        </div>
+      </div>
+      <div id="chat-meta" class="muted"></div>
+    </section>
+    <aside id="dash-panel">
+      <h2>Движок</h2>
+      <div class="row"><span>Состояние:</span><b id="engine-state">—</b></div>
+      <div class="row"><span>Модель:</span><b id="engine-model">—</b></div>
+      <div class="row"><span>Контекст:</span><b id="engine-ctx">—</b></div>
+      <div class="btn-row">
+        <button id="btn-load">Загрузить модель</button>
+        <button id="btn-unload">Выгрузить</button>
+      </div>
+      <p id="engine-note" class="muted"></p>
+      <h2>GPU</h2>
+      <div class="row"><span>VRAM:</span><b id="vram">—</b></div>
+      <div class="row"><span>Температура:</span><b id="temp">—</b></div>
+      <div class="row"><span>Загрузка:</span><b id="util">—</b></div>
+      <div class="row"><span>Мощность:</span><b id="power">—</b></div>
+    </aside>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

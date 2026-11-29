@@ -5,8 +5,8 @@
 - [x] Phase 0 — Разведка окружения
 - [x] Phase 1 — Фундамент (engine, monitor, llm, CLI)
 - [x] Phase 1.5 — Supervisor (watchdog) + mock-тесты жизненного цикла
-- [ ] Phase 2 — GUI (Electron) + чат + трей + ярлык  ← ТЕКУЩАЯ
-- [ ] Phase 3 — Память/история/задачи (SQLite) + loop-guard
+- [x] Phase 2 — GUI (Electron) + чат + трей + ярлык
+- [ ] Phase 3 — Память/история/задачи (SQLite) + loop-guard  ← ТЕКУЩАЯ
 - [ ] Phase 4 — Инструменты (fs/terminal/browser/MCP/project) + агентный цикл
 - [ ] Phase 5 — Безопасность/подтверждения, изоляция, electron-builder, дашборд
 
@@ -55,14 +55,40 @@
 - [x] Правило: реальный server не останавливается без подтверждения;
       тесты остановки — только через mock.
 
+### Phase 2 — GUI (Electron) (завершена)
+- [x] Electron 45.5.0 установлен локально (`node_modules`, portable).
+- [x] `main/main.js` — main-процесс: окно, трей, IPC
+      (`engine:status/start/stop`, `chat:send` со стримингом, `chat:abort`,
+      `emergency:stop`, `app:quit`, `win:minimize/close`), monitor-tick раз в
+      секунду (без наложения тиков, меню трее обновляется только при смене
+      статуса), автозапуск движка по `config.engine.autoStart`.
+- [x] `main/preload.js` — безопасный мост `window.api` (whitelist invoke/send/on).
+- [x] `renderer/` (index.html, app.js, styles.css) — чат со стримингом, стоп,
+      экстренный стоп + дашборд (VRAM/температура/утил./питание, состояние
+      движка, загрузка/выгрузка модели).
+- [x] Поддержка reasoning-моделей (thinking): `core/llm.js` парсит
+      `reasoning_content` (SSE `onReasoningDelta`, `reasoning` в результате),
+      `stream_options.include_usage` (ток/с в GUI), канал `chat:reasoning`,
+      блок «размышление» в чате; `llm-cli` печатает REASONING.
+- [x] Тесты: `tests/run-all.js` (агрегатор mock-тестов, `npm test`),
+      `--smoke-test` и `--chat-smoke` в `main.js` (полный путь
+      renderer → IPC → llm.chatStream → реальный сервер; PASS).
+- [x] `launcher/LokalAI.bat` (скрытая консоль) и `launcher/install-shortcut.ps1`
+      (ярлык на рабочем столе; файл в UTF-8 с BOM — иначе PS 5.1 рвёт кириллицу).
+- [x] Баг chat-smoke: модель reasoning-типа — «размышление» съедает
+      `max_tokens` (16), из-за чего content приходил пустым. Smoke использует
+      `maxTokens: 512`; чат в GUI шлёт `maxTokens: 4096`.
+
 ## Как возобновить
 1. Прочитать `ARCHITECTURE.md` и этот файл.
 2. Проверить движок: `runtime\node\node.exe core\engine-cli.js status`.
 3. Проверить supervisor: `runtime\node\node.exe core\supervisor-cli.js status`.
 4. Прогнать тесты (мокрого цикла, реальный сервер НЕ трогают):
-   `runtime\node\node.exe tests\lifecycle-mock.js` и `tests\supervisor-mock.js`.
-5. Выполнить неотмеченные пункты текущей фазы, затем переходить к следующей.
-6. **Правило:** реальный llama-server не останавливать без подтверждения;
+   `runtime\node\node.exe tests\run-all.js`.
+5. GUI-смок (реальный сервер НЕ трогает, только запрос к модели):
+   `node_modules\electron\dist\electron.exe . --smoke-test --chat-smoke`.
+6. Выполнить неотмеченные пункты текущей фазы, затем переходить к следующей.
+7. **Правило:** реальный llama-server не останавливать без подтверждения;
    остановки/рестарты — только через mock-режим движка.
 
 ## Чangelog
@@ -72,3 +98,9 @@
   для mock-тестов, mock-сервер, тесты жизненного цикла PASS. Инцидент: при тесте
   `stop` был остановлен реальный server (агент = сам этот движок) — теперь есть
   правило и инфраструктура для безопасных тестов.
+- 2026-11-29: Phase 2 завершена: Electron GUI (чат + стриминг + thinking +
+  дашборд), трей, launcher, ярлык на рабочем столе. Найден и исправлен баг
+  chat-smoke: модель reasoning-типа (Qwen3.8 thinking) — «размышление»
+  съедает `max_tokens`; добавлен парсинг `reasoning_content`, `chat:reasoning`
+  и блок «размышление» в чате, `maxTokens: 512` в smoke. RUN-ALL PASS,
+  GUI-smoke с чатом PASS (content, reasoning, usage, ~100 ток/с).

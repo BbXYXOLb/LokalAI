@@ -15,6 +15,7 @@
     "apiKey": "llamacpp",
     "modelId": "huihui-qwen3.8-27b-abliterated-gsq-rco-iq3-s",
     "contextSize": 131072,
+    "autoStart": true,
     "logPath": "data/llama-server.log",
     "pidFile": "data/llama-server.pid",
     "readyTimeoutSec": 300,

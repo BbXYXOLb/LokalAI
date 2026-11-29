@@ -14,5 +14,8 @@
     "engine:chat": "node core/llm-cli.js",
     "test": "node tests/run-all.js"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^45.5.0"
+  }
 }

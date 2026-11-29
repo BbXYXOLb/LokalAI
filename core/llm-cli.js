@@ -19,6 +19,7 @@ const llm = require('./llm');
     const r = await llm.chatStream(messages, {
       maxTokens: 400,
       onDelta: (d) => process.stdout.write(d),
+      onReasoningDelta: (d) => process.stderr.write(d),
     });
     process.stdout.write('\n=== END ===\n');
     console.log('timing:', JSON.stringify(r.timing));
@@ -26,6 +27,10 @@ const llm = require('./llm');
   }
 
   const r = await llm.chatComplete(messages, { maxTokens: 400 });
+  if (r.reasoning) {
+    console.log('=== REASONING ===');
+    console.log(r.reasoning);
+  }
   console.log('=== ОТВЕТ ===');
   console.log(r.content);
   console.log('=== USAGE ===');

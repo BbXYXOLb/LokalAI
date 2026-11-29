@@ -1,0 +1,33 @@
+'use strict';
+// Preload: безопасный мост renderer <-> main (contextIsolation=true, nodeIntegration=false).
+const { contextBridge, ipcRenderer } = require('electron');
+
+const INVOKE_CHANNELS = [
+  'app:ready',
+  'engine:status',
+  'engine:start',
+  'engine:stop',
+  'chat:send',
+  'emergency:stop',
+  'app:quit',
+  'win:minimize',
+  'win:close',
+];
+const SEND_CHANNELS = ['chat:abort'];
+const ON_CHANNELS = ['monitor:tick', 'chat:delta', 'chat:reasoning'];
+
+contextBridge.exposeInMainWorld('api', {
+  invoke(ch, payload) {
+    if (!INVOKE_CHANNELS.includes(ch)) return Promise.reject(new Error('channel: ' + ch));
+    return ipcRenderer.invoke(ch, payload);
+  },
+  send(ch) {
+    if (SEND_CHANNELS.includes(ch)) ipcRenderer.send(ch);
+  },
+  on(ch, cb) {
+    if (!ON_CHANNELS.includes(ch)) return () => {};
+    const listener = (evt, data) => cb(data);
+    ipcRenderer.on(ch, listener);
+    return () => ipcRenderer.removeListener(ch, listener);
+  },
+});

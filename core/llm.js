@@ -52,9 +52,11 @@ async function chatComplete(messages, opts = {}) {
   });
   const ms = Date.now() - t0;
   const choice = r.data && r.data.choices && r.data.choices[0];
-  const content = choice && choice.message ? choice.message.content : '';
+  const msg = choice && choice.message ? choice.message : {};
+  const content = typeof msg.content === 'string' ? msg.content : '';
+  const reasoning = msg.reasoning_content || msg.reasoning || '';
   const usage = (r.data && r.data.usage) || null;
-  return { content, usage, timing: { ms, tokPerSec: computeTiming(usage, ms) }, raw: r.data };
+  return { content, reasoning, usage, timing: { ms, tokPerSec: computeTiming(usage, ms) }, raw: r.data };
 }
 
 function chatStream(messages, opts = {}) {
@@ -65,6 +67,8 @@ function chatStream(messages, opts = {}) {
     if (opts.maxTokens != null) body.max_tokens = opts.maxTokens;
     if (opts.stop) body.stop = opts.stop;
     if (opts.tools) body.tools = opts.tools;
+    if (opts.thinking != null) body.thinking = opts.thinking;
+    body.stream_options = { include_usage: true };
     const payload = JSON.stringify(body);
 
     const req = http.request(
@@ -86,6 +90,7 @@ function chatStream(messages, opts = {}) {
         }
         let buffer = '';
         let content = '';
+        let reasoning = '';
         let usage = null;
         let firstTokenAt = null;
         const t0 = Date.now();
@@ -102,7 +107,13 @@ function chatStream(messages, opts = {}) {
             try {
               const evt = JSON.parse(dataStr);
               const ch = evt.choices && evt.choices[0];
-              const delta = ch && ch.delta ? ch.delta.content || '' : '';
+              const d = ch && ch.delta ? ch.delta : {};
+              const rDelta = d.reasoning_content || d.reasoning || '';
+              if (rDelta) {
+                reasoning += rDelta;
+                if (opts.onReasoningDelta) opts.onReasoningDelta(rDelta, reasoning);
+              }
+              const delta = d.content || '';
               if (delta) {
                 if (firstTokenAt == null) firstTokenAt = Date.now();
                 content += delta;
@@ -118,6 +129,7 @@ function chatStream(messages, opts = {}) {
           const ms = Date.now() - t0;
           resolve({
             content,
+            reasoning,
             usage,
             timing: { ms, tokPerSec: computeTiming(usage, ms), ttft: firstTokenAt ? firstTokenAt - t0 : null },
           });
