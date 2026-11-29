@@ -33,6 +33,11 @@
     "defaultTokenBudget": 24000,
     "maxConcurrentTools": 1
   },
+  "web": {
+    "enabled": true,
+    "timeoutMs": 20000,
+    "maxResults": 8
+  },
   "agent": {
     "enabled": true
   },

@@ -1,6 +1,6 @@
 'use strict';
 // Сборка реестра инструментов из config (ARCHITECTURE.md §8, §10).
-// buildTools(cfg) — синхронно: fs, terminal, browser, project.
+// buildTools(cfg) — синхронно: fs, terminal, browser, project, web.
 // addMcpTools(registry, cfg.mcp.servers) — асинхронно (подключение серверов).
 const config = require('../config');
 const registryMod = require('./registry');
@@ -9,12 +9,14 @@ const terminalTools = require('./terminal');
 const browserTools = require('./browser');
 const mcp = require('./mcp');
 const projectTools = require('./project');
+const webTools = require('./web');
 
 function buildTools(cfg, opts = {}) {
   const cfg2 = cfg || config.getConfig();
   const safety = cfg2.safety || {};
   const limits = cfg2.limits || {};
   const paths = cfg2.paths || {};
+  const webCfg = cfg2.web || {};
   const sandboxRoot = config.resolvePath(safety.sandboxRoot || paths.projectsDir || 'data/projects');
   const projectsDir = config.resolvePath(paths.projectsDir || 'data/projects');
   const profileDir = config.resolvePath(paths.browserProfile || 'data/browser');
@@ -47,7 +49,17 @@ function buildTools(cfg, opts = {}) {
 
   const browserList = browser.tools.map((t) => Object.assign({}, t));
 
-  for (const t of fsList.concat(termList, projList, browserList)) registry.register(t);
+  // Web (web.search / web.read) — выключается настройкой web.enabled=false.
+  let webList = [];
+  if (webCfg.enabled !== false) {
+    webList = webTools.createWebTools({
+      maxResults: webCfg.maxResults || 8,
+      maxChars: limits.maxToolResultChars || 20000,
+      timeoutMs: webCfg.timeoutMs || 20000,
+    });
+  }
+
+  for (const t of fsList.concat(termList, projList, browserList, webList)) registry.register(t);
   if (browser.close) {
     // Браузер (playwright) закрывается вместе с реестром инструментов.
     const origClose = registry.close.bind(registry);

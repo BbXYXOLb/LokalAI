@@ -145,6 +145,12 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
 - `project.js` — create/run/test проекта (npm/python), запуск в песочнице
   `data/projects`; create — строгий safe-name, run/test — только проверка,
   что каталог существует и внутри песочницы.
+- `web.js` — web.search (DuckDuckGo html-версия, при 202 — warmup+повтор;
+  fallback Bing: `b_algo`, иначе внешние `h2>a`; дедупликация, `maxResults`
+  1–20) и web.read (HTML→текст: вырезается script/style/head/nav/footer,
+  title, обрезка до `maxChars`, обёртка `<<<DATA ... DATA>>>`);
+  конфиг `web: { enabled, timeoutMs, maxResults }`, выключение —
+  `web.enabled=false`; зависимости injectable (тесты — локальный HTTP mock).
 - Формат инструмента: `{ name, description, inputSchema, run() }`.
 - `registry.call()` никогда не бросает: `{ ok, result } | { ok: false, error }`.
 - Lifecycle: `main.js` `initTools()` при `whenReady` (buildTools + addMcpTools),
@@ -159,7 +165,7 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
   `contextIsolation=true`, `nodeIntegration=false`.
 
 ## 10. Данные и конфиг
-- `config/config.json` — пути, API, лимиты, safety, MCP-серверы.
+- `config/config.json` — пути, API, лимиты, safety, web, MCP-серверы.
 - `data/` — SQLite, профиль браузера, проекты, логи (в `.gitignore`).
 
 ## 11. Расширение

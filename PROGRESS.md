@@ -7,7 +7,7 @@
 - [x] Phase 1.5 — Supervisor (watchdog) + mock-тесты жизненного цикла
 - [x] Phase 2 — GUI (Electron) + чат + трей + ярлык
 - [x] Phase 3 — Память/история/задачи (SQLite) + loop-guard
-- [x] Phase 4 — Инструменты (fs/terminal/browser/MCP/project) + агентный цикл
+- [x] Phase 4 — Инструменты (fs/terminal/browser/MCP/project/web) + агентный цикл
 - [ ] Phase 5 — Безопасность/подтверждения, изоляция, electron-builder, дашборд  ← ТЕКУЩАЯ
 
 ## Факты окружения (Phase 0)
@@ -224,6 +224,35 @@
      guard гарантированно срабатывает на 4-м, не зависит от
      «настроения» модели).
 
+### Веб-инструменты web.search / web.read (завершено)
+- [x] `core/tools/web.js` — web.search: DuckDuckGo html-версия
+      (`html.duckduckgo.com`, парсинг `result__a`/`result__snippet`,
+      декодирование `uddg`-редиректов, при 202 — warmup + повтор);
+      fallback — Bing (оборонительный парсер: блоки `b_algo`, иначе
+      любые внешние `h2>a`; внутренние ссылки bing/microsoft
+      отброшены); дедупликация по URL, `maxResults` 1–20, таймаут на
+      движок, ошибки на русском. web.read: HTML→текст (вырезаются
+      script/style/head/nav/footer/aside, br/абзацы → переводы строк),
+      title, обрезка до `maxChars`, обёртка `<<<DATA ... DATA>>>`
+      (ARCHITECTURE §7: данные, а не инструкции). HTML-сущности:
+      именованные + численные (`&#x27;`, `&#39;`, `&#8217;`…),
+      `&amp;` декодируется последним (не раздвоивается).
+- [x] `config/config.json` — блок `web: { enabled, timeoutMs, maxResults }`.
+- [x] `core/tools/index.js` — `buildTools` регистрирует web-инструменты
+      (выключаются `web.enabled=false`) вместе с остальными.
+- [x] `tests/web-mock.js` — локальный HTTP mock (`http.createServer`)
+      + реальный fetch: юнит парсеров (DDG uddg/лимит, Bing b_algo/
+      generic/внутренние ссылки, extractText/сущности), fallback
+      DDG→Bing, оба пустые → ok + note, оба упали (HTTP 500) → ошибка,
+      202 → warmup + повтор, таймаут, сетевая ошибка, валидация query;
+      web.read: текст/title/статус/DATA-обёртка, ровно maxChars при
+      обрезании, 404, некорректный URL, ftp, нет url; buildTools:
+      регистрация при `web.enabled` true/false. **RUN-ALL PASS (10 тестов)**.
+- [x] Live-проверка реальных инструментов: `web.search` «tallest
+      building in the world» (результаты {title,url,snippet}, движки
+      ddg/bing, ~2 с), `web.read https://example.com` (title «Example
+      Domain», HTTP 200, текст в `<<<DATA ... DATA>>>`).
+
 ## Как возобновить
 1. Прочитать `ARCHITECTURE.md` и этот файл.
 2. Проверить движок: `runtime\node\node.exe core\engine-cli.js status`.
@@ -275,6 +304,12 @@
   chat:step, meta.kind='agent'), preload (chat:step), renderer
   (обработчик chat:step + итоговая строка с числом вызовов
   инструментов). RUN-ALL PASS (9 mock-тестов).
+- 2026-11-29: Веб-инструменты: `core/tools/web.js` — web.search
+  (DuckDuckGo html + Bing-fallback, uddg-декод, 202-warmup, дедупликация)
+  и web.read (HTML→текст, title, maxChars, обёртка `<<<DATA ... DATA>>>`),
+  `config.web`, регистрация в `buildTools`, `tests/web-mock.js`
+  (локальный HTTP mock, 10 сценариев). RUN-ALL PASS (10 тестов).
+  Live: поиск и чтение страницы работают.
 - 2026-11-29: Phase 4 завершена — live-проверки: `--agent-verify`
   (44 проверки: fs/terminal/browser, многошаговая, стоп, loop-guard,
   сжатие, SQLite) и `--agent-verify-restore` (12) — оба PASS.
