@@ -10,6 +10,7 @@ const engine = require('../core/engine');
 const sup = require('../core/supervisor');
 const llm = require('../core/llm');
 const modelNetwork = require('../core/model-network');
+const remoteControl = require('../core/remote-control');
 const { createRegistry } = require('../core/tools/registry');
 const monitor = require('../core/monitor');
 const db = require('../core/db');
@@ -82,6 +83,43 @@ async function initModelNetwork() {
     modelWorkerStatus = 'Не удалось запустить LAN-исполнитель. Проверьте адрес, порт и переменные TLS и токена.';
     console.error('[lokalai] LAN worker:', error.code || error.message);
   }
+}
+
+const remoteSettingsFile = path.join(config.ROOT, 'data', 'remote-control.json');
+let remoteSettings = { mode: 'off' };
+let remoteHost;
+let remoteChanging = false;
+let remoteHostStatus = '';
+
+function closeRemoteHost() {
+  remoteHost?.close();
+  remoteHost?.closeAllConnections();
+  remoteHost = null;
+}
+
+async function activateRemoteHost() {
+  if (remoteSettings.mode !== 'host') return;
+  try {
+    remoteHost = await remoteControl.startHost(remoteSettings, (messages, options) =>
+      telegramGate.gate(() => llm.chatStream(messages, options), { signal: options.signal }));
+    remoteHostStatus = 'Хост слушает https://' + remoteSettings.host + ':' + remoteSettings.port;
+  } catch (error) {
+    remoteHostStatus = 'Хост не запущен. Проверьте IP, порт, токен и файлы сертификата и ключа.';
+    console.error('[lokalai] Remote control:', error.code || error.message);
+  }
+}
+
+async function initRemoteControl() {
+  try {
+    remoteSettings = remoteControl.validateSettings(JSON.parse(fs.readFileSync(remoteSettingsFile, 'utf8')));
+  } catch (error) {
+    if (error.code !== 'ENOENT') remoteHostStatus = 'Не удалось прочитать настройки Remote control';
+  }
+  await activateRemoteHost();
+}
+
+function useRemoteChat(remoteSafe) {
+  return !remoteSafe && remoteSettings.mode === 'client';
 }
 
 function primaryProvider(remoteSafe) {
@@ -436,6 +474,10 @@ function makeSolidPng(size, rgba) {
 
 function emergencyStop() {
   currentAbort?.abort();
+  if (remoteHost) {
+    closeRemoteHost();
+    remoteHostStatus = 'Хост остановлен. Чтобы запустить его снова, сохраните режим хоста.';
+  }
   if (modelWorker) {
     closeModelWorker();
     modelWorkerStatus = 'Остановлен. Для запуска перезапустите LokalAI';
@@ -452,9 +494,48 @@ function emergencyStop() {
 function registerIpc() {
   require('../telegram/ipc').register(ipcMain);
   workspace.register(ipcMain);
+  const fromMainFrame = (evt) => win && evt.sender === win.webContents && evt.senderFrame === win.webContents.mainFrame;
+  const remoteState = () => ({ ok: true, settings: remoteSettings, status: remoteHostStatus });
+  ipcMain.handle('remote:settings', (evt) => fromMainFrame(evt) ? remoteState() : { ok: false });
+  ipcMain.handle('remote:save', async (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    if (currentAbort || remoteChanging) return { ok: false, error: 'Дождитесь завершения текущего действия' };
+    let saved;
+    try {
+      saved = remoteControl.validateSettings(input);
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+    remoteChanging = true;
+    try {
+      if (remoteHost && JSON.stringify(saved) === JSON.stringify(remoteSettings)) return remoteState();
+      fs.mkdirSync(path.dirname(remoteSettingsFile), { recursive: true });
+      fs.writeFileSync(remoteSettingsFile + '.tmp', JSON.stringify(saved, null, 2), { mode: 0o600 });
+      fs.renameSync(remoteSettingsFile + '.tmp', remoteSettingsFile);
+      closeRemoteHost();
+      remoteSettings = saved;
+      remoteHostStatus = '';
+      await activateRemoteHost();
+      if (remoteHost) void autoStartEngine();
+      return remoteState();
+    } catch {
+      return { ok: false, error: 'Не удалось сохранить Remote control' };
+    } finally {
+      remoteChanging = false;
+    }
+  });
+  ipcMain.handle('remote:check', async (evt) => {
+    if (!fromMainFrame(evt) || remoteSettings.mode !== 'client') return { ok: false, error: 'Сначала сохраните режим клиента' };
+    try {
+      const ready = await remoteControl.check(remoteSettings);
+      return { ok: true, ready };
+    } catch (error) {
+      return { ok: false, error: 'Не удалось подключиться к хосту. ' + error.message };
+    }
+  });
   ipcMain.handle('documents:attach', async (evt, payload) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame ||
-        currentAbort || remoteConversation(currentConvId)) return { ok: false, error: 'Вложения недоступны в текущем диалоге' };
+        currentAbort || remoteSettings.mode === 'client' || remoteConversation(currentConvId)) return { ok: false, error: 'Вложения недоступны в текущем диалоге' };
     const { name, bytes } = payload || {};
     if (typeof name !== 'string' || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > maxInput) {
       return { ok: false, error: 'Требуется файл до 25 МиБ' };
@@ -542,6 +623,7 @@ function registerIpc() {
       remote: !!remoteConversation(currentConvId),
       resumable: !!currentConvId && !!loadAgentResume(currentConvId),
       remoteReadOnly: false,
+      remoteChatUrl: remoteSettings.mode === 'client' ? remoteSettings.url : '',
       history,
     };
   });
@@ -580,8 +662,9 @@ function registerIpc() {
   const chatSendHandler = async (evt, payload, controller, convId, remoteSafe) => {
     const activity = workspace.turn(convId);
     try {
-      const provider = primaryProvider(remoteSafe);
-      let reqMsgs = payload.messages || [];
+      const lan = useRemoteChat(remoteSafe);
+      const provider = lan ? remoteControl.clientProvider(remoteSettings) : primaryProvider(remoteSafe);
+      let reqMsgs = lan ? remoteControl.textMessages(payload.messages) : payload.messages || [];
       // 1) Сохраняем сообщение пользователя в историю (SQLite).
       let userText = '';
       for (let i = reqMsgs.length - 1; i >= 0; i--) {
@@ -597,7 +680,7 @@ function registerIpc() {
         reqMsgs.push({ role: 'user', content: userText });
       }
       if (store && convId) {
-        const attachments = remoteSafe ? [] : attachmentPreviews(payload.attachments);
+        const attachments = remoteSafe || lan ? [] : attachmentPreviews(payload.attachments);
         store.addMessage(convId, { role: 'user', content: userText, meta: attachments.length ? { attachments } : undefined });
         autoTitleConversation(convId, userText);
       }
@@ -608,28 +691,30 @@ function registerIpc() {
       //    Ошибка сжатия не должна ломать чат — откат на полный список.
       let msgs = reqMsgs;
       let compression = { did: false, before: 0, after: 0 };
-      try {
-        const budget = (cfg.limits && cfg.limits.defaultTokenBudget) || 24000;
-        const existingSummary = store && convId ? store.getConversationSummary(convId) : null;
-        const prepared = await compress.prepareMessages(reqMsgs, budget, {
-          keepRecent: 6,
-          existingSummary: existingSummary || null,
-          summarizer: makeSummarizer(controller.signal, activity, provider),
-        });
-        msgs = prepared.messages;
-        compression = { did: prepared.did, before: prepared.before, after: prepared.after };
-        if (prepared.did && store && convId) {
-          store.setConversationSummary(convId, prepared.summary || '');
+      if (!lan) {
+        try {
+          const budget = (cfg.limits && cfg.limits.defaultTokenBudget) || 24000;
+          const existingSummary = store && convId ? store.getConversationSummary(convId) : null;
+          const prepared = await compress.prepareMessages(reqMsgs, budget, {
+            keepRecent: 6,
+            existingSummary: existingSummary || null,
+            summarizer: makeSummarizer(controller.signal, activity, provider),
+          });
+          msgs = prepared.messages;
+          compression = { did: prepared.did, before: prepared.before, after: prepared.after };
+          if (prepared.did && store && convId) {
+            store.setConversationSummary(convId, prepared.summary || '');
+          }
+        } catch (e) {
+          compression = { did: false, error: String((e && e.message) || e) };
         }
-      } catch (e) {
-        compression = { did: false, error: String((e && e.message) || e) };
       }
       lastCompression = Object.assign({ at: Date.now() }, compression);
       if (compression.did) activity.legacyStep({ kind: 'compression', ...compression });
       // 3) Ответ.
       //    Агентный цикл (Phase 4, ARCHITECTURE.md §5), если собраны инструменты
       //    и включён config.agent.enabled; иначе обычный стриминг.
-      const agentEnabled = !!(toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText);
+      const agentEnabled = !!(!lan && toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText);
       if (agentEnabled) {
         // Агент сам добавляет текущий вопрос (prompt) — передаём историю без него.
         let splitAt = msgs.length;
@@ -670,6 +755,7 @@ function registerIpc() {
         result = await activity.modelCall((opts) => llm.chatStream(msgs, { ...opts, provider }), {
           temperature: payload.temperature,
           maxTokens: payload.maxTokens,
+          timeoutMs: lan ? 190000 : undefined,
           signal: controller.signal,
           onDelta: (delta, content) => batch('chat:delta', delta, content),
           onReasoningDelta: (delta, content) => batch('chat:reasoning', delta, content),
@@ -714,16 +800,15 @@ function registerIpc() {
   };
 
   ipcMain.handle('chat:send', async (evt, payload) => {
-    if (browserChanging) return { ok: false, error: 'Дождитесь переключения браузера' };
+    if (browserChanging || remoteChanging) return { ok: false, error: 'Дождитесь применения настроек' };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется' };
     const controller = new AbortController();
     const convId = currentConvId;
     currentAbort = controller;
     try {
-      const r = await telegramGate.gate(
-        () => chatSendHandler(evt, payload, controller, convId, remoteConversation(convId)),
-        { signal: controller.signal },
-      );
+      const remoteSafe = remoteConversation(convId);
+      const handle = () => chatSendHandler(evt, payload, controller, convId, remoteSafe);
+      const r = useRemoteChat(remoteSafe) ? await handle() : await telegramGate.gate(handle, { signal: controller.signal });
       lastChatResult = r; // Phase 4: --agent-verify читает результат на main-стороне
       return r;
     } catch (e) {
@@ -803,8 +888,9 @@ function registerIpc() {
   // Считывает сохранённое состояние (data/agent-resume/<convId>.json) и
   // запускает агентный цикл с той же историей (новое окно лимита шагов).
   ipcMain.handle('agent:continue', async () => {
-    if (browserChanging) return { ok: false, error: 'Дождитесь переключения браузера' };
+    if (browserChanging || remoteChanging) return { ok: false, error: 'Дождитесь применения настроек' };
     const convId = currentConvId;
+    if (useRemoteChat(remoteConversation(convId))) return { ok: false, error: 'Remote control поддерживает текстовый чат', convId };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется', convId };
     const controller = new AbortController();
     currentAbort = controller;
@@ -1777,6 +1863,7 @@ if (!gotLock) {
   app.whenReady().then(async () => {
     browserSettings = loadBrowserSettings();
     await initModelNetwork();
+    await initRemoteControl();
     registerIpc();
     initDb();
     const toolsReady = initTools();
@@ -1798,8 +1885,9 @@ if (!gotLock) {
     } else if (SMOKE) {
       runSmoke();
     } else {
-      autoStartEngine();
-      if (telegramSettings.read().enabled) {
+      const telegramEnabled = telegramSettings.read().enabled;
+      if (remoteSettings.mode !== 'client' || telegramEnabled || modelSettings.listener) autoStartEngine();
+      if (telegramEnabled) {
         try {
           telegramSettings.launch();
         } catch (e) {
@@ -1811,6 +1899,7 @@ if (!gotLock) {
 }
 
 app.on('will-quit', () => {
+  closeRemoteHost();
   closeModelWorker();
   if (store) {
     try {

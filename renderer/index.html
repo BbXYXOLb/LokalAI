@@ -52,7 +52,7 @@
     <section class="center" aria-label="Текущий раздел">
       <section id="page-chat" class="page chat-page">
         <div class="section-heading chat-heading">
-          <div><p class="caption">Чаты</p><h1 id="chat-title">Новый диалог</h1></div>
+          <div><p class="caption">Чаты</p><h1 id="chat-title">Новый диалог</h1><p id="remote-chat-label" class="muted" hidden></p></div>
           <div class="heading-actions">
             <button id="conv-rename" class="icon-button" title="Переименовать диалог" aria-label="Переименовать диалог" data-icon="edit"></button>
             <button id="conv-remove" class="icon-button" title="Удалить диалог" aria-label="Удалить диалог" data-icon="trash"></button>
@@ -143,6 +143,32 @@
         <div class="section-heading"><h1>Настройки</h1></div>
         <div class="page-content">
           <article class="card settings-card"><h2>Управление моделью</h2><div class="button-row"><button id="btn-load">Загрузить</button><button id="btn-unload">Выгрузить</button></div><p id="engine-note" role="status"></p></article>
+          <form id="remote-settings" class="card settings-card">
+            <h2>Remote control</h2>
+            <label for="remote-mode">Режим подключения</label>
+            <select id="remote-mode">
+              <option value="off">Выключен</option><option value="host">Хост с локальной моделью</option><option value="client">Клиент удалённой модели</option>
+            </select>
+            <div id="remote-host-options" class="remote-fields" hidden>
+              <label>Локальный IPv4 <input id="remote-ip" placeholder="192.168.1.25"></label>
+              <label>Порт <input id="remote-port" type="number" value="9444" min="1024" max="65535"></label>
+              <label>Переменная с путём к сертификату <input id="remote-cert" value="LOKALAI_REMOTE_CERT"></label>
+              <label>Переменная с путём к закрытому ключу <input id="remote-key" value="LOKALAI_REMOTE_KEY"></label>
+            </div>
+            <div id="remote-client-options" class="remote-fields" hidden>
+              <label>HTTPS-адрес хоста <input id="remote-url" placeholder="https://192.168.1.25:9444"></label>
+              <label>Переменная с путём к доверенному сертификату <input id="remote-ca" value="LOKALAI_REMOTE_CA"></label>
+              <p class="muted">Текст и история текущего чата отправляются на хост. История хранится на клиенте.</p>
+            </div>
+            <div id="remote-token-options" class="remote-fields" hidden>
+              <label>Переменная с общим токеном <input id="remote-token" value="LOKALAI_REMOTE_TOKEN"></label>
+            </div>
+            <div class="button-row">
+              <button type="submit">Сохранить подключение</button>
+              <button type="button" id="remote-check" hidden>Проверить подключение</button>
+            </div>
+            <p id="remote-settings-status" role="status"></p>
+          </form>
           <form id="browser-settings" class="card settings-card">
             <h2>Браузер агента</h2>
             <label for="browser-mode">Режим</label> <select id="browser-mode"><option value="isolated">Отдельный браузер LokalAI</option><option value="user">Браузер пользователя</option></select>

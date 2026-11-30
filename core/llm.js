@@ -135,6 +135,7 @@ async function chatComplete(messages, opts = {}) {
       url,
       {
         method: 'POST',
+        ...(opts.provider?.ca ? { ca: opts.provider.ca } : {}),
         headers: Object.assign(
           { 'Content-Type': 'application/json' },
           headers,
@@ -265,6 +266,7 @@ function chatStream(messages, opts = {}) {
       url,
       {
         method: 'POST',
+        ...(opts.provider?.ca ? { ca: opts.provider.ca } : {}),
         headers: Object.assign(
           { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
           headers,

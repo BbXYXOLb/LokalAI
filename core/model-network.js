@@ -212,4 +212,4 @@ function delegationTool(settings, signal) {
   };
 }
 
-module.exports = { defaultSettings, validateSettings, provider, delegationTool, startWorker, execute };
+module.exports = { defaultSettings, validateSettings, provider, delegationTool, startWorker, execute, privateAddress, envName, secret, readLimited };

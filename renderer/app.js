@@ -29,6 +29,7 @@ let switching = true;
 let resumable = false;
 let remote = false;
 let remoteReadOnly = true;
+let remoteChatUrl = '';
 let attachments = [];
 let readingFiles = false;
 let shiftBusy = false;
@@ -44,12 +45,16 @@ function status(text) {
 function syncControls() {
   const busy = !!activeTurn || switching;
   const locked = remote && remoteReadOnly;
+  const lanChat = !!remoteChatUrl && !remote;
+  const label = $('#remote-chat-label');
+  label.hidden = !lanChat;
+  label.textContent = lanChat ? 'Remote control · ' + remoteChatUrl : '';
   $('#btn-send').hidden = !!activeTurn;
   $('#btn-send').disabled = busy || locked || readingFiles;
   $('#btn-abort').hidden = !activeTurn;
   $('#btn-abort').disabled = activeTurn?.stopping ?? true;
-  $('#btn-continue').hidden = busy || locked || !resumable;
-  $('#attach').disabled = busy || remote || readingFiles;
+  $('#btn-continue').hidden = busy || locked || lanChat || !resumable;
+  $('#attach').disabled = busy || remote || lanChat || readingFiles;
   $('#input').disabled = locked || switching;
   $('#input').placeholder = locked ? 'Диалог Telegram доступен для просмотра' : 'Напишите сообщение…';
   $('#btn-conv-new').disabled = busy;
@@ -243,7 +248,8 @@ async function send(continuation = false) {
   activeTurn = null;
   resumable = !!result.resumable;
   syncControls();
-  status(result.aborted ? 'Остановлено' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' : 'Запрос завершился с ошибкой. Откройте хронологию для подробностей.');
+  status(result.aborted ? 'Остановлено' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' :
+    remoteChatUrl && !remote && result.error ? result.error : 'Запрос завершился с ошибкой. Откройте хронологию для подробностей.');
   run(refreshConversations);
 }
 
@@ -313,7 +319,7 @@ async function removeConversation() {
 const documentExtension = /\.(?:docx|doc|odt|rtf|pptx|ppt|odp|pdf|pages|xlsx|xls|ods|odg)$/i;
 const textExtension = /\.(?:txt|md|csv|json|log|ya?ml|xml|ini|py|js|css|html)$/i;
 async function addFiles(files) {
-  if (activeTurn || switching || readingFiles || remote) return;
+  if (activeTurn || switching || readingFiles || remote || remoteChatUrl) return;
   readingFiles = true;
   syncControls();
   let rejected = false;
@@ -428,7 +434,8 @@ const loaders = {
     renderList('#logs-list', items.map((entry) => tableRow(entry.source, new Date(entry.at).toLocaleString('ru'))), 'Недавних ошибок нет.');
   },
   async settings() {
-    const result = await invoke('browser:settings');
+    const [result, remoteResult] = await Promise.all([invoke('browser:settings'), invoke('remote:settings')]);
+    if (remoteResult.ok) showRemoteSettings(remoteResult);
     if (!result.ok) throw new Error();
     $('#browser-mode').value = result.settings.mode;
     $('#browser-channel').value = result.settings.channel;
@@ -566,6 +573,73 @@ $('#tool-automation').onclick = () => run(async () => {
   }
 });
 
+function updateRemoteOptions() {
+  const mode = $('#remote-mode').value;
+  $('#remote-host-options').hidden = mode !== 'host';
+  $('#remote-client-options').hidden = mode !== 'client';
+  $('#remote-token-options').hidden = mode === 'off';
+  $('#remote-check').hidden = mode !== 'client';
+  $('#remote-port').disabled = mode !== 'host';
+}
+
+function showRemoteSettings(result) {
+  const settings = result.settings;
+  $('#remote-mode').value = settings.mode;
+  if (settings.mode === 'host') {
+    $('#remote-ip').value = settings.host;
+    $('#remote-port').value = settings.port;
+    $('#remote-cert').value = settings.certEnv;
+    $('#remote-key').value = settings.keyEnv;
+  }
+  if (settings.mode === 'client') {
+    $('#remote-url').value = settings.url;
+    $('#remote-ca').value = settings.caEnv;
+  }
+  if (settings.tokenEnv) $('#remote-token').value = settings.tokenEnv;
+  $('#remote-settings-status').textContent = result.status || (settings.mode === 'client' ? 'Клиент настроен' : 'Remote control выключен');
+  remoteChatUrl = settings.mode === 'client' ? settings.url : '';
+  updateRemoteOptions();
+  syncControls();
+}
+
+$('#remote-mode').onchange = updateRemoteOptions;
+$('#remote-settings').onsubmit = (event) => {
+  event.preventDefault();
+  const submit = event.currentTarget.querySelector('[type=submit]');
+  submit.disabled = true;
+  run(async () => {
+    try {
+      const value = (id) => $(id).value.trim();
+      const result = await invoke('remote:save', {
+        mode: value('#remote-mode'), host: value('#remote-ip'), port: Number(value('#remote-port')),
+        url: value('#remote-url'), tokenEnv: value('#remote-token'), certEnv: value('#remote-cert'),
+        keyEnv: value('#remote-key'), caEnv: value('#remote-ca'),
+      });
+      if (result.ok) {
+        showRemoteSettings(result);
+        if (remoteChatUrl) {
+          attachments = [];
+          showAttachmentList();
+        }
+      } else $('#remote-settings-status').textContent = result.error || 'Не удалось сохранить подключение';
+    } finally {
+      submit.disabled = false;
+    }
+  });
+};
+$('#remote-check').onclick = () => run(async () => {
+  const button = $('#remote-check');
+  const status = $('#remote-settings-status');
+  button.disabled = true;
+  status.textContent = 'Проверяю подключение…';
+  try {
+    const result = await invoke('remote:check');
+    status.textContent = result.ok ? (result.ready ? 'Хост доступен, модель готова' : 'Хост доступен. Запустите модель на хосте.') : result.error;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 function updateBrowserOptions() {
   const userMode = $('#browser-mode').value === 'user';
   const portMode = userMode && $('#browser-channel').value === 'port';
@@ -661,6 +735,7 @@ window.addEventListener('pagehide', () => {
 run(async () => {
   const ready = await invoke('app:ready');
   remoteReadOnly = ready.remoteReadOnly !== false;
+  remoteChatUrl = ready.remoteChatUrl || '';
   $('#app-version').textContent = ready.version ? 'v' + ready.version : '';
   displayHistory(ready);
   switching = false;
