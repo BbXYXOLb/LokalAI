@@ -12,7 +12,8 @@
     "engine:start": "node core/engine-cli.js start",
     "engine:stop": "node core/engine-cli.js stop",
     "engine:chat": "node core/llm-cli.js",
-    "test": "node tests/run-all.js"
+    "test": "node tests/run-all.js",
+    "test:workspace": "node --test tests/workspace-main.cjs && node tests/workspace-ui.cjs"
   },
   "license": "MIT",
   "devDependencies": {
@@ -20,5 +21,9 @@
   },
   "optionalDependencies": {
     "playwright": "^1.65.1"
+  },
+  "dependencies": {
+    "@highlightjs/cdn-assets": "^11.12.0",
+    "markdown-it": "^14.3.3"
   }
 }

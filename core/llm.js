@@ -160,6 +160,7 @@ function chatStream(messages, opts = {}) {
     if (opts.tools) body.tools = opts.tools;
     if (opts.thinking != null) body.thinking = opts.thinking;
     body.stream_options = { include_usage: true };
+    if (opts.onWorkspaceMetrics) body.timings_per_token = true;
     const payload = JSON.stringify(body);
 
     // Один и только один исход (resolve/reject) — защита от двойного
@@ -168,6 +169,7 @@ function chatStream(messages, opts = {}) {
     let content = '';
     let reasoning = '';
     let usage = null;
+    let serverTimings = null;
     let firstTokenAt = null;
     // Накопление tool_calls из дельт (OpenAI-формат: index + фрагменты).
     let toolCallsAcc = null;
@@ -222,6 +224,7 @@ function chatStream(messages, opts = {}) {
               content,
               reasoning,
               usage,
+              serverTimings,
               toolCalls: finalizeToolCalls(),
               timing: { ms: Date.now() - t0, tokPerSec: computeTiming(usage, Date.now() - t0), ttft: firstTokenAt ? firstTokenAt - t0 : null },
             },
@@ -250,8 +253,9 @@ function chatStream(messages, opts = {}) {
           return;
         }
         let buffer = '';
+        res.setEncoding('utf8');
         res.on('data', (chunk) => {
-          buffer += chunk.toString('utf8');
+          buffer += chunk;
           let idx;
           while ((idx = buffer.indexOf('\n')) >= 0) {
             let line = buffer.slice(0, idx);
@@ -266,6 +270,7 @@ function chatStream(messages, opts = {}) {
               const d = ch && ch.delta ? ch.delta : {};
               const rDelta = d.reasoning_content || d.reasoning || '';
               if (rDelta) {
+                if (firstTokenAt == null) firstTokenAt = Date.now();
                 reasoning += rDelta;
                 if (opts.onReasoningDelta) opts.onReasoningDelta(rDelta, reasoning);
               }
@@ -277,6 +282,7 @@ function chatStream(messages, opts = {}) {
               }
               // tool_calls по дельтам: index + фрагменты name/arguments.
               if (Array.isArray(d.tool_calls)) {
+                if (d.tool_calls.length && firstTokenAt == null) firstTokenAt = Date.now();
                 for (const t of d.tool_calls) {
                   if (!t) continue;
                   const idx = t.index != null ? t.index : 0;
@@ -291,6 +297,12 @@ function chatStream(messages, opts = {}) {
                 }
               }
               if (evt.usage) usage = evt.usage;
+              if (evt.timings) serverTimings = evt.timings;
+              if (opts.onWorkspaceMetrics && (rDelta || delta || d.tool_calls?.length || evt.usage || evt.timings)) {
+                opts.onWorkspaceMetrics({ usage, serverTimings, timing: {
+                  ttft: firstTokenAt == null ? null : firstTokenAt - t0,
+                } });
+              }
             } catch (err) {
               /* partial line */
             }

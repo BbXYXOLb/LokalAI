@@ -4,6 +4,11 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const INVOKE_CHANNELS = [
   'app:ready',
+  'workspace:projects',
+  'workspace:tools',
+  'workspace:policy',
+  'workspace:logs',
+  'workspace:link',
   'engine:status',
   'engine:start',
   'engine:stop',
@@ -36,7 +41,7 @@ const INVOKE_CHANNELS = [
   'telegram:autostart',
 ];
 const SEND_CHANNELS = ['chat:abort'];
-const ON_CHANNELS = ['monitor:tick', 'chat:delta', 'chat:reasoning', 'chat:step'];
+const ON_CHANNELS = ['monitor:tick', 'chat:delta', 'chat:reasoning', 'chat:step', 'workspace:event', 'workspace:metrics', 'workspace:draft'];
 
 contextBridge.exposeInMainWorld('api', {
   invoke(ch, payload) {

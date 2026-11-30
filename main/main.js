@@ -1,7 +1,7 @@
 'use strict';
 // Electron main process: окно, трей, IPC к модулям core/.
 // Smoke-тест: electron . --smoke-test  (сам завершается, печатает SMOKE OK / SMOKE FAIL)
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
@@ -18,6 +18,16 @@ const agentMod = require('../core/agent');
 const errorlog = require('../core/error-log');
 const telegramGate = require('../telegram/gate');
 const telegramSettings = require('../telegram/settings');
+const { createWorkspace, createHostSampler, createContextProbe, attachmentPreviews, inspect, redactValue, safeHistory } = require('./workspace');
+
+function publish(channel, payload) {
+  if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
+}
+let currentSlotContext = null;
+const workspace = createWorkspace({
+  emit: publish, getRegistry: () => toolRegistry, getWindow: () => win,
+  getContext: () => currentSlotContext, dialog, shell,
+});
 
 const SMOKE = process.argv.includes('--smoke-test');
 const CHAT_SMOKE = process.argv.includes('--chat-smoke');
@@ -52,9 +62,11 @@ function autoTitleConversation(convId, userText) {
 
 // Суммаризатор для сжатия контекста — сама основная модель (ARCHITECTURE.md §4:
 // вторая модель не используется).
-function makeSummarizer(signal) {
+function makeSummarizer(signal, activity) {
   return async (prompt) => {
-    const r = await llm.chatComplete([{ role: 'user', content: prompt }], { maxTokens: 1024, temperature: 0, signal });
+    const invoke = (opts) => llm.chatComplete([{ role: 'user', content: prompt }], opts);
+    const opts = { maxTokens: 1024, temperature: 0, signal };
+    const r = activity ? await activity.modelCall(invoke, opts, { summary: true }) : await invoke(opts);
     return (r && r.content) || '';
   };
 }
@@ -99,13 +111,7 @@ function deleteAgentResume(convId) {
 function stepSummary(s) {
   const raw = s && s.kind === 'tool' ? (s.ok ? s.result : s.error) : undefined;
   if (raw == null) return undefined;
-  let str;
-  try {
-    str = typeof raw === 'string' ? raw : JSON.stringify(raw);
-  } catch (e) {
-    str = String(raw);
-  }
-  return String(str).slice(0, 200);
+  return inspect(raw, 200).text;
 }
 
 // Причины остановки, при которых задачу можно продолжить.
@@ -116,23 +122,55 @@ function isResumableReason(reason) {
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
 // задачи + стриминг финального ответа. Возвращает объект результата
 // (та же форма, что и chat:send для агентного пути).
-async function runAgentTurn({ convId, prompt, history }) {
-  const controller = new AbortController();
+async function runAgentTurn({ convId, prompt, history, controller = new AbortController(), activity = workspace.turn(convId) }) {
   currentAbort = controller;
   const t0 = Date.now();
   try {
     const cfg = config.getConfig();
     let compression = { did: false, before: 0, after: 0 };
+    activity.setLimit(cfg.limits?.maxAgentSteps || 40);
+    let finalReasoning = null;
+    function callAgentModel(messages, opts) {
+      return activity.modelCall(async (options) => {
+        let timer;
+        let draft = {};
+        const flush = () => {
+          clearTimeout(timer);
+          timer = null;
+          if (Object.keys(draft).length) publish('workspace:draft', { convId, ...draft });
+          draft = {};
+        };
+        const collect = (field, delta) => {
+          draft[field] = (draft[field] || '') + delta;
+          if (!timer) timer = setTimeout(flush, 50);
+        };
+        try {
+          const reply = await llm.chatStream(messages, {
+            ...options,
+            onDelta: (delta) => collect('content', delta),
+            onReasoningDelta: (delta) => collect('reasoning', delta),
+          });
+          flush();
+          if (reply.toolCalls?.length) {
+            finalReasoning = null;
+            publish('workspace:draft', { convId, reset: true });
+          } else finalReasoning = reply.reasoning || null;
+          return reply;
+        } finally {
+          clearTimeout(timer);
+        }
+      }, opts, { agent: true });
+    }
     const ag = agentMod.createAgent({
-      llm,
-      tools: toolRegistry,
+      llm: { chatComplete: callAgentModel },
+      tools: activity.tools(toolRegistry, controller.signal),
       safety: cfg.safety || {},
       limits: cfg.limits || {},
       signal: controller.signal,
       // Автоматическое сжатие контекста внутри цикла (ARCHITECTURE.md §4).
       compression: {
         budgetTokens: (cfg.limits && cfg.limits.defaultTokenBudget) || 24000,
-        summarizer: makeSummarizer(controller.signal),
+        summarizer: makeSummarizer(controller.signal, activity),
       },
       onCompressed: (s) => {
         if (store && convId && s) {
@@ -144,9 +182,14 @@ async function runAgentTurn({ convId, prompt, history }) {
         }
       },
       onStep: (s) => {
-        if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-          win.webContents.send('chat:step', s);
-        }
+        activity.legacyStep(s);
+        publish('chat:step', {
+          ...s,
+          args: s.args == null ? undefined : redactValue(s.args).data,
+          result: s.result == null ? undefined : redactValue(s.result).data,
+          error: s.error == null ? undefined : inspect(s.error).text,
+          guard: s.guard ? { ok: s.guard.ok, reason: s.guard.reason } : undefined,
+        });
       },
     });
     const r = await ag.run({ prompt, history: history || [] });
@@ -162,6 +205,7 @@ async function runAgentTurn({ convId, prompt, history }) {
     } else if (r.reason === 'done') {
       deleteAgentResume(convId);
     }
+    const work = activity.snapshot();
     const agentInfo = {
       reason: r.reason,
       llmCalls: r.llmCalls,
@@ -174,7 +218,7 @@ async function runAgentTurn({ convId, prompt, history }) {
         name: s.name || null,
         ok: s.ok,
         ms: s.ms,
-        error: s.error || undefined,
+        error: s.error ? inspect(s.error).text : undefined,
         summary: stepSummary(s),
         guard: s.guard && s.guard.reason !== 'ok' ? s.guard.reason : undefined,
         limit: s.limit,
@@ -185,8 +229,9 @@ async function runAgentTurn({ convId, prompt, history }) {
       store.addMessage(convId, {
         role: 'assistant',
         content: r.content || '',
+        reasoning: finalReasoning,
         usage: r.usage && (r.usage.prompt_tokens != null || r.usage.total_tokens != null) ? r.usage : null,
-        meta: { kind: 'agent', timing: { ms: Date.now() - t0 }, aborted: r.reason === 'aborted', agent: agentInfo },
+        meta: { kind: 'agent', timing: { ms: Date.now() - t0 }, aborted: r.reason === 'aborted', agent: agentInfo, workspace: work },
       });
       store.touchConversation(convId);
     }
@@ -243,7 +288,7 @@ async function runAgentTurn({ convId, prompt, history }) {
       };
     }
     lastChatResult = result; // --agent-verify читает результат на main-стороне
-    return result;
+    return { ...result, reasoning: finalReasoning, workspace: work };
   } catch (e) {
     if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
     try {
@@ -255,6 +300,11 @@ async function runAgentTurn({ convId, prompt, history }) {
   } finally {
     if (currentAbort === controller) currentAbort = null;
   }
+}
+
+function remoteConversation(convId) {
+  return !!convId && (telegramSettings.isRemoteConversation(convId) || store?.getConversation(convId)?.title === 'Telegram' ||
+    store?.listMessages(convId, 1)[0]?.meta?.kind === 'telegram-boundary');
 }
 
 function ipcConversationsItems() {
@@ -318,11 +368,12 @@ function makeSolidPng(size, rgba) {
 // ---------- IPC ----------
 function registerIpc() {
   require('../telegram/ipc').register(ipcMain);
+  workspace.register(ipcMain);
   ipcMain.handle('app:ready', async () => {
     const cfg = config.getConfig();
     let history = [];
     try {
-      if (store && currentConvId) history = store.listMessages(currentConvId);
+      if (store && currentConvId) history = safeHistory(store.listMessages(currentConvId));
     } catch (e) {
       history = [];
     }
@@ -332,6 +383,9 @@ function registerIpc() {
       modelId: cfg.engine.modelId,
       contextSize: cfg.engine.contextSize,
       convId: currentConvId,
+      remote: !!remoteConversation(currentConvId),
+      resumable: !!currentConvId && !!loadAgentResume(currentConvId),
+      remoteReadOnly: true,
       history,
     };
   });
@@ -368,6 +422,7 @@ function registerIpc() {
   });
 
   const chatSendHandler = async (evt, payload, controller, convId) => {
+    const activity = workspace.turn(convId);
     try {
       const reqMsgs = payload.messages || [];
       // 1) Сохраняем сообщение пользователя в историю (SQLite).
@@ -379,7 +434,8 @@ function registerIpc() {
         }
       }
       if (store && convId) {
-        store.addMessage(convId, { role: 'user', content: userText });
+        const attachments = attachmentPreviews(payload.attachments);
+        store.addMessage(convId, { role: 'user', content: userText, meta: attachments.length ? { attachments } : undefined });
         autoTitleConversation(convId, userText);
       }
       // Новый вопрос = новая задача: старое состояние для «Продолжить» не актуально.
@@ -395,7 +451,7 @@ function registerIpc() {
         const prepared = await compress.prepareMessages(reqMsgs, budget, {
           keepRecent: 6,
           existingSummary: existingSummary || null,
-          summarizer: makeSummarizer(),
+          summarizer: makeSummarizer(controller.signal, activity),
         });
         msgs = prepared.messages;
         compression = { did: prepared.did, before: prepared.before, after: prepared.after };
@@ -406,6 +462,7 @@ function registerIpc() {
         compression = { did: false, error: String((e && e.message) || e) };
       }
       lastCompression = Object.assign({ at: Date.now() }, compression);
+      if (compression.did) activity.legacyStep({ kind: 'compression', ...compression });
       // 3) Ответ.
       //    Агентный цикл (Phase 4, ARCHITECTURE.md §5), если собраны инструменты
       //    и включён config.agent.enabled; иначе обычный стриминг.
@@ -421,7 +478,7 @@ function registerIpc() {
         }
         const prompt = splitAt < msgs.length ? String((msgs[splitAt] && msgs[splitAt].content) || userText) : userText;
         const history = msgs.slice(0, splitAt);
-        const r = await runAgentTurn({ convId, prompt, history });
+        const r = await runAgentTurn({ convId, prompt, history, controller, activity });
         // Слияние: сжатие контекста ДО запроса (шаг 2) + сжатие внутри цикла.
         if (r && compression.did) {
           if (!r.compression) r.compression = { did: true, before: 0, after: 0 };
@@ -432,21 +489,32 @@ function registerIpc() {
         return r;
       }
       // Обычный стриминг (агент выключен или инструменты не собраны).
-      const result = await llm.chatStream(msgs, {
-        temperature: payload.temperature,
-        maxTokens: payload.maxTokens,
-        signal: controller.signal,
-        onDelta: (delta, content) => {
-          if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-            win.webContents.send('chat:delta', { delta, content });
-          }
-        },
-        onReasoningDelta: (delta, content) => {
-          if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-            win.webContents.send('chat:reasoning', { delta, content });
-          }
-        },
-      });
+      const pending = new Map();
+      let timer;
+      function flush() {
+        clearTimeout(timer);
+        timer = null;
+        for (const [channel, batch] of pending) publish(channel, batch);
+        pending.clear();
+      }
+      function batch(channel, delta, content) {
+        const previous = pending.get(channel);
+        pending.set(channel, { delta: (previous?.delta || '') + delta, content });
+        if (!timer) timer = setTimeout(flush, 50);
+      }
+      let result;
+      try {
+        result = await activity.modelCall((opts) => llm.chatStream(msgs, opts), {
+          temperature: payload.temperature,
+          maxTokens: payload.maxTokens,
+          signal: controller.signal,
+          onDelta: (delta, content) => batch('chat:delta', delta, content),
+          onReasoningDelta: (delta, content) => batch('chat:reasoning', delta, content),
+        });
+      } finally {
+        flush();
+      }
+      const work = activity.snapshot();
       // 4) Сохраняем ответ ассистента (включая reasoning и usage).
       if (store && convId) {
         store.addMessage(convId, {
@@ -454,7 +522,7 @@ function registerIpc() {
           content: result.content,
           reasoning: result.reasoning || null,
           usage: result.usage || null,
-          meta: { kind: 'answer', timing: result.timing || null, aborted: !!result.aborted },
+          meta: { kind: 'answer', timing: result.timing || null, aborted: !!result.aborted, workspace: work },
         });
         store.touchConversation(convId);
       }
@@ -467,6 +535,7 @@ function registerIpc() {
         convId,
         compression,
         aborted: !!result.aborted,
+        workspace: work,
       };
     } catch (e) {
       if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
@@ -488,7 +557,7 @@ function registerIpc() {
     currentAbort = controller;
     try {
       const r = await telegramGate.gate(async () => {
-        if (telegramSettings.isRemoteConversation(convId) || store?.getConversation(convId)?.title === 'Telegram' || store?.listMessages(convId, 1)[0]?.meta?.kind === 'telegram-boundary') {
+        if (remoteConversation(convId)) {
           return { ok: false, error: 'Диалог Telegram доступен для просмотра. Для локального агента создайте новый диалог.' };
         }
         return chatSendHandler(evt, payload, controller, convId);
@@ -516,7 +585,8 @@ function registerIpc() {
     if (!conv) return { current: currentConvId, messages: [] };
     currentConvId = id;
     if (loopGuard) loopGuard.reset();
-    return { current: id, messages: store.listMessages(id) };
+    const remote = !!remoteConversation(id);
+    return { current: id, messages: safeHistory(store.listMessages(id)), remote, resumable: (!remote && !!loadAgentResume(id)) };
   });
   ipcMain.handle('conversations:new', () => {
     if (!store) return { current: currentConvId, items: [] };
@@ -593,7 +663,7 @@ function registerIpc() {
     const controller = new AbortController();
     currentAbort = controller;
     try {
-      const r = await telegramGate.gate(async () => runAgentTurn({ convId, prompt, history: state.history }), {
+      const r = await telegramGate.gate(async () => runAgentTurn({ convId, prompt, history: state.history, controller }), {
         signal: controller.signal,
       });
       lastChatResult = r;
@@ -670,9 +740,11 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event) => event.preventDefault());
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   win.once('ready-to-show', () => win.show());
   // «Закрыть» = скрыть в трей (если мы не выходим по-настоящему)
@@ -718,12 +790,18 @@ function quit() {
 
 // ---------- мониторинг: пушим снапшот раз в секунду ----------
 function startMonitorLoop() {
+  const sampleHost = createHostSampler();
+  const slotContext = createContextProbe();
   let busy = false;
   setInterval(async () => {
     if (busy) return; // предыдущий снапшот ещё в пути (nvidia-smi может тормозить)
     busy = true;
     try {
+      const host = sampleHost();
       const snap = await monitor.snapshot();
+      snap.host = host;
+      currentSlotContext = snap.engine ? slotContext(snap.engine) : null;
+      if (snap.engine) snap.engine.slotContext = currentSlotContext;
       if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
         win.webContents.send('monitor:tick', snap);
       }
@@ -835,6 +913,9 @@ function runSmoke() {
       if (!snap || typeof snap.ts !== 'number') return fail('monitor.snapshot');
       if (!es || typeof es.running !== 'boolean') return fail('engine.status');
       if (CHAT_SMOKE) {
+        await win.webContents.executeJavaScript(
+          "window.api.on('chat:delta', (batch) => { window.__lastDelta = batch.content; });"
+        );
         // Полный путь чата: renderer -> preload (IPC) -> llm.chatStream -> реальный сервер.
         const res = await win.webContents.executeJavaScript(
           "window.api.invoke('chat:send', { messages: [{ role: 'user', content: 'Ответь ровно одним словом: да' }], temperature: 0, maxTokens: 512 })"

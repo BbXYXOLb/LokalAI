@@ -1,75 +1,168 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src data: https:; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
   <title>LokalAI</title>
+  <link rel="stylesheet" href="../node_modules/@highlightjs/cdn-assets/styles/github-dark-dimmed.min.css">
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="telegram-panel.css">
+  <script defer src="../node_modules/markdown-it/dist/markdown-it.min.js"></script>
+  <script defer src="../node_modules/@highlightjs/cdn-assets/highlight.min.js"></script>
+  <script defer src="chat-view.js"></script>
+  <script defer src="telemetry.js"></script>
+  <script defer src="app.js"></script>
+  <script defer src="telegram-panel.js"></script>
 </head>
 <body>
-  <header>
-    <span id="status-dot" class="dot"></span>
-    <h1>LokalAI</h1>
-    <span id="model-name" class="muted"></span>
-    <span class="spacer"></span>
-    <button id="btn-emergency" class="danger" title="Остановить текущее действие">■ Экстренный стоп</button>
-    <button id="win-min" class="winbtn" title="Свернуть">—</button>
-    <button id="win-close" class="winbtn" title="Скрыть в трей">×</button>
+  <header class="topbar">
+    <button id="toggle-sidebar" class="icon-button" type="button" title="Свернуть навигацию" aria-label="Навигация" aria-controls="sidebar" aria-expanded="true" data-icon="sidebar"></button>
+    <div class="brand"><span class="brand-mark" aria-hidden="true">✳</span><strong>LokalAI</strong></div>
+    <span class="top-divider"></span><span class="top-label">Рабочая область</span>
+    <div class="top-actions">
+      <span class="connection"><span id="status-dot" class="dot"></span><span id="engine-state">Проверка сервера</span></span>
+      <button id="btn-emergency" class="danger" type="button" data-icon="stop">Экстренный стоп</button>
+      <button id="toggle-inspector" class="icon-button" type="button" title="Свернуть мониторинг" aria-label="Мониторинг" aria-controls="inspector" aria-expanded="true" data-icon="panel"></button>
+    </div>
   </header>
-  <main>
-    <section id="chat-panel">
-      <div id="messages"></div>
-      <div id="chat-input-row">
-        <textarea id="input" rows="2" placeholder="Сообщение… (Enter — отправить, Shift+Enter — новая строка)"></textarea>
-        <div class="btn-col">
-          <button id="btn-send">Отправить</button>
-          <button id="btn-abort" disabled>Стоп</button>
+  <main class="layout">
+    <aside id="sidebar" aria-label="Боковая навигация">
+      <button id="btn-conv-new" class="primary new-chat" type="button" data-icon="plus">Новый чат</button>
+      <nav id="navigation" aria-label="Разделы">
+        <button data-page="chat" data-icon="chat" aria-current="page">Чаты</button>
+        <button data-page="tasks" data-icon="tasks">Задачи</button>
+        <button data-page="projects" data-icon="folder">Проекты</button>
+        <button data-page="memory" data-icon="memory">Память</button>
+        <button data-page="tools" data-icon="tools">Инструменты</button>
+        <button data-page="telegram" data-icon="send">Telegram</button>
+        <button data-page="agents" data-icon="agent">Агенты</button>
+        <button data-page="providers" data-icon="cloud">Внешние ИИ-провайдеры</button>
+        <button data-page="logs" data-icon="logs">Журналы</button>
+        <button data-page="settings" data-icon="settings">Настройки</button>
+      </nav>
+      <div class="sidebar-history">
+        <h2>Диалоги</h2>
+        <label class="search" data-icon="search"><input id="conv-search" type="search" placeholder="Поиск по названию" aria-label="Поиск диалогов"></label>
+        <div id="conv-list" class="item-list"></div>
+      </div>
+      <div class="sidebar-footer"><span data-icon="shield"></span><span>Локальная среда</span><span id="app-version"></span></div>
+    </aside>
+    <section class="center" aria-label="Текущий раздел">
+      <section id="page-chat" class="page chat-page">
+        <div class="section-heading chat-heading">
+          <div><p class="caption">Чаты</p><h1 id="chat-title">Новый диалог</h1></div>
+          <div class="heading-actions">
+            <button id="conv-rename" class="icon-button" title="Переименовать диалог" aria-label="Переименовать диалог" data-icon="edit"></button>
+            <button id="conv-remove" class="icon-button" title="Удалить диалог" aria-label="Удалить диалог" data-icon="trash"></button>
+            <button id="jump-start" class="icon-button" title="К началу диалога" aria-label="К началу диалога" data-icon="up"></button>
+            <button id="jump-end" class="icon-button" title="К последнему сообщению" aria-label="К последнему сообщению" data-icon="down"></button>
+          </div>
         </div>
-      </div>
-      <div id="chat-meta" class="muted"></div>
-      <div id="agent-ctrl" hidden>
-        <button id="btn-continue" class="mini">Продолжить выполнение</button>
-        <span class="muted">Лимит шагов агента:</span>
-        <select id="agent-limits">
-          <option value="10">10</option>
-          <option value="25" selected>25</option>
-          <option value="50">50</option>
-          <option value="100">100</option>
-          <option value="200">200</option>
-        </select>
-      </div>
+        <div id="messages" tabindex="0" aria-label="История сообщений"></div>
+        <div id="chat-empty" hidden>
+          <span class="empty-mark" aria-hidden="true">✳</span>
+          <h2>Чем помочь?</h2>
+          <p>Напишите задачу или прикрепите файл.</p>
+        </div>
+        <div class="composer-wrap">
+          <div class="composer">
+            <div id="attachments" hidden></div>
+            <textarea id="input" rows="3" aria-label="Сообщение" placeholder="Напишите сообщение…"></textarea>
+            <div class="composer-actions">
+              <input id="file-input" type="file" accept=".txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.ini,.py,.js,.css,.html,.png,.jpg,.jpeg" multiple hidden>
+              <button id="attach" class="text-button" type="button" data-icon="clip">Прикрепить</button>
+              <span class="composer-spacer"></span>
+              <button id="btn-continue" hidden data-icon="play">Продолжить</button>
+              <button id="btn-abort" hidden data-icon="stop">Стоп</button>
+              <button id="btn-send" class="primary" type="button" data-icon="send">Отправить</button>
+            </div>
+          </div>
+          <div class="composer-footer">
+            <span id="chat-meta" role="status"></span><span class="key-tip">Enter — отправить · Shift+Enter — новая строка</span>
+          </div>
+        </div>
+      </section>
+      <section id="page-tasks" class="page collection-page" hidden>
+        <div class="section-heading"><h1>Задачи</h1></div>
+        <div class="page-content"><form id="task-add" class="inline-form"><input id="task-title" required placeholder="Название задачи" aria-label="Название задачи"><button class="primary">Добавить</button></form><div id="tasks-list" class="collection"></div></div>
+      </section>
+      <section id="page-projects" class="page collection-page" hidden>
+        <div class="section-heading"><h1>Проекты</h1><button data-refresh="projects" data-icon="refresh">Обновить</button></div>
+        <div class="page-content"><p class="muted">Каталоги в песочнице агента.</p><div id="projects-list" class="collection"></div></div>
+      </section>
+      <section id="page-memory" class="page collection-page" hidden>
+        <div class="section-heading"><h1>Память</h1></div>
+        <div class="page-content">
+          <form id="memory-add" class="inline-form"><input id="mem-input" required placeholder="Факт для памяти" aria-label="Факт для памяти"><button class="primary" id="btn-mem-add">Добавить</button></form>
+          <form id="memory-search" class="inline-form"><input id="memory-query" type="search" placeholder="Поиск по памяти" aria-label="Поиск по памяти"><button>Найти</button></form>
+          <div id="memory-list" class="collection"></div>
+        </div>
+      </section>
+      <section id="page-tools" class="page collection-page" hidden>
+        <div class="section-heading"><h1>Инструменты</h1><button data-refresh="tools" data-icon="refresh">Обновить</button></div>
+        <div class="page-content"><div class="section-tabs"><strong>Локальный режим</strong><button data-page="telegram">Разрешения Telegram ↗</button></div><div id="tools-list" class="collection"></div></div>
+      </section>
+      <section id="page-telegram" class="page collection-page" hidden>
+        <div class="section-heading"><h1>Telegram</h1></div>
+        <div id="dash-panel" class="page-content"></div>
+      </section>
+      <section id="page-agents" class="page collection-page" hidden>
+        <div class="section-heading"><h1>Агенты</h1></div>
+        <div class="page-content"><article class="card settings-card"><h2>Локальный агент</h2><label>Лимит запросов к модели за один ход <select id="agent-limits" aria-label="Лимит шагов агента"><option>25</option><option>50</option><option>100</option><option>150</option><option>200</option></select></label></article></div>
+      </section>
+      <section id="page-providers" class="page collection-page" hidden>
+        <div class="section-heading"><h1>Внешние ИИ-провайдеры</h1></div>
+        <div class="page-content"><article class="card settings-card"><h2>llama-server</h2><dl class="metrics"><dt>Текущий адрес</dt><dd id="provider-endpoint">—</dd></dl><p class="muted">Подключение внешних провайдеров через интерфейс недоступно. Текущий источник модели задан в конфигурации LokalAI.</p></article></div>
+      </section>
+      <section id="page-logs" class="page collection-page" hidden>
+        <div class="section-heading"><h1>Журналы</h1><button data-refresh="logs" data-icon="refresh">Обновить</button></div>
+        <div class="page-content"><p class="muted">Время и источник недавних ошибок.</p><div id="logs-list" class="collection"></div></div>
+      </section>
+      <section id="page-settings" class="page collection-page" hidden>
+        <div class="section-heading"><h1>Настройки</h1></div>
+        <div class="page-content">
+          <article class="card settings-card"><h2>Управление моделью</h2><div class="button-row"><button id="btn-load">Загрузить</button><button id="btn-unload">Выгрузить</button></div><p id="engine-note" role="status"></p></article>
+          <article class="card settings-card"><h2>Окно LokalAI</h2><div class="button-row"><button id="win-min">Свернуть</button><button id="win-close">Скрыть в трей</button><button id="quit">Выйти</button></div></article>
+        </div>
+      </section>
     </section>
-    <aside id="dash-panel">
-      <h2>Движок</h2>
-      <div class="row"><span>Состояние:</span><b id="engine-state">—</b></div>
-      <div class="row"><span>Модель:</span><b id="engine-model">—</b></div>
-      <div class="row"><span>Контекст:</span><b id="engine-ctx">—</b></div>
-      <div class="btn-row">
-        <button id="btn-load">Загрузить модель</button>
-        <button id="btn-unload">Выгрузить</button>
+    <aside id="inspector" aria-label="Мониторинг">
+      <div class="inspector-heading"><span data-icon="activity"></span><h2>Мониторинг</h2></div>
+      <div class="inspector-tabs" role="group" aria-label="Виды мониторинга">
+        <button data-inspect="activity" aria-pressed="true">Агент</button>
+        <button data-inspect="model" aria-pressed="false">Модель</button>
+        <button data-inspect="host" aria-pressed="false">Система</button>
       </div>
-      <p id="engine-note" class="muted"></p>
-      <h2>Диалоги</h2>
-      <div id="conv-list" class="item-list"></div>
-      <div class="btn-row"><button id="btn-conv-new" class="mini">＋ Новый</button></div>
-      <h2>Задачи</h2>
-      <div id="tasks-list" class="item-list"></div>
-      <h2>Память</h2>
-      <div id="memory-list" class="item-list"></div>
-      <div class="mem-add">
-        <input id="mem-input" type="text" placeholder="Факт для памяти…" />
-        <button id="btn-mem-add" class="mini">＋</button>
-      </div>
-      <h2>GPU</h2>
-      <div class="row"><span>VRAM:</span><b id="vram">—</b></div>
-      <div class="row"><span>Температура:</span><b id="temp">—</b></div>
-      <div class="row"><span>Загрузка:</span><b id="util">—</b></div>
-      <div class="row"><span>Мощность:</span><b id="power">—</b></div>
+      <section id="inspect-activity" class="inspector-content">
+        <div class="panel-heading"><h3>Хронология</h3><span id="agent-progress" class="metric-chip">—</span></div>
+        <div id="activity-list"><p class="muted">Действия появятся после запуска задачи.</p></div>
+      </section>
+      <section id="inspect-model" class="inspector-content" hidden>
+        <div class="panel-heading"><h3>llama-server</h3></div>
+        <p id="model-name" class="model-name muted">—</p>
+        <article class="card metric-card">
+          <h4>Контекст запроса</h4>
+          <progress id="context-bar" max="1" value="0" aria-label="Заполнение контекста"></progress>
+          <dl id="context-metrics" class="metrics"></dl>
+          <p class="muted metric-note">Последний запрос модели. Суммарный расход задачи показан ниже.</p>
+        </article>
+        <article class="card metric-card"><h4>Производительность</h4><dl id="speed-metrics" class="metrics"></dl></article>
+        <article class="card metric-card"><h4>Задача целиком</h4><dl id="task-metrics" class="metrics"></dl></article>
+      </section>
+      <section id="inspect-host" class="inspector-content" hidden>
+        <div class="panel-heading"><h3>Ресурсы компьютера</h3></div>
+        <p id="resource-warning" role="status" hidden></p>
+        <div id="host-chart-list"></div>
+      </section>
     </aside>
   </main>
-  <script src="../core/chat-turn.js"></script>
-  <script src="app.js"></script>
-  <script src="telegram-panel.js"></script>
+  <dialog id="action-dialog"><form method="dialog">
+    <h2 id="action-title"></h2><p id="action-note"></p>
+    <input id="action-input" aria-label="Новое название" hidden>
+    <div class="button-row"><button value="cancel">Отмена</button><button class="primary" value="accept" id="action-accept">Подтвердить</button></div>
+  </form></dialog>
+  <div id="notification" role="status" hidden></div>
 </body>
 </html>
