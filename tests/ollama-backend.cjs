@@ -56,3 +56,32 @@ test('Ollama honors the selected model and interoperates with the local streamin
     server.closeAllConnections();
   }
 });
+
+test('Hugging Face GGUF links select the exact file and stream download progress', async () => {
+  const { huggingFaceModel, pullHuggingFace } = require('../core/ollama');
+  const link = 'https://huggingface.co/owner/model-GGUF/blob/main/Model-IQ3_S.gguf?download=true';
+  assert.equal(huggingFaceModel('https://hf.co/owner/model-GGUF/tree/main'), 'hf.co/owner/model-GGUF');
+  assert.equal(huggingFaceModel(link), 'hf.co/owner/model-GGUF:Model-IQ3_S.gguf');
+  assert.throws(() => huggingFaceModel('https://huggingface.co.example.org/owner/repo'));
+  assert.throws(() => huggingFaceModel(link.replace('/main/', '/another-branch/')));
+  let body;
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    body = JSON.parse(raw);
+    res.write('{"status":"pulling","completed":5');
+    res.end(',"total":10}\n{"status":"success"}');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const progress = [];
+    const model = await pullHuggingFace({ host: '127.0.0.1', port: server.address().port }, link,
+      { onProgress: (frame) => progress.push(frame) });
+    assert.deepEqual(body, { model, stream: true });
+    assert.equal(progress[0].percent, 50);
+  } finally {
+    server.close();
+    server.closeAllConnections();
+  }
+});

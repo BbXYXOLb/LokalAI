@@ -142,7 +142,15 @@
       <section id="page-settings" class="page collection-page" hidden>
         <div class="section-heading"><h1>Настройки</h1></div>
         <div class="page-content">
-          <article class="card settings-card"><h2>Управление моделью</h2><div class="button-row"><button id="btn-load">Загрузить</button><button id="btn-unload">Выгрузить</button></div><label id="ollama-model-label" hidden>Модель Ollama <select id="ollama-model"></select></label><p id="engine-note" role="status"></p></article>
+          <article class="card settings-card"><h2>Управление моделью</h2><div class="button-row"><button id="btn-load">Загрузить</button><button id="btn-unload">Выгрузить</button></div><label id="ollama-model-label" hidden>Модель Ollama <select id="ollama-model"></select></label><button id="ollama-add" type="button" hidden>Добавить модель</button>
+          <form id="ollama-pull" hidden>
+            <label for="ollama-link">Ссылка на Hugging Face</label>
+            <input id="ollama-link" type="url" placeholder="https://huggingface.co/автор/модель-GGUF" required>
+            <button id="ollama-download" type="submit">Скачать</button>
+            <button id="ollama-cancel" type="button" hidden>Отменить загрузку</button>
+            <progress id="ollama-progress" max="100" hidden></progress>
+            <p id="ollama-pull-status" role="status"></p>
+          </form><p id="engine-note" role="status"></p></article>
           <form id="remote-settings" class="card settings-card">
             <h2>Remote control</h2>
             <label for="remote-mode">Режим подключения</label>

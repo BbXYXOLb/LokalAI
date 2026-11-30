@@ -707,15 +707,49 @@ $('#agent-limits').onchange = () => run(async () => {
 async function loadOllamaModels() {
   const { engine } = await invoke('engine:status');
   $('#ollama-model-label').hidden = engine?.mode !== 'ollama';
+  $('#ollama-add').hidden = engine?.mode !== 'ollama';
   if (engine?.mode !== 'ollama') return;
   const select = $('#ollama-model');
   select.replaceChildren(new Option('Выберите скачанную модель', '', false, !engine.model),
     ...engine.models.map((model) => new Option(model, model, false, model === engine.model)));
   select.disabled = !engine.models.length;
-  if (!engine.models.length && engine.running) {
-    $('#engine-note').textContent = 'Скачайте модель: docker exec -e OLLAMA_HOST=127.0.0.1:11434 lokalai-ollama ollama pull qwen2.5:3b';
-  }
+  if (!engine.models.length && engine.running) $('#engine-note').textContent = 'Чтобы скачать GGUF, нажмите «Добавить модель».';
 }
+$('#ollama-add').onclick = () => {
+  const form = $('#ollama-pull');
+  form.hidden = !form.hidden;
+  if (!form.hidden) $('#ollama-link').focus();
+};
+$('#ollama-cancel').onclick = () => run(() => invoke('engine:cancel-pull'));
+subscribe('engine:pull-progress', ({ status, percent }) => {
+  const bar = $('#ollama-progress');
+  if (percent === null) bar.removeAttribute('value');
+  else bar.value = percent;
+  $('#ollama-pull-status').textContent = percent === null ? status : status + ' · ' + percent + '%';
+});
+$('#ollama-pull').onsubmit = (event) => {
+  event.preventDefault();
+  const button = $('#ollama-download');
+  const bar = $('#ollama-progress');
+  const cancel = $('#ollama-cancel');
+  const status = $('#ollama-pull-status');
+  button.disabled = true;
+  cancel.hidden = false;
+  bar.hidden = false;
+  bar.removeAttribute('value');
+  status.textContent = 'Подключение к Ollama…';
+  run(async () => {
+    try {
+      const result = await invoke('engine:pull', $('#ollama-link').value);
+      status.textContent = result.ok ? 'Модель добавлена. Выберите её в списке «Модель Ollama».' : result.error;
+      if (result.ok) await loadOllamaModels();
+    } finally {
+      button.disabled = false;
+      cancel.hidden = true;
+      bar.hidden = true;
+    }
+  });
+};
 $('#ollama-model').onchange = () => run(async () => {
   const name = $('#ollama-model').value;
   if (!name) return loadOllamaModels();

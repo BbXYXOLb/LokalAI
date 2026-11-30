@@ -641,6 +641,28 @@ function registerIpc() {
     };
   });
 
+  let modelDownload;
+  ipcMain.handle('engine:pull', async (evt, link) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const settings = config.getConfig().engine;
+    if (settings.backend !== 'ollama' || modelDownload) return { ok: false, error: 'Загрузка модели уже идёт или Ollama недоступна' };
+    modelDownload = new AbortController();
+    try {
+      const model = await require('../core/ollama').pullHuggingFace(settings, link, {
+        signal: modelDownload.signal,
+        onProgress: (progress) => publish('engine:pull-progress', progress),
+      });
+      return { ok: true, model };
+    } catch (error) {
+      return { ok: false, error: modelDownload.signal.aborted ? 'Загрузка отменена' : error.message };
+    } finally {
+      modelDownload = null;
+    }
+  });
+  ipcMain.handle('engine:cancel-pull', (evt) => {
+    if (fromMainFrame(evt)) modelDownload?.abort();
+  });
+
   ipcMain.handle('engine:model', async (evt, name) => {
     if (!fromMainFrame(evt) || currentAbort || typeof name !== 'string') return { ok: false, error: 'Модель сейчас нельзя переключить' };
     const status = await engine.status();
