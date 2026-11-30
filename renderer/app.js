@@ -411,6 +411,12 @@ const loaders = {
     const items = await invoke('workspace:logs');
     renderList('#logs-list', items.map((entry) => tableRow(entry.source, new Date(entry.at).toLocaleString('ru'))), 'Недавних ошибок нет.');
   },
+  async providers() {
+    const result = await invoke('models:settings');
+    if (!result.ok) throw new Error();
+    $('#model-settings-json').value = JSON.stringify(result.settings, null, 2);
+    $('#model-settings-status').textContent = result.status;
+  },
   async agents() {
     const result = await invoke('agent:limits');
     $('#agent-limits').value = result.maxAgentSteps;
@@ -523,6 +529,37 @@ $('#memory-search').onsubmit = (e) => {
   e.preventDefault();
   run(loaders.memory);
 };
+$('#model-settings').onsubmit = (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = form.querySelector('[type=submit]');
+  const info = $('#model-settings-status');
+  submit.disabled = true;
+  run(async () => {
+    try {
+      const result = await invoke('models:save', JSON.parse($('#model-settings-json').value));
+      info.textContent = result.ok ? 'Сохранено. LAN: ' + result.status : result.error || 'Не удалось сохранить';
+      if (result.ok) $('#model-settings-json').value = JSON.stringify(result.settings, null, 2);
+    } catch {
+      info.textContent = 'Проверьте формат JSON и повторите сохранение';
+    } finally {
+      submit.disabled = false;
+    }
+  });
+};
+$('#model-example').onclick = () => {
+  const field = $('#model-settings-json');
+  try {
+    const settings = JSON.parse(field.value);
+    const example = { id: 'deepseek', url: 'https://api.deepseek.com', model: 'deepseek-chat', keyEnv: 'LOKALAI_DEEPSEEK_KEY' };
+    if (!settings.providers.some((p) => p.id === example.id)) settings.providers.push(example);
+    field.value = JSON.stringify(settings, null, 2);
+    $('#model-settings-status').textContent = 'Добавлен пример провайдера. Укажите его ID в primary или добавьте в workers.';
+  } catch {
+    $('#model-settings-status').textContent = 'Проверьте формат JSON';
+  }
+};
+
 $('#agent-limits').onchange = () => run(async () => {
   const result = await invoke('agent:limits', { maxAgentSteps: Number($('#agent-limits').value) });
   if (!result.ok) await loaders.agents();

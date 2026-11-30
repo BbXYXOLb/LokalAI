@@ -38,7 +38,7 @@
         <button data-page="tools" data-icon="tools">Инструменты</button>
         <button data-page="telegram" data-icon="send">Telegram</button>
         <button data-page="agents" data-icon="agent">Агенты</button>
-        <button data-page="providers" data-icon="cloud">Внешние ИИ-провайдеры</button>
+        <button data-page="providers" data-icon="cloud">Модели</button>
         <button data-page="logs" data-icon="logs">Журналы</button>
         <button data-page="settings" data-icon="settings">Настройки</button>
       </nav>
@@ -113,8 +113,20 @@
         <div class="page-content"><article class="card settings-card"><h2>Локальный агент</h2><label>Лимит запросов к модели за один ход <select id="agent-limits" aria-label="Лимит шагов агента"><option>25</option><option>50</option><option>100</option><option>150</option><option>200</option></select></label></article></div>
       </section>
       <section id="page-providers" class="page collection-page" hidden>
-        <div class="section-heading"><h1>Внешние ИИ-провайдеры</h1></div>
-        <div class="page-content"><article class="card settings-card"><h2>llama-server</h2><dl class="metrics"><dt>Текущий адрес</dt><dd id="provider-endpoint">—</dd></dl><p class="muted">Подключение внешних провайдеров через интерфейс недоступно. Текущий источник модели задан в конфигурации LokalAI.</p></article></div>
+        <div class="section-heading"><h1>Модели и делегирование</h1></div>
+        <div class="page-content">
+          <article class="card settings-card">
+            <h2>Локальный llama-server</h2><dl class="metrics"><dt>Адрес</dt><dd id="provider-endpoint">—</dd></dl>
+          </article>
+          <form id="model-settings" class="card settings-card">
+            <h2>Главная модель и исполнители</h2>
+            <p class="muted">Укажите провайдеров и LAN-исполнителей в JSON. Для ключей указывайте имена переменных окружения. Если главная модель внешняя, ей передаётся история настольного чата.</p>
+            <label for="model-settings-json">Настройки моделей (JSON)</label>
+            <textarea id="model-settings-json" rows="16" spellcheck="false" required></textarea>
+            <div class="button-row"><button type="submit">Сохранить</button><button type="button" id="model-example">Пример DeepSeek</button></div>
+            <p id="model-settings-status" role="status"></p>
+          </form>
+        </div>
       </section>
       <section id="page-logs" class="page collection-page" hidden>
         <div class="section-heading"><h1>Журналы</h1><button data-refresh="logs" data-icon="refresh">Обновить</button></div>

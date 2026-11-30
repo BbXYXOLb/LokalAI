@@ -9,6 +9,8 @@ const config = require('../core/config');
 const engine = require('../core/engine');
 const sup = require('../core/supervisor');
 const llm = require('../core/llm');
+const modelNetwork = require('../core/model-network');
+const { createRegistry } = require('../core/tools/registry');
 const monitor = require('../core/monitor');
 const db = require('../core/db');
 const compress = require('../core/compress');
@@ -29,6 +31,39 @@ const workspace = createWorkspace({
   emit: publish, getRegistry: () => toolRegistry, getWindow: () => win,
   getContext: () => currentSlotContext, dialog, shell,
 });
+
+const modelSettingsFile = path.join(config.ROOT, 'data', 'model-network.json');
+let modelSettings = modelNetwork.defaultSettings;
+let modelWorker;
+let modelWorkerStatus = 'Выключен';
+
+function closeModelWorker() {
+  modelWorker?.close();
+  modelWorker?.closeAllConnections();
+  modelWorker = null;
+}
+
+async function initModelNetwork() {
+  try {
+    modelSettings = modelNetwork.validateSettings(JSON.parse(fs.readFileSync(modelSettingsFile, 'utf8')));
+  } catch (error) {
+    if (error.code !== 'ENOENT') modelWorkerStatus = 'Не удалось прочитать настройки моделей';
+    return;
+  }
+  if (!modelSettings.listener) return;
+  try {
+    modelWorker = await modelNetwork.startWorker(modelSettings, (task, target, signal) =>
+      telegramGate.gate(() => modelNetwork.execute(task, target, signal), { signal }));
+    modelWorkerStatus = 'Принимает задачи на ' + modelSettings.listener.host + ':' + modelSettings.listener.port;
+  } catch (error) {
+    modelWorkerStatus = 'Не удалось запустить LAN-исполнитель. Проверьте адрес, порт и переменные TLS и токена.';
+    console.error('[lokalai] LAN worker:', error.code || error.message);
+  }
+}
+
+function primaryProvider(remoteSafe) {
+  return remoteSafe ? undefined : modelNetwork.provider(modelSettings, modelSettings.primary);
+}
 
 const SMOKE = process.argv.includes('--smoke-test');
 const CHAT_SMOKE = process.argv.includes('--chat-smoke');
@@ -61,12 +96,11 @@ function autoTitleConversation(convId, userText) {
   }
 }
 
-// Суммаризатор для сжатия контекста — сама основная модель (ARCHITECTURE.md §4:
-// вторая модель не используется).
-function makeSummarizer(signal, activity) {
+// Сжатие контекста выполняет главная модель текущего настольного диалога.
+function makeSummarizer(signal, activity, provider) {
   return async (prompt) => {
     const invoke = (opts) => llm.chatComplete([{ role: 'user', content: prompt }], opts);
-    const opts = { maxTokens: 1024, temperature: 0, signal };
+    const opts = { maxTokens: 1024, temperature: 0, signal, provider };
     const r = activity ? await activity.modelCall(invoke, opts, { summary: true }) : await invoke(opts);
     return (r && r.content) || '';
   };
@@ -124,13 +158,16 @@ function isResumableReason(reason) {
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
 // задачи + стриминг финального ответа. Возвращает объект результата
 // (та же форма, что и chat:send для агентного пути).
-async function runAgentTurn({ convId, prompt, history, remoteSafe = false, controller = new AbortController(), activity = workspace.turn(convId) }) {
+async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = primaryProvider(remoteSafe), controller = new AbortController(), activity = workspace.turn(convId) }) {
   currentAbort = controller;
   const t0 = Date.now();
   try {
     const cfg = config.getConfig();
     let compression = { did: false, before: 0, after: 0 };
     activity.setLimit(cfg.limits?.maxAgentSteps || 40);
+    const delegate = remoteSafe ? null : modelNetwork.delegationTool(modelSettings, controller.signal);
+    const registry = remoteSafe ? safeTools() : delegate
+      ? createRegistry().addMany([...toolRegistry.list(), delegate]) : toolRegistry;
     const intermediateReplies = [];
     let finalReply = {};
     function callAgentModel(messages, opts) {
@@ -152,6 +189,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, contr
         try {
           const reply = await llm.chatStream(messages, {
             ...options,
+            provider,
             onDelta: (delta, full) => collect('content', delta, full),
             onReasoningDelta: (delta, full) => collect('reasoning', delta, full),
           });
@@ -170,7 +208,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, contr
     }
     const ag = agentMod.createAgent({
       llm: { chatComplete: callAgentModel },
-      tools: activity.tools(remoteSafe ? safeTools() : toolRegistry, controller.signal),
+      tools: activity.tools(registry, controller.signal),
       autoRaiseBrowserLimit: !remoteSafe,
       redactErrors: remoteSafe,
       safety: cfg.safety || {},
@@ -179,7 +217,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, contr
       // Автоматическое сжатие контекста внутри цикла (ARCHITECTURE.md §4).
       compression: {
         budgetTokens: (cfg.limits && cfg.limits.defaultTokenBudget) || 24000,
-        summarizer: makeSummarizer(controller.signal, activity),
+        summarizer: makeSummarizer(controller.signal, activity, provider),
       },
       onCompressed: (s) => {
         if (store && convId && s) {
@@ -373,10 +411,53 @@ function makeSolidPng(size, rgba) {
   ]);
 }
 
+function emergencyStop() {
+  currentAbort?.abort();
+  if (modelWorker) {
+    closeModelWorker();
+    modelWorkerStatus = 'Остановлен. Для запуска перезапустите LokalAI';
+  }
+  try {
+    telegramSettings.disable();
+  } catch {
+    return { ok: false, error: 'Не удалось отключить Telegram' };
+  }
+  return { ok: true };
+}
+
 // ---------- IPC ----------
 function registerIpc() {
   require('../telegram/ipc').register(ipcMain);
   workspace.register(ipcMain);
+  ipcMain.handle('models:settings', (evt) => {
+    if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
+    return { ok: true, settings: modelSettings, status: modelWorkerStatus };
+  });
+  ipcMain.handle('models:save', (evt, input) => {
+    if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
+    if (currentAbort) return { ok: false, error: 'Дождитесь завершения текущего запроса' };
+    let saved;
+    try {
+      saved = modelNetwork.validateSettings(input);
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+    try {
+      fs.mkdirSync(path.dirname(modelSettingsFile), { recursive: true });
+      fs.writeFileSync(modelSettingsFile + '.tmp', JSON.stringify(saved, null, 2), { mode: 0o600 });
+      fs.renameSync(modelSettingsFile + '.tmp', modelSettingsFile);
+      const workerChanged = JSON.stringify([modelSettings.listener, modelSettings.primary, modelSettings.providers]) !==
+        JSON.stringify([saved.listener, saved.primary, saved.providers]);
+      modelSettings = saved;
+      if (workerChanged) {
+        closeModelWorker();
+        modelWorkerStatus = saved.listener ? 'Перезапустите LokalAI для запуска LAN-исполнителя' : 'Выключен';
+      }
+      return { ok: true, settings: saved, status: modelWorkerStatus };
+    } catch {
+      return { ok: false, error: 'Не удалось сохранить настройки' };
+    }
+  });
   ipcMain.handle('app:ready', async () => {
     const cfg = config.getConfig();
     let history = [];
@@ -432,6 +513,7 @@ function registerIpc() {
   const chatSendHandler = async (evt, payload, controller, convId, remoteSafe) => {
     const activity = workspace.turn(convId);
     try {
+      const provider = primaryProvider(remoteSafe);
       let reqMsgs = payload.messages || [];
       // 1) Сохраняем сообщение пользователя в историю (SQLite).
       let userText = '';
@@ -465,7 +547,7 @@ function registerIpc() {
         const prepared = await compress.prepareMessages(reqMsgs, budget, {
           keepRecent: 6,
           existingSummary: existingSummary || null,
-          summarizer: makeSummarizer(controller.signal, activity),
+          summarizer: makeSummarizer(controller.signal, activity, provider),
         });
         msgs = prepared.messages;
         compression = { did: prepared.did, before: prepared.before, after: prepared.after };
@@ -492,7 +574,7 @@ function registerIpc() {
         }
         const prompt = splitAt < msgs.length ? String((msgs[splitAt] && msgs[splitAt].content) || userText) : userText;
         const history = msgs.slice(0, splitAt);
-        const r = await runAgentTurn({ convId, prompt, history, remoteSafe, controller, activity });
+        const r = await runAgentTurn({ convId, prompt, history, remoteSafe, provider, controller, activity });
         // Слияние: сжатие контекста ДО запроса (шаг 2) + сжатие внутри цикла.
         if (r && compression.did) {
           if (!r.compression) r.compression = { did: true, before: 0, after: 0 };
@@ -518,7 +600,7 @@ function registerIpc() {
       }
       let result;
       try {
-        result = await activity.modelCall((opts) => llm.chatStream(msgs, opts), {
+        result = await activity.modelCall((opts) => llm.chatStream(msgs, { ...opts, provider }), {
           temperature: payload.temperature,
           maxTokens: payload.maxTokens,
           signal: controller.signal,
@@ -714,15 +796,7 @@ function registerIpc() {
   });
   ipcMain.handle('compression:status', () => lastCompression);
 
-  ipcMain.handle('emergency:stop', () => {
-    if (currentAbort) currentAbort.abort();
-    try {
-      telegramSettings.disable();
-    } catch (e) {
-      return { ok: false, error: 'Не удалось отключить Telegram' };
-    }
-    return { ok: true };
-  });
+  ipcMain.handle('emergency:stop', emergencyStop);
 
   ipcMain.handle('app:quit', () => {
     quit();
@@ -787,7 +861,10 @@ function updateTrayMenu(statusText) {
     { label: 'Загрузить модель', click: () => { sup.desiredOn().catch(() => {}); } },
     { label: 'Выгрузить модель', click: () => { sup.desiredOff().catch(() => {}); } },
     { type: 'separator' },
-    { label: 'Экстренный стоп', click: () => { if (currentAbort) currentAbort.abort(); try { telegramSettings.disable(); } catch (e) { console.error('Telegram: disable failed'); } } },
+    { label: 'Экстренный стоп', click: () => {
+      const result = emergencyStop();
+      if (!result.ok) console.error(result.error);
+    } },
     { type: 'separator' },
     { label: 'Выход', click: () => quit() },
   ];
@@ -1628,7 +1705,8 @@ if (!gotLock) {
       win.focus();
     }
   });
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
+    await initModelNetwork();
     registerIpc();
     initDb();
     const toolsReady = initTools();
@@ -1663,6 +1741,7 @@ if (!gotLock) {
 }
 
 app.on('will-quit', () => {
+  closeModelWorker();
   if (store) {
     try {
       store.close();

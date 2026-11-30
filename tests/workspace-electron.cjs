@@ -90,6 +90,16 @@ async function main() {
       try { await window.api.invoke('forbidden'); } catch { return true; }
       return false;
     }));
+    await page.getByRole('button', { name: 'Модели', exact: true }).click();
+    const modelSettings = page.getByLabel('Настройки моделей (JSON)');
+    await page.waitForFunction(() => document.querySelector('#model-settings-json').value.includes('"local"'));
+    await page.getByRole('button', { name: 'Пример DeepSeek' }).click();
+    const settings = JSON.parse(await modelSettings.inputValue());
+    assert.equal(settings.providers[0].keyEnv, 'LOKALAI_DEEPSEEK_KEY');
+    settings.workers = [{ id: 'summarizer', provider: 'deepseek', kinds: ['summarize'] }];
+    await modelSettings.fill(JSON.stringify(settings));
+    await page.locator('#model-settings').getByRole('button', { name: 'Сохранить' }).click();
+    await page.getByText('Сохранено. LAN: Выключен').waitFor();
     await page.getByRole('button', { name: 'Инструменты', exact: true }).click();
     await page.getByRole('combobox', { name: 'Разрешение · fs.list' }).waitFor();
     const terminalPolicy = page.getByRole('combobox', { name: 'Разрешение · terminal.run' });
@@ -102,6 +112,7 @@ async function main() {
     await page.getByRole('heading', { name: 'Готово', exact: true }).waitFor();
     assert.equal(requests.length, 2);
     assert.equal(requests[0].stream, true);
+    assert.ok(requests[0].tools.some((tool) => tool.function.name === 'delegate.task'));
     assert.equal(requests[1].messages.at(-1).role, 'tool');
     assert.equal(await page.locator('.msg.assistant').count(), 2);
     await page.getByText('Просматриваю песочницу.').waitFor();
@@ -116,6 +127,8 @@ async function main() {
     electron = await launch();
     page = await electron.firstWindow();
     await page.getByRole('heading', { name: 'Готово', exact: true }).waitFor();
+    const restoredSettings = await page.evaluate(() => window.api.invoke('models:settings'));
+    assert.deepEqual(restoredSettings.settings.workers, [{ id: 'summarizer', provider: 'deepseek', kinds: ['summarize'] }]);
     await page.getByText('Просматриваю песочницу.').waitFor();
     await page.locator('.msg.assistant').first().locator('summary').click();
     await page.getByText('Сначала проверю список файлов.').waitFor();

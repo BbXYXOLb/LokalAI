@@ -1,6 +1,8 @@
 'use strict';
 // OpenAI-совместимый клиент llama.cpp (/v1/chat/completions): non-stream + stream.
 const http = require('http');
+const https = require('https');
+const { createHash } = require('node:crypto');
 const config = require('./config');
 const net = require('./net');
 
@@ -58,13 +60,40 @@ function normalizeToolCalls(raw) {
   return out.length ? out : null;
 }
 
-async function chatComplete(messages, opts = {}) {
-  const e = eng();
-  const body = { model: opts.model || e.modelId, messages, stream: false };
+// Hosted providers typically restrict function names to alphanumerics, '_' and '-'.
+function completionRequest(messages, opts, stream) {
+  const target = opts.provider;
+  const original = new Map();
+  function encode(name) {
+    if (!target) return name;
+    const wire = 'tool_' + createHash('sha256').update(name).digest('hex').slice(0, 32);
+    original.set(wire, name);
+    return wire;
+  }
+  function encodeTool(tool) {
+    return { ...tool, function: { ...tool.function, name: encode(tool.function.name) } };
+  }
+  const body = {
+    model: target?.model || opts.model || eng().modelId,
+    messages: target ? messages.map((m) => Array.isArray(m.tool_calls)
+      ? { ...m, tool_calls: m.tool_calls.map(encodeTool) } : m) : messages,
+    stream,
+  };
   if (opts.temperature != null) body.temperature = opts.temperature;
   if (opts.maxTokens != null) body.max_tokens = opts.maxTokens;
   if (opts.stop) body.stop = opts.stop;
-  if (opts.tools) body.tools = opts.tools;
+  if (opts.tools) body.tools = target ? opts.tools.map(encodeTool) : opts.tools;
+  if (target && new URL(target.url).hostname === 'api.deepseek.com') body.thinking = { type: 'disabled' };
+  return {
+    body, originalName: (name) => original.get(name) || name,
+    transport: target ? https : http,
+    url: target ? target.url + '/chat/completions' : base() + '/v1/chat/completions',
+    headers: target ? { Authorization: 'Bearer ' + target.apiKey } : authHeaders(),
+  };
+}
+
+async function chatComplete(messages, opts = {}) {
+  const { body, originalName, transport, url, headers } = completionRequest(messages, opts, false);
   const payload = JSON.stringify(body);
   const t0 = Date.now();
   const signal = opts.signal || null;
@@ -100,24 +129,27 @@ async function chatComplete(messages, opts = {}) {
       const content = typeof msg.content === 'string' ? msg.content : '';
       const reasoning = msg.reasoning_content || msg.reasoning || '';
       const usage = data.usage || null;
-      resolve({ content, reasoning, usage, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: normalizeToolCalls(msg.tool_calls), raw: data });
+      resolve({ content, reasoning, usage, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: normalizeToolCalls(msg.tool_calls)?.map((call) => ({ ...call, name: originalName(call.name) })) || null, raw: data });
     };
-    const req = http.request(
-      `${base()}/v1/chat/completions`,
+    const req = transport.request(
+      url,
       {
         method: 'POST',
         headers: Object.assign(
           { 'Content-Type': 'application/json' },
-          authHeaders(),
+          headers,
           { 'Content-Length': Buffer.byteLength(payload) }
         ),
       },
       (res) => {
         let data = '';
-        res.on('data', (c) => (data += c));
+        res.on('data', (c) => {
+          data += c;
+          if (opts.provider && data.length > 1024 * 1024) req.destroy(new Error('Ответ провайдера слишком большой'));
+        });
         res.on('end', () => {
           if (res.statusCode !== 200) {
-            finish(new Error(`HTTP ${res.statusCode}: ${data.slice(0, 500)}`));
+            finish(new Error(`HTTP ${res.statusCode}: ${opts.provider ? 'внешний провайдер' : data.slice(0, 500)}`));
             return;
           }
           let parsed;
@@ -152,15 +184,10 @@ async function chatComplete(messages, opts = {}) {
 
 function chatStream(messages, opts = {}) {
   return new Promise((resolve, reject) => {
-    const e = eng();
-    const body = { model: opts.model || e.modelId, messages, stream: true };
-    if (opts.temperature != null) body.temperature = opts.temperature;
-    if (opts.maxTokens != null) body.max_tokens = opts.maxTokens;
-    if (opts.stop) body.stop = opts.stop;
-    if (opts.tools) body.tools = opts.tools;
-    if (opts.thinking != null) body.thinking = opts.thinking;
+    const { body, originalName, transport, url, headers } = completionRequest(messages, opts, true);
+    if (!opts.provider && opts.thinking != null) body.thinking = opts.thinking;
     body.stream_options = { include_usage: true };
-    if (opts.onWorkspaceMetrics) body.timings_per_token = true;
+    if (!opts.provider && opts.onWorkspaceMetrics) body.timings_per_token = true;
     const payload = JSON.stringify(body);
 
     // Один и только один исход (resolve/reject) — защита от двойного
@@ -201,7 +228,7 @@ function chatStream(messages, opts = {}) {
             /* оставляем строкой */
           }
         }
-        out.push({ id: slot.id, name: slot.name, arguments: args == null ? {} : args });
+        out.push({ id: slot.id, name: originalName(slot.name), arguments: args == null ? {} : args });
       }
       return out.length ? out : null;
     };
@@ -234,27 +261,33 @@ function chatStream(messages, opts = {}) {
     };
     const abortedByUser = () => !!(abortSignal && abortSignal.aborted);
 
-    req = http.request(
-      `${base()}/v1/chat/completions`,
+    req = transport.request(
+      url,
       {
         method: 'POST',
         headers: Object.assign(
           { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-          authHeaders(),
+          headers,
           { 'Content-Length': Buffer.byteLength(payload) }
         ),
       },
       (res) => {
         if (res.statusCode !== 200) {
           let errd = '';
-          res.on('data', (c) => (errd += c));
-          res.on('end', () => finish(new Error(`HTTP ${res.statusCode}: ${errd}`)));
+          res.on('data', (c) => { if (!opts.provider) errd += c; });
+          res.on('end', () => finish(new Error(`HTTP ${res.statusCode}: ${opts.provider ? 'внешний провайдер' : errd}`)));
           res.on('error', () => finish(new Error(`HTTP ${res.statusCode}`)));
           return;
         }
         let buffer = '';
+        let received = 0;
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
+          received += chunk.length;
+          if (opts.provider && received > 4 * 1024 * 1024) {
+            req.destroy(new Error('Ответ провайдера слишком большой'));
+            return;
+          }
           buffer += chunk;
           let idx;
           while ((idx = buffer.indexOf('\n')) >= 0) {
