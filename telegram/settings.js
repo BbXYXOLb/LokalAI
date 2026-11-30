@@ -39,17 +39,43 @@ catch {
 } }
 function runtime() { const portable = path.join(require('../core/config').ROOT, 'runtime', 'node', 'node.exe'); if (!fs.existsSync(portable))
     throw Error('Не найден portable Node.js'); return portable; }
-function launch() { const p = spawn(runtime(), [path.join(__dirname, 'worker.js')], { cwd: require('../core/config').ROOT, detached: true, windowsHide: true, stdio: 'ignore' }); p.on('error', () => { }); p.unref(); }
+function writeStatus(state, revision, reason, bot = '') {
+    atomic(path.join(dir, 'status.json'), JSON.stringify({ state, revision, reason, bot, at: Date.now() }));
+}
+function launch() {
+    const { revision } = read();
+    let executable;
+    try { executable = runtime(); }
+    catch (error) {
+        writeStatus('error', revision, 'runtime');
+        throw error;
+    }
+    writeStatus('connecting', revision);
+    const child = spawn(executable, [path.join(__dirname, 'worker.js')], {
+        cwd: require('../core/config').ROOT, detached: true, windowsHide: true, stdio: 'ignore',
+    });
+    child.on('error', () => {
+        if (read().revision !== revision) return;
+        try { writeStatus('error', revision, 'spawn'); } catch { /* status file unavailable */ }
+    });
+    child.unref();
+}
 function autostart(action) { if (!['Install', 'Remove', 'Status'].includes(action) || process.platform !== 'win32')
     throw Error('Недоступно'); const exe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'); const p = spawnSync(exe, ['-NoProfile', '-NonInteractive', '-File', path.join(__dirname, 'autostart.ps1'), '-Action', action], { encoding: 'utf8', windowsHide: true, timeout: 20000, maxBuffer: 65536 }); if (p.status !== 0)
     throw Error('Ошибка Планировщика Windows'); return p.stdout.trim(); }
-function status() { try {
-    const s = JSON.parse(fs.readFileSync(path.join(dir, 'status.json'), 'utf8'));
-    return Date.now() - s.at < 10000 ? s : { state: 'offline' };
+function status() {
+    const current = read();
+    if (!current.enabled) return { state: 'offline', reason: 'disabled' };
+    if (!current.owner) return { state: 'offline', reason: 'owner' };
+    try {
+        const value = JSON.parse(fs.readFileSync(path.join(dir, 'status.json'), 'utf8'));
+        if ((!value.revision || value.revision === current.revision) &&
+            (['error', 'unauthorized', 'conflict', 'webhook_conflict'].includes(value.state) || Date.now() - value.at < 10000)) {
+            return value;
+        }
+    } catch { /* no worker status available */ }
+    return { state: 'offline', reason: 'heartbeat' };
 }
-catch {
-    return { state: 'offline' };
-} }
 function isRemoteConversation(id) { const file = path.join(dir, 'state.sqlite'); if (!fs.existsSync(file))
     return false; const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(file, { readOnly: true }); try {
     return !!db.prepare('SELECT 1 FROM convs WHERE id=?').get(id);
@@ -70,4 +96,4 @@ function audit() { try {
 catch {
     return [];
 } }
-module.exports = { dir, read, save, disable, atomic, setToken, getToken, configured, runtime, launch, status, audit, assertStandard, isRemoteConversation, autostart };
+module.exports = { dir, read, save, disable, atomic, setToken, getToken, configured, runtime, launch, status, writeStatus, audit, assertStandard, isRemoteConversation, autostart };

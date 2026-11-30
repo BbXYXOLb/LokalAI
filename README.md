@@ -62,6 +62,7 @@ runtime\node\node.exe core\engine-cli.js stop     # выгрузить моде�
 - Тесты с макетами: `node --test telegram/test/remote.test.js telegram/test/remote-upgrade.test.js`.
 
 - Включение: GUI → dashboard → «Telegram» → User ID и токен бота, включить.
+- «Токен задан» означает, что токен сохранён. Если бот не запустился, проверьте статус под кнопками панели, числовой ID и флажок «Включить». Кнопка «Проверить» проверяет доступ к Bot API. Запускайте LokalAI без повышения прав.
 - Локальное управление: `runtime\node\node.exe telegram\control.js status|start|disable|identify`
 - Данные: `data/telegram/`; токен — `%LOCALAPPDATA%\LokalAI-Telegram` (DPAPI).
   Подробности: PROGRESS.md и ARCHITECTURE.md §12.

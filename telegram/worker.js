@@ -9,16 +9,16 @@ const { open } = require('./state');
 const { service } = require('./service');
 const core = require('../core/config');
 const { limits } = require('./performance');
-async function main() {
+async function run(initial, stage) {
     if (process.platform !== 'win32')
         throw Error('Production worker: Windows only');
-    const initial = cfg.read();
-    if (!initial.enabled || !initial.owner)
-        return;
+    stage('privileges');
     cfg.assertStandard();
+    stage('engine');
     if (core.getConfig().engine.host !== '127.0.0.1')
         throw Error('Loopback only');
     fs.mkdirSync(cfg.dir, { recursive: true });
+    stage('lock');
     await gate(async () => {
         const c = cfg.read();
         if (!c.enabled || c.revision !== initial.revision)
@@ -29,14 +29,20 @@ async function main() {
             return n.enabled && n.revision === c.revision && n.owner === c.owner;
         };
         let timer, state, store, svc;
-        let botName = '', connection = 'connecting';
-        const mark = () => cfg.atomic(path.join(cfg.dir, 'status.json'), JSON.stringify({ state: connection, bot: botName, at: Date.now() }));
+        let botName = '', connection = 'connecting', reason;
+        const mark = () => { if (enabled()) cfg.writeStatus(connection, c.revision, reason, botName); };
         const stop = () => ctrl.abort();
         process.on('SIGINT', stop);
         process.on('SIGTERM', stop);
         try {
             mark();
-            const api = createApi(cfg.getToken(), { signal: ctrl.signal });
+            let api;
+            try { api = createApi(cfg.getToken(), { signal: ctrl.signal }); }
+            catch {
+                connection = 'error';
+                reason = 'token';
+                return;
+            }
             timer = setInterval(() => {
                 if (!enabled())
                     ctrl.abort();
@@ -60,6 +66,7 @@ async function main() {
                         connection = 'webhook_conflict';
                         return;
                     }
+                    reason = 'database';
                     state = open(path.join(cfg.dir, 'state.sqlite'));
                     store = require('../core/db').createStore(core.resolvePath(core.getConfig().paths.sqlite));
                     // Each turn reads the latest shared limits from disk; endpoint and DB remain fixed for this worker.
@@ -68,6 +75,7 @@ async function main() {
                         permissions:c.permissions, sharedHistory:c.sharedHistory, sharedMemory:c.sharedMemory,
                         getLimits:()=>limits(c,core.loadConfig()), notBefore:c.notBefore, signal:ctrl.signal, enabled,
                         onConnection:s=>{connection=s;} });
+                    reason = undefined;
                     connection = 'polling';
                     await svc.poll();
                     return;
@@ -102,6 +110,20 @@ async function main() {
             }
         }
     }, { file: path.join(cfg.dir, 'worker-lock.sqlite'), wait: 15000 });
+}
+async function main() {
+    const initial = cfg.read();
+    if (!initial.enabled || !initial.owner) return;
+    let reason;
+    try {
+        await run(initial, (stage) => { reason = stage; });
+    } catch (error) {
+        const current = cfg.read();
+        if (current.enabled && current.revision === initial.revision) {
+            try { cfg.writeStatus('error', initial.revision, reason); } catch { /* status file unavailable */ }
+        }
+        throw error;
+    }
 }
 if (require.main === module)
     main().catch(() => { process.exitCode = 1; });
