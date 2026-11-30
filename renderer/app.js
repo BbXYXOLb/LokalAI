@@ -421,6 +421,14 @@ const loaders = {
     const items = await invoke('workspace:logs');
     renderList('#logs-list', items.map((entry) => tableRow(entry.source, new Date(entry.at).toLocaleString('ru'))), 'Недавних ошибок нет.');
   },
+  async settings() {
+    const result = await invoke('browser:settings');
+    if (!result.ok) throw new Error();
+    $('#browser-mode').value = result.settings.mode;
+    $('#browser-channel').value = result.settings.channel;
+    $('#browser-port').value = result.settings.port;
+    updateBrowserOptions();
+  },
   async providers() {
     const result = await invoke('models:settings');
     if (!result.ok) throw new Error();
@@ -551,6 +559,34 @@ $('#tool-automation').onclick = () => run(async () => {
     button.disabled = false;
   }
 });
+
+function updateBrowserOptions() {
+  const userMode = $('#browser-mode').value === 'user';
+  const portMode = userMode && $('#browser-channel').value === 'port';
+  $('#browser-user-options').hidden = !userMode;
+  $('#browser-port-label').hidden = !portMode;
+  $('#browser-port').disabled = !portMode;
+}
+
+$('#browser-mode').onchange = updateBrowserOptions;
+$('#browser-channel').onchange = updateBrowserOptions;
+$('#browser-settings').onsubmit = (event) => {
+  event.preventDefault();
+  const submit = event.currentTarget.querySelector('[type=submit]');
+  submit.disabled = true;
+  run(async () => {
+    try {
+      const result = await invoke('browser:save', {
+        mode: $('#browser-mode').value,
+        channel: $('#browser-channel').value,
+        port: $('#browser-port').disabled ? 9222 : Number($('#browser-port').value),
+      });
+      $('#browser-settings-status').textContent = result.ok ? 'Настройка браузера сохранена' : result.error || 'Не удалось сохранить';
+    } finally {
+      submit.disabled = false;
+    }
+  });
+};
 
 $('#model-settings').onsubmit = (event) => {
   event.preventDefault();

@@ -1,5 +1,5 @@
 'use strict';
-// Браузер (ARCHITECTURE.md §8): playwright, изолированный профиль в data/browser.
+// Playwright: изолированный профиль или подключение к локальной сессии Chromium.
 //
 // Адаптер injectable: в тестах — фейк, в main/CLI — реальный playwright
 // (подключается лениво, инструмент работает и без установленного playwright —
@@ -8,22 +8,38 @@ const path = require('path');
 const fs = require('fs');
 
 // Реальный адаптер на playwright (ленивая загрузка).
-async function createPlaywrightAdapter({ profileDir }) {
+async function createPlaywrightAdapter({ profileDir, session }) {
   let chromium;
   try {
     ({ chromium } = require('playwright'));
   } catch (e) {
     throw new Error('playwright не установлен (npm i playwright)');
   }
-  const context = await chromium.launchPersistentContext(profileDir, { headless: true });
-  const page = context.pages()[0] || (await context.newPage());
-  let closed = false;
+  let browser;
+  let context;
+  let page;
+  if (session?.mode === 'user') {
+    const channel = ['chrome', 'msedge'].includes(session.channel) ? session.channel : null;
+    if (!channel && (!Number.isInteger(session.port) || session.port < 1024 || session.port > 65535)) {
+      throw new Error('Укажите порт локального браузера');
+    }
+    const endpoint = channel || 'http://127.0.0.1:' + session.port;
+    try {
+      browser = await chromium.connectOverCDP(endpoint, { timeout: 30000, noDefaults: true, isLocal: true });
+      context = browser.contexts()[0];
+      if (!context) throw new Error('Браузер не предоставил профиль');
+      page = await context.newPage();
+      await page.bringToFront();
+    } catch {
+      await browser?.close().catch(() => {});
+      throw new Error('Не удалось подключиться к ' + endpoint + '. Включите удалённую отладку в браузере и подтвердите подключение, если он попросит.');
+    }
+  } else {
+    context = await chromium.launchPersistentContext(profileDir, { headless: true });
+    page = context.pages()[0] || await context.newPage();
+  }
   return {
-    _context: context,
-    async _ensurePage() {
-      if (closed) throw new Error('браузер закрыт, вызовите browser.open заново');
-      return page;
-    },
+    isOpen: () => !page.isClosed() && (!browser || browser.isConnected()),
     async goto(url) {
       const resp = await page.goto(String(url), { waitUntil: 'load', timeout: 30000 });
       return { url: page.url(), status: resp ? resp.status() : null, title: await page.title() };
@@ -53,10 +69,8 @@ async function createPlaywrightAdapter({ profileDir }) {
       return { ok: true };
     },
     async close() {
-      if (!closed) {
-        closed = true;
-        await context.close();
-      }
+      if (browser) await browser.close(); // Disconnect CDP and leave the user's tabs open.
+      else await context.close();
       return { ok: true };
     },
   };
@@ -66,11 +80,34 @@ function createBrowserTools(opts = {}) {
   const profileDir = opts.profileDir || 'data/browser';
   let adapterPromise = null; // ленивый singleton
 
-  function getAdapter() {
-    if (!adapterPromise) {
-      adapterPromise = (opts.createAdapter || createPlaywrightAdapter)({ profileDir });
+  async function getAdapter() {
+    if (adapterPromise) {
+      const existing = adapterPromise;
+      const active = await existing;
+      if (active.isOpen?.() !== false) return active;
+      if (adapterPromise === existing) await close();
+      return getAdapter();
     }
-    return adapterPromise;
+    const pending = Promise.resolve().then(() => (opts.createAdapter || createPlaywrightAdapter)({
+      profileDir, session: opts.getSession?.(),
+    }));
+    adapterPromise = pending;
+    try {
+      return await pending;
+    } catch (error) {
+      if (adapterPromise === pending) adapterPromise = null;
+      throw error;
+    }
+  }
+
+  async function close() {
+    const previous = adapterPromise;
+    adapterPromise = null;
+    if (previous) {
+      const adapter = await previous.catch(() => null);
+      await adapter?.close();
+    }
+    return { ok: true };
   }
 
   const mk = (name, description, schema, fn) => ({
@@ -84,7 +121,7 @@ function createBrowserTools(opts = {}) {
   });
 
   const tools = [
-    mk('browser.goto', 'Открыть URL в браузере (headless).', {
+    mk('browser.goto', 'Открыть URL в рабочей вкладке браузера.', {
       type: 'object',
       properties: { url: { type: 'string', description: 'URL' } },
       required: ['url'],
@@ -116,16 +153,13 @@ function createBrowserTools(opts = {}) {
     }, (a, args) => a.type(args)),
     {
       name: 'browser.close',
-      description: 'Закрыть браузер.',
+      description: 'Закрыть отдельный браузер LokalAI или отсоединиться от браузера пользователя.',
       inputSchema: { type: 'object', properties: {} },
-      async run() {
-        const a = await getAdapter();
-        return a.close();
-      },
+      run: close,
     },
   ];
   // Управляемое закрытие набора (для registry.close()).
-  return { tools, close: () => (adapterPromise ? adapterPromise.then((a) => a.close()).catch(() => {}) : Promise.resolve()) };
+  return { tools, close };
 }
 
 module.exports = { createBrowserTools, createPlaywrightAdapter };

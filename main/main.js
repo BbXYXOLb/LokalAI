@@ -33,6 +33,26 @@ const workspace = createWorkspace({
   getExtraTool: () => modelNetwork.delegationTool(modelSettings),
 });
 
+const browserSettingsFile = path.join(config.ROOT, 'data', 'browser-settings.json');
+const browserDefaults = { mode: 'isolated', channel: 'chrome', port: 9222 };
+let browserSettings = browserDefaults;
+let browserChanging = false;
+
+function validateBrowserSettings(input) {
+  return ['isolated', 'user'].includes(input?.mode) && ['chrome', 'msedge', 'port'].includes(input.channel) &&
+    Number.isInteger(input.port) && input.port >= 1024 && input.port <= 65535;
+}
+
+function loadBrowserSettings() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(browserSettingsFile, 'utf8'));
+    if (validateBrowserSettings(saved)) return { mode: saved.mode, channel: saved.channel, port: saved.port };
+  } catch {
+    // Use the isolated profile if no valid saved settings exist.
+  }
+  return browserDefaults;
+}
+
 const modelSettingsFile = path.join(config.ROOT, 'data', 'model-network.json');
 let modelSettings = modelNetwork.defaultSettings;
 let modelWorker;
@@ -430,6 +450,30 @@ function emergencyStop() {
 function registerIpc() {
   require('../telegram/ipc').register(ipcMain);
   workspace.register(ipcMain);
+  ipcMain.handle('browser:settings', (evt) => {
+    if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
+    return { ok: true, settings: browserSettings };
+  });
+  ipcMain.handle('browser:save', async (evt, input) => {
+    if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
+    if (currentAbort || browserChanging) return { ok: false, error: 'Дождитесь завершения текущего действия' };
+    if (!validateBrowserSettings(input)) return { ok: false, error: 'Проверьте режим браузера и порт от 1024 до 65535' };
+    if (input.mode === browserSettings.mode && input.channel === browserSettings.channel && input.port === browserSettings.port) return { ok: true, settings: browserSettings };
+    browserChanging = true;
+    try {
+      await toolRegistry?.get('browser.close')?.run();
+      const saved = { mode: input.mode, channel: input.channel, port: input.port };
+      fs.mkdirSync(path.dirname(browserSettingsFile), { recursive: true });
+      fs.writeFileSync(browserSettingsFile + '.tmp', JSON.stringify(saved, null, 2), { mode: 0o600 });
+      fs.renameSync(browserSettingsFile + '.tmp', browserSettingsFile);
+      browserSettings = saved;
+      return { ok: true, settings: saved };
+    } catch {
+      return { ok: false, error: 'Не удалось переключить браузер' };
+    } finally {
+      browserChanging = false;
+    }
+  });
   ipcMain.handle('models:settings', (evt) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
     return { ok: true, settings: modelSettings, status: modelWorkerStatus };
@@ -648,6 +692,7 @@ function registerIpc() {
   };
 
   ipcMain.handle('chat:send', async (evt, payload) => {
+    if (browserChanging) return { ok: false, error: 'Дождитесь переключения браузера' };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется' };
     const controller = new AbortController();
     const convId = currentConvId;
@@ -736,6 +781,7 @@ function registerIpc() {
   // Считывает сохранённое состояние (data/agent-resume/<convId>.json) и
   // запускает агентный цикл с той же историей (новое окно лимита шагов).
   ipcMain.handle('agent:continue', async () => {
+    if (browserChanging) return { ok: false, error: 'Дождитесь переключения браузера' };
     const convId = currentConvId;
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется', convId };
     const controller = new AbortController();
@@ -949,7 +995,7 @@ function initDb() {
 async function initTools() {
   try {
     const cfg = config.getConfig();
-    const reg = toolsIndex.buildTools(cfg);
+    const reg = toolsIndex.buildTools(cfg, { getBrowserSession: () => browserSettings });
     closeMcp = await toolsIndex.addMcpTools(
       reg,
       (cfg.mcp && cfg.mcp.servers) || [],
@@ -1707,6 +1753,7 @@ if (!gotLock) {
     }
   });
   app.whenReady().then(async () => {
+    browserSettings = loadBrowserSettings();
     await initModelNetwork();
     registerIpc();
     initDb();

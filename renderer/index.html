@@ -143,6 +143,17 @@
         <div class="section-heading"><h1>Настройки</h1></div>
         <div class="page-content">
           <article class="card settings-card"><h2>Управление моделью</h2><div class="button-row"><button id="btn-load">Загрузить</button><button id="btn-unload">Выгрузить</button></div><p id="engine-note" role="status"></p></article>
+          <form id="browser-settings" class="card settings-card">
+            <h2>Браузер агента</h2>
+            <label for="browser-mode">Режим</label> <select id="browser-mode"><option value="isolated">Отдельный браузер LokalAI</option><option value="user">Браузер пользователя</option></select>
+            <div id="browser-user-options" hidden>
+              <label for="browser-channel">Подключение</label> <select id="browser-channel"><option value="chrome">Открытый Google Chrome</option><option value="msedge">Открытый Microsoft Edge</option><option value="port">Локальный порт отладки</option></select>
+              <label id="browser-port-label" hidden>Порт на 127.0.0.1 <input id="browser-port" type="number" value="9222" min="1024" max="65535" step="1"></label>
+              <p>В открытом браузере включите удалённую отладку на странице <code>chrome://inspect/#remote-debugging</code> или <code>edge://inspect/#remote-debugging</code>. Агент откроет рабочую вкладку в том же профиле при первом действии.</p>
+            </div>
+            <button type="submit">Сохранить браузер</button>
+            <p id="browser-settings-status" role="status"></p>
+          </form>
           <article class="card settings-card"><h2>Окно LokalAI</h2><div class="button-row"><button id="win-min">Свернуть</button><button id="win-close">Скрыть в трей</button><button id="quit">Выйти</button></div></article>
         </div>
       </section>

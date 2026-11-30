@@ -23,7 +23,9 @@ function buildTools(cfg, opts = {}) {
 
   const registry = registryMod.createRegistry();
 
-  const browser = browserTools.createBrowserTools({ profileDir, createAdapter: opts.createBrowserAdapter });
+  const browser = browserTools.createBrowserTools({
+    profileDir, createAdapter: opts.createBrowserAdapter, getSession: opts.getBrowserSession,
+  });
 
   const fsList = fsTools.createFsTools({
     sandboxRoot,

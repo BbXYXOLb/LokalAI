@@ -4,6 +4,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const INVOKE_CHANNELS = [
   'app:ready',
+  'browser:settings',
+  'browser:save',
   'models:settings',
   'models:save',
   'workspace:projects',
