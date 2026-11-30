@@ -43,6 +43,12 @@ function Find-Docker {
     if ($command) { return $command.Source }
 }
 
+function Add-DockerToPath {
+    if (!$script:Docker) { return }
+    $bin = Split-Path $script:Docker -Parent
+    if (($env:Path -split ';')[0] -ne $bin) { $env:Path = "$bin;$env:Path" }
+}
+
 function Start-Docker {
     if (!(Test-Docker)) {
         $wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
@@ -60,6 +66,7 @@ function Start-Docker {
         if (!$script:Docker) {
             Install-Package 'Docker.DockerDesktop'
             $script:Docker = Find-Docker
+            Add-DockerToPath
         }
         $desktop = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
         if (!(Test-Path $desktop)) { throw 'Docker Desktop was not found in the standard installation directory.' }
@@ -160,6 +167,7 @@ if (Get-CimInstance Win32_Process -Filter "Name = 'electron.exe'" | Where-Object
 }) { throw 'Exit LokalAI from its tray menu before updating.' }
 
 $script:Docker = Find-Docker
+Add-DockerToPath
 Write-Host 'Step 1/3: Docker Desktop and Ollama'
 Start-Docker
 $port = if ($old) { [int]$old.engine.port } else { 11435 }
