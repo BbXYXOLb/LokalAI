@@ -47,6 +47,7 @@ async function main() {
     const toolCalls = !call.messages.some((message) => message.role === 'tool');
     const remote = call.messages.some((message) => message.content === 'Продолжи общий диалог');
     if (toolCalls && !remote) {
+      frame({ reasoning_content: 'Сначала проверю список файлов.' });
       frame({ content: 'Просматриваю песочницу.' });
       frame({ tool_calls: [{ index: 0, id: 'tool1', function: { name: 'fs.list', arguments: '{}' } }] });
     } else {
@@ -93,7 +94,10 @@ async function main() {
     assert.equal(requests.length, 2);
     assert.equal(requests[0].stream, true);
     assert.equal(requests[1].messages.at(-1).role, 'tool');
-    assert.equal(await page.locator('.msg.assistant').count(), 1);
+    assert.equal(await page.locator('.msg.assistant').count(), 2);
+    await page.getByText('Просматриваю песочницу.').waitFor();
+    await page.locator('.msg.assistant').first().locator('summary').click();
+    await page.getByText('Сначала проверю список файлов.').waitFor();
     await page.locator('#activity-list').getByText('fs.list', { exact: true }).click();
     await page.getByText('Параметры', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Модель', exact: true }).click();
@@ -103,6 +107,11 @@ async function main() {
     electron = await launch();
     page = await electron.firstWindow();
     await page.getByRole('heading', { name: 'Готово', exact: true }).waitFor();
+    await page.getByText('Просматриваю песочницу.').waitFor();
+    await page.locator('.msg.assistant').first().locator('summary').click();
+    await page.getByText('Сначала проверю список файлов.').waitFor();
+    await page.locator('.msg.assistant').last().locator('summary').click();
+    await page.getByText('Файлы уже получены.').waitFor();
     await page.locator('#activity-list').getByText('fs.list', { exact: true }).waitFor();
     const shared = await page.evaluate(() => window.api.invoke('conversations:new'));
     const { createStore } = require(path.join(copy, 'core', 'db.js'));

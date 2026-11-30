@@ -92,18 +92,20 @@ async function main() {
     await page.getByRole('img', { name: 'образец.png' }).waitFor();
     await page.evaluate(() => {
       emitIPC('workspace:event', { convId: 2, entry: { kind: 'model', id: 1, seq: 1, state: 'running', step: 1, limit: 25 } });
-      emitIPC('workspace:draft', { convId: 2, content: 'Промежуточный черновик' });
+      emitIPC('workspace:draft', { convId: 2, content: 'Промежуточный черновик', reasoning: 'Первое рассуждение' });
     });
     await page.getByText('Промежуточный черновик').waitFor();
     await page.evaluate(() => {
-      emitIPC('workspace:draft', { convId: 2, reset: true });
+      emitIPC('workspace:draft', { convId: 2, stepComplete: true });
       emitIPC('workspace:event', { convId: 2, entry: { kind: 'tool', id: 3, seq: 3, state: 'running', name: 'fs.read', args: '{"token":"***"}', step: 1, limit: 25 } });
       emitIPC('workspace:event', { convId: 2, entry: { kind: 'tool', id: 3, seq: 4, state: 'done', name: 'fs.read', result: 'Файл прочитан', ms: 23 } });
       emitIPC('workspace:event', { convId: 2, entry: { kind: 'compression', seq: 5, before: 200, after: 100 } });
       emitIPC('workspace:event', { convId: 2, entry: { kind: 'model', id: 6, seq: 6, state: 'running', step: 2, limit: 25 } });
       emitIPC('workspace:metrics', { convId: 2, id: 6, metrics: { generationRate: 39, occupied: 97 } });
     });
-    await page.getByText('Промежуточный черновик').waitFor({ state: 'detached' });
+    await page.getByText('Промежуточный черновик').waitFor();
+    await page.locator('.msg.assistant summary').click();
+    await page.getByText('Первое рассуждение').waitFor();
     await page.getByText('fs.read', { exact: true }).click();
     await page.getByText('Файл прочитан').waitFor();
     await page.getByText('Сжатие контекста', { exact: true }).click();
@@ -116,7 +118,7 @@ async function main() {
       completeTurn({ ok: true, resumable: true });
     });
     await page.getByRole('heading', { name: 'Ответ' }).waitFor();
-    assert.equal(await page.locator('.msg.assistant').count(), 1);
+    assert.equal(await page.locator('.msg.assistant').count(), 2);
     assert.equal(await page.locator('.hljs-keyword').textContent(), 'const');
     await page.getByRole('button', { name: 'Копировать', exact: true }).click();
     await page.getByText('Скопировано', { exact: true }).waitFor();
@@ -125,8 +127,9 @@ async function main() {
     assert.equal(await page.locator('a[href^="javascript:"]').count(), 0);
     await page.getByRole('link', { name: 'ссылка', exact: true }).click();
     assert.ok(await page.evaluate(() => window.ipcCalls.some(([channel]) => channel === 'workspace:link')));
-    await page.locator('.msg.assistant summary').click();
+    await page.locator('.msg.assistant').last().locator('summary').click();
     await page.getByText('Скрытая секция').waitFor();
+    await page.getByText('Первое рассуждение').waitFor();
     await page.locator('#btn-continue').click();
     await page.locator('#btn-abort').click();
     assert.ok(await page.evaluate(() => window.ipcCalls.some(([channel]) => channel === 'chat:abort')));

@@ -285,20 +285,6 @@ window.WorkspaceChat = (() => {
         offsets.push(offsets.at(-1) + heights.at(-1));
         schedule();
       },
-      removeLast(row) {
-        if (rows.at(-1) !== row) return;
-        const index = rows.length - 1;
-        const node = mounted.get(index);
-        if (node) {
-          measure.unobserve(node);
-          node.remove();
-          mounted.delete(index);
-        }
-        rows.pop();
-        heights.pop();
-        offsets.pop();
-        schedule();
-      },
       update(row, values) {
         Object.assign(row, values);
         row.version++;

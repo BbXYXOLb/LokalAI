@@ -131,7 +131,8 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, contr
     const cfg = config.getConfig();
     let compression = { did: false, before: 0, after: 0 };
     activity.setLimit(cfg.limits?.maxAgentSteps || 40);
-    let finalReasoning = null;
+    const intermediateReplies = [];
+    let finalReply = {};
     function callAgentModel(messages, opts) {
       return activity.modelCall(async (options) => {
         let timer;
@@ -142,24 +143,28 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, contr
           if (Object.keys(draft).length) publish('workspace:draft', { convId, ...draft });
           draft = {};
         };
-        const collect = (field, delta) => {
+        finalReply = {};
+        const collect = (field, delta, full) => {
+          finalReply[field] = full;
           draft[field] = (draft[field] || '') + delta;
           if (!timer) timer = setTimeout(flush, 50);
         };
         try {
           const reply = await llm.chatStream(messages, {
             ...options,
-            onDelta: (delta) => collect('content', delta),
-            onReasoningDelta: (delta) => collect('reasoning', delta),
+            onDelta: (delta, full) => collect('content', delta, full),
+            onReasoningDelta: (delta, full) => collect('reasoning', delta, full),
           });
           flush();
-          if (reply.toolCalls?.length) {
-            finalReasoning = null;
-            publish('workspace:draft', { convId, reset: true });
-          } else finalReasoning = reply.reasoning || null;
+          finalReply = { content: reply.content, reasoning: reply.reasoning };
+          if (!reply.aborted && reply.toolCalls?.length) {
+            if (finalReply.content || finalReply.reasoning) intermediateReplies.push(finalReply);
+            finalReply = {};
+            publish('workspace:draft', { convId, stepComplete: true });
+          }
           return reply;
         } finally {
-          clearTimeout(timer);
+          flush();
         }
       }, opts, { agent: true });
     }
@@ -197,6 +202,8 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, contr
       },
     });
     const r = await ag.run({ prompt, history: history || [] });
+    // On a tool-step limit the agent may return the last intermediate text as a fallback.
+    const { content: finalContent = '', reasoning: finalReasoning = null } = finalReply;
     // Сжатие ВНУТРИ цикла — в общий статус хода.
     if (r.compression && r.compression.did) {
       compression.did = true;
@@ -232,17 +239,14 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, contr
     if (store && convId) {
       store.addMessage(convId, {
         role: 'assistant',
-        content: r.content || '',
+        content: finalContent,
         reasoning: finalReasoning,
         usage: r.usage && (r.usage.prompt_tokens != null || r.usage.total_tokens != null) ? r.usage : null,
-        meta: { kind: 'agent', timing: { ms: Date.now() - t0 }, aborted: r.reason === 'aborted', agent: agentInfo, workspace: work },
+        meta: { kind: 'agent', timing: { ms: Date.now() - t0 }, aborted: r.reason === 'aborted', agent: agentInfo, workspace: work, intermediateReplies },
       });
       store.touchConversation(convId);
     }
-    // Финальный ответ в UI через стриминговый канал (renderer копит дельты).
-    if (r.content && win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-      win.webContents.send('chat:delta', { delta: r.content, content: r.content });
-    }
+    if (finalContent) publish('chat:delta', { delta: finalContent, content: finalContent });
     let result;
     if (r.reason === 'aborted' || controller.signal.aborted) {
       result = {
@@ -250,7 +254,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, contr
         aborted: true,
         error: 'остановлено',
         convId,
-        content: r.content || null,
+        content: finalContent || null,
         usage: r.usage || null,
         compression,
         agent: agentInfo,
@@ -261,7 +265,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, contr
     } else if (r.reason === 'done') {
       result = {
         ok: true,
-        content: r.content,
+        content: finalContent,
         reasoning: null,
         usage: r.usage || null,
         timing: { ms: Date.now() - t0, tokPerSec: null },
@@ -282,7 +286,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, contr
         ok: false,
         error: 'агент остановлен: ' + stopText + (r.partial ? ', частичный результат сохранён' : ''),
         convId,
-        content: r.content || null,
+        content: finalContent || null,
         usage: r.usage || null,
         compression,
         agent: agentInfo,

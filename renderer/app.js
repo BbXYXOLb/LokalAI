@@ -87,11 +87,17 @@ function displayHistory(data) {
   attachments = [];
   showAttachmentList();
   $('#input').value = '';
-  rows = history.filter((m) => m.role === 'user' || m.role === 'assistant').map((m) => row(m.role, m.content, {
-    reasoning: m.reasoning,
-    attachments: m.meta?.attachments,
-  }));
-  messages = rows.filter((m) => m.content).map(({ role, content }) => ({ role, content }));
+  const chatHistory = history.filter((m) => m.role === 'user' || m.role === 'assistant');
+  rows = chatHistory.flatMap((m) => {
+    const intermediate = m.role === 'assistant' && Array.isArray(m.meta?.intermediateReplies)
+      ? m.meta.intermediateReplies.map(({ content, reasoning }) => row('assistant', content, { reasoning }))
+      : [];
+    if (!intermediate.length || m.content || m.reasoning) {
+      intermediate.push(row(m.role, m.content, { reasoning: m.reasoning, attachments: m.meta?.attachments }));
+    }
+    return intermediate;
+  });
+  messages = chatHistory.filter((m) => m.content).map(({ role, content }) => ({ role, content }));
   chat.replace(rows);
   telemetry.load(history);
   status(remote && remoteReadOnly ? 'Режим просмотра' : '');
@@ -161,10 +167,10 @@ function updateStream(field, delta, exact) {
 
 subscribe('chat:delta', (data) => updateStream('content', data.delta, data.content));
 subscribe('chat:reasoning', (data) => updateStream('reasoning', data.delta, data.content));
-subscribe('workspace:draft', ({ convId, reset, content, reasoning }) => {
+subscribe('workspace:draft', ({ convId, stepComplete, content, reasoning }) => {
   if (!activeTurn || convId !== conversation) return;
-  if (reset && activeTurn.message) {
-    chat.removeLast(activeTurn.message);
+  if (stepComplete && activeTurn.message) {
+    chat.update(activeTurn.message, { streaming: false });
     activeTurn.message = null;
     syncControls();
   } else {
