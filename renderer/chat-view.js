@@ -286,6 +286,11 @@ window.WorkspaceChat = (() => {
         schedule();
       },
       update(row, values) {
+        if (row.streaming && values.streaming === false) {
+          expanded.delete(row);
+          const node = mounted.get(rows.lastIndexOf(row));
+          if (node) node.reasoning.open = false;
+        }
         Object.assign(row, values);
         row.version++;
         schedule();

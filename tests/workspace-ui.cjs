@@ -113,12 +113,18 @@ async function main() {
     await page.getByText('200 → 100 токенов (оценка)', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Модель', exact: true }).click();
     await page.getByText('39 ток/с', { exact: true }).waitFor();
+    await page.evaluate(() => emitIPC('chat:reasoning', { delta: 'Скрытая секция' }));
+    await page.getByText('Скрытая секция').waitFor({ state: 'attached' });
+    const finalReasoning = page.locator('.msg.assistant').last().locator('details.reasoning');
+    await finalReasoning.locator('summary').click();
+    await page.getByText('Скрытая секция').waitFor({ state: 'visible' });
     await page.evaluate(() => {
-      emitIPC('chat:reasoning', { delta: 'Скрытая секция' });
       emitIPC('chat:delta', { delta: '## Ответ\n\n```js\nconst value = 2;\n```\n[ссылка](https://example.com)\n<img src=x onerror=alert(1)>\n[опасная ссылка](javascript:alert(1))' });
       completeTurn({ ok: true, resumable: true });
     });
     await page.getByRole('heading', { name: 'Ответ' }).waitFor();
+    await page.getByText('Скрытая секция').waitFor({ state: 'hidden' });
+    assert.equal(await finalReasoning.getAttribute('open'), null);
     assert.equal(await page.locator('.msg.assistant').count(), 2);
     assert.equal(await page.locator('.hljs-keyword').textContent(), 'const');
     await page.getByRole('button', { name: 'Копировать', exact: true }).click();
@@ -130,6 +136,8 @@ async function main() {
     assert.ok(await page.evaluate(() => window.ipcCalls.some(([channel]) => channel === 'workspace:link')));
     await page.locator('.msg.assistant').last().locator('summary').click();
     await page.getByText('Скрытая секция').waitFor();
+    await finalReasoning.locator('summary').click();
+    await page.getByText('Скрытая секция').waitFor({ state: 'hidden' });
     await page.getByText('Первое рассуждение').waitFor();
     await page.locator('#btn-continue').click();
     await page.locator('#btn-abort').click();
