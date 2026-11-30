@@ -20,7 +20,7 @@
 После обновления выполните `npm install` в каталоге LokalAI, чтобы установить новый XML-парсер.
 
 - LibreOffice с компонентами Writer, Impress, Calc и Draw нужен для чтения, создания, преобразования и редактирования офисных файлов. На Windows LokalAI ищет стандартный `soffice.com`. Если LibreOffice установлен в другом каталоге, задайте `LOKALAI_SOFFICE` в окружении процесса.
-- Poppler с `pdftotext` и `pdftoppm` нужен для извлечения текста из PDF и подготовки страниц к OCR. Добавьте исполняемые файлы в PATH или укажите `LOKALAI_PDFTOTEXT` и `LOKALAI_PDFTOPPM`.
+- Установщик Windows использует PyMuPDF для PDF. Для ручной конфигурации Poppler с `pdftotext` и `pdftoppm` нужен для извлечения текста из PDF и подготовки страниц к OCR. Добавьте исполняемые файлы в PATH или укажите `LOKALAI_PDFTOTEXT` и `LOKALAI_PDFTOPPM`.
 - Tesseract и нужные языковые пакеты требуются для OCR. Добавьте `tesseract` в PATH или укажите `LOKALAI_TESSERACT`.
 
 - Для редактирования PDF и операций со страницами установите Python и PyMuPDF (например, `python -m pip install pymupdf`). На Linux приложение по умолчанию вызывает `python3`, на Windows — `python`. Путь можно задать через `LOKALAI_PYTHON`.

@@ -61,6 +61,19 @@ with open(sys.argv[1], encoding="utf-8") as config:
 if settings["operation"] == "pages":
     pages(settings)
     print(0)
+elif settings["operation"] == "read":
+    with pymupdf.open(settings["input"]) as document:
+        first = settings.get("first", 1)
+        last = min(settings.get("last", document.page_count), document.page_count)
+        if not 1 <= first <= last:
+            raise ValueError("Page range outside document")
+        for index in range(first - 1, last):
+            print(document[index].get_text(sort=True), end="\f")
+elif settings["operation"] == "raster":
+    with pymupdf.open(settings["input"]) as document:
+        page = document[settings["page"] - 1]
+        scale = 2500 / max(page.rect.width, page.rect.height)
+        page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False).save(settings["output"])
 elif settings["operation"] == "replace":
     print(replace(settings))
 else:

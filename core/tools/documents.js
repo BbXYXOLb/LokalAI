@@ -69,16 +69,19 @@ async function convert(dir, source, format, kind) {
   return result;
 }
 
-async function pdfOperation(dir, request) {
+async function runPdf(dir, request) {
   const input = path.join(dir, 'request.json');
-  const output = path.join(dir, 'edited.pdf');
-  await fs.writeFile(input, JSON.stringify({ ...request, output }), { mode: 0o600 });
-  let count;
+  await fs.writeFile(input, JSON.stringify(request), { mode: 0o600 });
   try {
-    count = Number((await command('python', [path.join(__dirname, 'document-pdf.py'), input], 90000)).trim());
+    return await command('python', ['-X', 'utf8', path.join(__dirname, 'document-pdf.py'), input], 90000);
   } catch {
     throw new Error('Операция PDF не выполнена. Проверьте Python и PyMuPDF, доступность текста, диапазон страниц и длину замены');
   }
+}
+
+async function pdfOperation(dir, request) {
+  const output = path.join(dir, 'edited.pdf');
+  const count = Number((await runPdf(dir, { ...request, output })).trim());
   return { output, count };
 }
 
@@ -148,7 +151,10 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
       const { format, kind, copy } = await openInput(dir, input);
       let text;
       if (format === 'pdf') {
-        text = await command('pdftotext', ['-layout', '-enc', 'UTF-8', ...pageRange(firstPage, lastPage), copy, '-']);
+        const range = pageRange(firstPage, lastPage);
+        text = config.getConfig().documents?.pdfBackend === 'pymupdf'
+          ? await runPdf(dir, { operation: 'read', input: copy, first: firstPage, last: lastPage })
+          : await command('pdftotext', ['-layout', '-enc', 'UTF-8', ...range, copy, '-']);
       } else {
         if (firstPage !== undefined || lastPage !== undefined) throw new Error('Диапазон страниц поддерживается только для PDF');
         const flat = await convert(dir, copy, families[kind].flat, kind);
@@ -167,8 +173,13 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
       if (format === 'pdf') {
         const { copy } = await openInput(dir, input);
         const target = path.join(dir, 'ocr');
-        await command('pdftoppm', [...pageRange(page, page), '-scale-to', '2500', '-singlefile', '-png', copy, target]);
+        const range = pageRange(page, page);
         image = target + '.png';
+        if (config.getConfig().documents?.pdfBackend === 'pymupdf') {
+          await runPdf(dir, { operation: 'raster', input: copy, output: image, page });
+        } else {
+          await command('pdftoppm', [...range, '-scale-to', '2500', '-singlefile', '-png', copy, target]);
+        }
       } else {
         if (!['png', 'jpg', 'jpeg', 'tif', 'tiff'].includes(format) || page !== 1) throw new Error('Ожидается PDF или изображение PNG/JPEG/TIFF');
         const source = await verifyPath(input);

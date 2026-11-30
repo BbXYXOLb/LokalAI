@@ -208,7 +208,6 @@ try {
     $documentTools = $null
     if (!$SkipDocumentDependencies) {
         Install-Package 'TheDocumentFoundation.LibreOffice'
-        Install-Package 'oschwartz10612.Poppler'
         Install-Package 'UB-Mannheim.TesseractOCR'
         Install-Package 'Python.Python.3.12'
         $python = @(
@@ -230,8 +229,7 @@ try {
         $documentTools = @{
             python = $python
             tesseract = $tesseract
-            pdftotext = (Get-Command pdftotext.exe -ErrorAction Stop).Source
-            pdftoppm = (Get-Command pdftoppm.exe -ErrorAction Stop).Source
+            pdfBackend = 'pymupdf'
             tessdataDir = 'runtime/tessdata'
         }
     }
