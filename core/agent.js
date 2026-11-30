@@ -173,6 +173,16 @@ function createAgent(opts = {}) {
       return r;
     };
 
+    const pendingUpdates = new Set();
+    function receiveUpdates() {
+      const updates = opts.takeUpdates?.().filter(({ task_id }) => !pendingUpdates.has(task_id));
+      if (!updates?.length) return false;
+      for (const { task_id } of updates) pendingUpdates.add(task_id);
+      messages.push({ role: 'user', content: 'Служебное уведомление LokalAI о фоновых задачах. Используй delegate.result, если нужен результат. ' +
+        JSON.stringify(updates) });
+      return true;
+    }
+
     try {
     while (true) {
       if (signal && signal.aborted) return finish(null, 'aborted');
@@ -207,6 +217,7 @@ function createAgent(opts = {}) {
           }
         }
       }
+      receiveUpdates();
       // Optional durable checkpoint for alternate interfaces (complete protocol messages only).
       if (opts.onCheckpoint) opts.onCheckpoint(messages);
       llmCalls++;
@@ -231,10 +242,18 @@ function createAgent(opts = {}) {
       accumulateUsage(usage, res.usage);
       // Отмена пользователем во время LLM-вызова — корректное завершение, не 'done'.
       if (res.aborted) return finish(res.content || '', 'aborted');
+      if (pendingUpdates.size && opts.ackUpdates) {
+        opts.ackUpdates(pendingUpdates);
+        pendingUpdates.clear();
+      }
       if (res.content) lastContent = res.content;
       const toolCalls = Array.isArray(res.toolCalls) ? res.toolCalls : null;
 
       if (!toolCalls || toolCalls.length === 0) {
+        if (llmCalls < maxAgentSteps && receiveUpdates()) {
+          opts.onUpdateIteration?.();
+          continue;
+        }
         return finish(res.content || '', 'done');
       }
 

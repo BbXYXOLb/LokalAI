@@ -147,7 +147,7 @@ window.WorkspaceTelemetry = (() => {
     }
 
     function eventTitle(item) {
-      if (item.kind === 'tool') return item.name || 'Инструмент';
+      if (item.kind === 'tool') return [item.name || 'Инструмент', item.provider].filter(Boolean).join(' · ');
       if (item.kind === 'model') return item.summary ? 'Суммаризация' : 'Запрос к модели' + (item.step ? ' №' + item.step : '');
       if (item.kind === 'compression') return 'Сжатие контекста';
       if (item.kind === 'limit') return 'Увеличен лимит шагов';

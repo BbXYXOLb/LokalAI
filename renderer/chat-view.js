@@ -152,7 +152,8 @@ window.WorkspaceChat = (() => {
       node.dataset.index = index;
       if (!node.firstChild) {
         const heading = element('div', 'msg-head');
-        heading.append(element('span', 'avatar', row.role === 'user' ? 'В' : '✳'), element('span', '', row.role === 'user' ? 'Вы' : 'LokalAI'));
+        node.author = element('span');
+        heading.append(element('span', 'avatar', row.role === 'user' ? 'В' : '✳'), node.author);
         const copy = element('button', 'icon-button');
         copy.type = 'button';
         copy.title = 'Копировать сообщение';
@@ -172,6 +173,7 @@ window.WorkspaceChat = (() => {
         }
         node.gallery.hidden = !node.gallery.childElementCount;
       }
+      node.author.textContent = row.role === 'user' ? 'Вы' : row.model || 'LokalAI';
       node.reasoning.hidden = !row.reasoning;
       if (node.reasoning.lastChild.textContent !== (row.reasoning || '')) node.reasoning.lastChild.textContent = row.reasoning || '';
       if (node.rendered !== row.content || node.streaming !== row.streaming) {

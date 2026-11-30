@@ -33,6 +33,7 @@ let remoteChatUrl = '';
 let attachments = [];
 let readingFiles = false;
 let shiftBusy = false;
+let testingProvider = false;
 
 function currentTitle() {
   return conversationList.find((item) => item.id === conversation)?.title || 'Новый диалог';
@@ -95,10 +96,10 @@ function displayHistory(data) {
   const chatHistory = history.filter((m) => m.role === 'user' || m.role === 'assistant');
   rows = chatHistory.flatMap((m) => {
     const intermediate = m.role === 'assistant' && Array.isArray(m.meta?.intermediateReplies)
-      ? m.meta.intermediateReplies.map(({ content, reasoning }) => row('assistant', content, { reasoning }))
+      ? m.meta.intermediateReplies.map(({ content, reasoning }) => row('assistant', content, { reasoning, model: m.meta?.model }))
       : [];
     if (!intermediate.length || m.content || m.reasoning) {
-      intermediate.push(row(m.role, m.content, { reasoning: m.reasoning, attachments: m.meta?.attachments }));
+      intermediate.push(row(m.role, m.content, { reasoning: m.reasoning, attachments: m.meta?.attachments, model: m.meta?.model }));
     }
     return intermediate;
   });
@@ -158,11 +159,11 @@ async function switchConversation(channel, id) {
   }
 }
 
-function updateStream(field, delta, exact) {
+function updateStream(field, delta, exact, model) {
   if (!activeTurn || (!delta && !exact)) return;
   let message = activeTurn.message;
   if (!message) {
-    message = row('assistant', '', { streaming: true });
+    message = row('assistant', '', { streaming: true, model });
     activeTurn.message = message;
     appendMessage(message);
   }
@@ -170,17 +171,17 @@ function updateStream(field, delta, exact) {
   if (!activeTurn.stopping) status(field === 'reasoning' ? 'Рассуждение…' : 'Генерация…');
 }
 
-subscribe('chat:delta', (data) => updateStream('content', data.delta, data.content));
-subscribe('chat:reasoning', (data) => updateStream('reasoning', data.delta, data.content));
-subscribe('workspace:draft', ({ convId, stepComplete, content, reasoning }) => {
+subscribe('chat:delta', (data) => updateStream('content', data.delta, data.content, data.model));
+subscribe('chat:reasoning', (data) => updateStream('reasoning', data.delta, data.content, data.model));
+subscribe('workspace:draft', ({ convId, stepComplete, content, reasoning, model }) => {
   if (!activeTurn || convId !== conversation) return;
   if (stepComplete && activeTurn.message) {
     chat.update(activeTurn.message, { streaming: false });
     activeTurn.message = null;
     syncControls();
   } else {
-    if (reasoning) updateStream('reasoning', reasoning);
-    if (content) updateStream('content', content);
+    if (reasoning) updateStream('reasoning', reasoning, undefined, model);
+    if (content) updateStream('content', content, undefined, model);
   }
 });
 subscribe('workspace:event', ({ convId, entry }) => {
@@ -234,13 +235,14 @@ async function send(continuation = false) {
     result = { ok: false };
   }
   if (!started.message && (result.content || result.reasoning)) {
-    started.message = row('assistant', result.content, { reasoning: result.reasoning });
+    started.message = row('assistant', result.content, { reasoning: result.reasoning, model: result.model });
     appendMessage(started.message);
   } else if (started.message) {
     chat.update(started.message, {
       content: result.content ?? started.message.content,
       reasoning: result.reasoning ?? started.message.reasoning,
       streaming: false,
+      model: result.model,
     });
   }
   if (started.message?.content) messages.push({ role: 'assistant', content: started.message.content });
@@ -249,7 +251,7 @@ async function send(continuation = false) {
   resumable = !!result.resumable;
   syncControls();
   status(result.aborted ? 'Остановлено' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' :
-    remoteChatUrl && !remote && result.error ? result.error : 'Запрос завершился с ошибкой. Откройте хронологию для подробностей.');
+    result.error ? result.error : 'Запрос завершился с ошибкой. Откройте хронологию для подробностей.');
   run(refreshConversations);
 }
 
@@ -398,11 +400,104 @@ function options(values, selected, label) {
   return select;
 }
 
+const providerTaskLabels = {
+  queued: 'В очереди', running: 'Выполняется', done: 'Готово', failed: 'Ошибка',
+  cancelled: 'Отменено', interrupted: 'Прервано',
+};
+const duration = (ms) => typeof ms === 'number' ? (ms / 1000).toLocaleString('ru', { maximumFractionDigits: 1 }) + ' с' : '—';
+
+function renderProviderState({ providers = [], tasks = [] }) {
+  const selector = $('#provider-test-id');
+  const selected = selector.value;
+  const ids = providers.map(({ id }) => id);
+  if (JSON.stringify([...selector.options].map(({ value }) => value)) !== JSON.stringify(ids)) {
+    selector.replaceChildren(...ids.map((id) => {
+      const option = element('option', '', id);
+      option.value = id;
+      return option;
+    }));
+    if (ids.includes(selected)) selector.value = selected;
+  }
+  $('#provider-check').disabled = $('#provider-test').disabled = testingProvider || !ids.length;
+  $('#provider-stats').replaceChildren(...(providers.length ? providers.map((provider) => {
+    const block = element('div', 'provider-entry');
+    block.append(element('strong', '', provider.id + ' · ' + provider.model), element('p', '',
+      (provider.status || 'Подключение ещё не проверено') + ' · Запросов ' + (provider.requests ?? 0) +
+      ' · Токенов ' + (provider.tokens ?? '—') + ' · Время ответа ' + duration(provider.durationMs)));
+    if (provider.lastError) block.append(element('p', 'muted', provider.lastError));
+    return block;
+  }) : [element('p', 'muted', 'Провайдеры не настроены')]));
+  $('#provider-tasks').replaceChildren(...(tasks.length ? tasks.map((task) => {
+    const block = element('div', 'provider-entry');
+    const elapsed = element('time', '', duration(task.durationMs));
+    if (task.status === 'queued' || task.status === 'running') elapsed.dataset.since = Date.now() - task.durationMs;
+    const status = element('p', '', providerTaskLabels[task.status] + ' · ');
+    status.append(elapsed, ' · Токенов ' + (task.tokens ?? '—'));
+    block.append(element('strong', '', task.provider + ' · ' + task.model), status);
+    const id = element('code', '', task.task_id);
+    block.append(id);
+    if (task.error) block.append(element('p', 'muted', task.error));
+    if (task.status === 'queued' || task.status === 'running') {
+      const button = element('button', '', 'Отменить задачу');
+      button.onclick = () => run(async () => { await invoke('models:cancel', task.task_id); });
+      block.append(button);
+    }
+    return block;
+  }) : [element('p', 'muted', 'Фоновых задач пока нет')]));
+}
+
+function showModelSettings(result) {
+  $('#model-settings-json').value = JSON.stringify(result.settings, null, 2);
+  $('#model-auto-delegate').checked = result.settings.autoDelegate;
+  $('#model-request-limit').value = result.settings.maxProviderRequests;
+  $('#model-concurrency').value = result.settings.maxConcurrentTasks;
+  renderProviderState(result);
+}
+
+let providerRefresh = null;
+async function refreshProviderState() {
+  if ($('#page-providers').hidden || providerRefresh) return;
+  providerRefresh = invoke('models:state');
+  try { renderProviderState(await providerRefresh); } finally { providerRefresh = null; }
+}
+subscribe('models:changed', () => run(refreshProviderState));
+setInterval(() => {
+  if ($('#page-providers').hidden) return;
+  for (const time of document.querySelectorAll('#provider-tasks time[data-since]')) {
+    time.textContent = duration(Date.now() - Number(time.dataset.since));
+  }
+}, 1000);
+
+async function testProvider(check) {
+  const provider = $('#provider-test-id').value;
+  const text = $('#provider-test-text').value.trim();
+  const output = $('#provider-test-result');
+  if (!check && !text) {
+    output.textContent = 'Введите тестовый запрос';
+    return;
+  }
+  output.textContent = 'Запрос выполняется…';
+  testingProvider = true;
+  $('#provider-check').disabled = $('#provider-test').disabled = true;
+  $('#provider-test-abort').hidden = false;
+  try {
+    const result = await invoke('models:test', check ? { provider } : { provider, text });
+    output.textContent = result.ok ? (check ? 'Подключение работает' : result.content) : result.error;
+  } finally {
+    testingProvider = false;
+    $('#provider-test-abort').hidden = true;
+    await refreshProviderState();
+  }
+}
+$('#provider-check').onclick = () => run(() => testProvider(true));
+$('#provider-test').onclick = () => run(() => testProvider(false));
+$('#provider-test-abort').onclick = () => run(() => invoke('models:abort-test'));
+
 const loaders = {
   async tasks() {
     const tasks = await invoke('tasks:list');
     renderList('#tasks-list', tasks.map((task) => {
-      const handler = options(Object.entries(taskLabels), task.status, 'Статус · ' + task.title);
+      const handler = options(Object.entries(providerTaskLabels), task.status, 'Статус · ' + task.title);
       handler.dataset.taskState = task.id;
       const item = tableRow(task.title, '', [handler, actionButton('Удалить', 'taskDelete', task.id)]);
       item.classList.add('st-' + task.status);
@@ -446,7 +541,7 @@ const loaders = {
   async providers() {
     const result = await invoke('models:settings');
     if (!result.ok) throw new Error();
-    $('#model-settings-json').value = JSON.stringify(result.settings, null, 2);
+    showModelSettings(result);
     $('#model-settings-status').textContent = result.status;
   },
   async agents() {
@@ -677,9 +772,13 @@ $('#model-settings').onsubmit = (event) => {
   submit.disabled = true;
   run(async () => {
     try {
-      const result = await invoke('models:save', JSON.parse($('#model-settings-json').value));
+      const settings = JSON.parse($('#model-settings-json').value);
+      settings.autoDelegate = $('#model-auto-delegate').checked;
+      settings.maxProviderRequests = Number($('#model-request-limit').value);
+      settings.maxConcurrentTasks = Number($('#model-concurrency').value);
+      const result = await invoke('models:save', settings);
       info.textContent = result.ok ? 'Сохранено. LAN: ' + result.status : result.error || 'Не удалось сохранить';
-      if (result.ok) $('#model-settings-json').value = JSON.stringify(result.settings, null, 2);
+      if (result.ok) showModelSettings(result);
     } catch {
       info.textContent = 'Проверьте формат JSON и повторите сохранение';
     } finally {
@@ -694,7 +793,7 @@ $('#model-example').onclick = () => {
     const example = { id: 'deepseek', url: 'https://api.deepseek.com', model: 'deepseek-chat', keyEnv: 'LOKALAI_DEEPSEEK_KEY' };
     if (!settings.providers.some((p) => p.id === example.id)) settings.providers.push(example);
     field.value = JSON.stringify(settings, null, 2);
-    $('#model-settings-status').textContent = 'Добавлен пример провайдера. Укажите его ID в primary или добавьте в workers.';
+    $('#model-settings-status').textContent = 'Добавлен пример провайдера. Проверьте URL, модель и имя переменной с ключом.';
   } catch {
     $('#model-settings-status').textContent = 'Проверьте формат JSON';
   }

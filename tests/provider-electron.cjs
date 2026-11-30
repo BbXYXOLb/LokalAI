@@ -1,0 +1,178 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { once } = require('node:events');
+const fs = require('node:fs/promises');
+const http = require('node:http');
+const https = require('node:https');
+const os = require('node:os');
+const path = require('node:path');
+const { _electron } = require('playwright');
+const { setTimeout: delay } = require('node:timers/promises');
+
+async function body(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return JSON.parse(Buffer.concat(chunks));
+}
+
+function event(res, delta, usage) {
+  res.write('data: ' + JSON.stringify({ choices: [{ delta }], usage }) + '\n\n');
+}
+
+async function main() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalai-provider-electron-'));
+  const root = path.resolve(__dirname, '..');
+  const cert = path.join(dir, 'ca.pem');
+  const key = path.join(dir, 'key.pem');
+  const token = 'provider-only-electron-mock-key';
+  const localRequests = [];
+  const providerRequests = [];
+  const servers = [];
+  const held = new Map();
+  let app;
+  async function listen(server) {
+    servers.push(server);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    return server.address().port;
+  }
+
+  try {
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=LokalAI Electron Mock',
+      '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', key, '-out', cert], { stdio: 'ignore' });
+    const local = await listen(http.createServer(async (req, res) => {
+      if (req.url === '/health') return res.end('{"status":"ok"}');
+      if (req.url === '/v1/models') return res.end('{"data":[{"id":"local-mock"}]}');
+      if (req.url === '/props') return res.end('{}');
+      if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
+      const data = await body(req);
+      localRequests.push(data);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const last = data.messages.at(-1);
+      if (last.content === 'Запусти задачи') {
+        event(res, { tool_calls: ['первая', 'вторая'].map((text, index) => ({
+          index, id: 'submit-' + index,
+          function: { name: 'delegate.submit', arguments: JSON.stringify({ provider: 'deepseek', text }) },
+        })) });
+      } else if (last.role === 'tool') {
+        event(res, { content: 'Локальная модель продолжила работу' });
+      } else {
+        event(res, { content: 'Ответ локальной модели' }, { total_tokens: 10 });
+      }
+      res.end('data: [DONE]\n\n');
+    }));
+    const external = await listen(https.createServer({ cert: await fs.readFile(cert), key: await fs.readFile(key) }, async (req, res) => {
+      if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
+      if (req.headers.authorization !== 'Bearer ' + token) return res.writeHead(401).end();
+      const data = await body(req);
+      providerRequests.push(data);
+      const content = 'Ответ провайдера';
+      const usage = { total_tokens: 12 };
+      if (!data.stream) {
+        const reply = () => res.end(JSON.stringify({ choices: [{ message: { content } }], usage }));
+        const text = data.messages.at(-1).content;
+        if (text === 'первая' || text === 'вторая') {
+          held.set(text, { reply, res });
+          return;
+        }
+        return reply();
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      event(res, { reasoning_content: 'Рассуждение провайдера' });
+      event(res, { content }, usage);
+      res.end('data: [DONE]\n\n');
+    }));
+    await Promise.all(['core', 'main', 'renderer', 'telegram', 'config', 'package.json'].map((name) =>
+      fs.cp(path.join(root, name), path.join(dir, name), { recursive: true })));
+    await fs.symlink(path.join(root, 'node_modules'), path.join(dir, 'node_modules'), 'junction');
+    const configFile = path.join(dir, 'config', 'config.json');
+    const config = JSON.parse(await fs.readFile(configFile));
+    Object.assign(config.engine, { autoStart: false, mode: 'llama', modelId: 'local-mock', port: local });
+    await fs.writeFile(configFile, JSON.stringify(config));
+    await fs.mkdir(path.join(dir, 'data'));
+    await fs.writeFile(path.join(dir, 'data', 'model-network.json'), JSON.stringify({ providers: [{
+      id: 'deepseek', url: 'https://127.0.0.1:' + external + '/v1', model: 'deepseek-mock', keyEnv: 'TIMEWEB_AI_TOKEN',
+    }] }));
+    app = await _electron.launch({
+      args: [dir, '--user-data-dir=' + path.join(dir, 'profile'),
+        ...(process.env.LOKALAI_TEST_NO_SANDBOX === '1' ? ['--no-sandbox'] : [])],
+      env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, TIMEWEB_AI_TOKEN: token },
+    });
+    await app.evaluate(({ dialog }) => {
+      dialog.showMessageBox = async (window, options) => ({ response: options.title === 'Передача данных внешней модели' ? 1 : 0 });
+    });
+    const page = await app.firstWindow();
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.getByText('Чем помочь?').waitFor();
+    async function send(text) {
+      await page.locator('#input').fill(text);
+      await page.locator('#btn-send').click();
+    }
+    await send('@local первый вопрос');
+    await page.getByText('Ответ локальной модели').waitFor();
+    assert.equal(localRequests.length, 1);
+    assert.equal(localRequests[0].messages.at(-1).content, 'первый вопрос');
+    await send('@deepseek Привет');
+    await page.getByText('Ответ провайдера').waitFor();
+    await page.getByText('deepseek · deepseek-mock', { exact: true }).waitFor();
+    assert.equal(localRequests.length, 1);
+    assert.deepEqual(providerRequests[0].messages.map(({ role }) => role), ['system', 'user']);
+    assert.equal(providerRequests[0].messages.at(-1).content, 'Привет');
+    assert.equal(JSON.stringify(providerRequests).includes(token), false);
+
+    await page.getByRole('button', { name: 'Модели', exact: true }).click();
+    await page.getByRole('button', { name: 'Проверить подключение' }).click();
+    await page.getByText('Подключение работает').waitFor();
+    await page.getByText(/Запросов 2 · Токенов 24/).waitFor();
+    await page.getByLabel('Тестовый запрос', { exact: true }).fill('Текст из панели');
+    await page.getByRole('button', { name: 'Отправить тестовый запрос' }).click();
+    await page.getByText(/Запросов 3 · Токенов 36/).waitFor();
+    assert.equal(providerRequests[2].messages.at(-1).content, 'Текст из панели');
+    await page.getByRole('button', { name: 'Чаты', exact: true }).click();
+    await send('@local Запусти задачи');
+    await page.getByText('Локальная модель продолжила работу').waitFor();
+    await page.getByRole('button', { name: 'Модели', exact: true }).click();
+    const active = page.locator('#provider-tasks .provider-entry').filter({ hasText: 'Выполняется' });
+    await active.nth(1).waitFor();
+    const tools = localRequests.at(-1).messages.filter(({ role }) => role === 'tool');
+    const first = JSON.parse(tools[0].content).result.task_id;
+    const second = JSON.parse(tools[1].content).result.task_id;
+    assert.notEqual(first, second);
+    const task = (id) => page.locator('#provider-tasks .provider-entry').filter({ hasText: id });
+    // The local model already answered while both providers still have their HTTP response open.
+    assert.equal(held.size, 2);
+    assert.ok([...held.values()].every(({ res }) => !res.writableEnded));
+    held.get('первая').reply();
+    await task(first).getByText(/Готово · .*Токенов 12/).waitFor();
+    const closed = once(held.get('вторая').res, 'close');
+    await task(second).getByRole('button', { name: 'Отменить задачу' }).click();
+    await task(second).getByText(/Отменено/).waitFor();
+    await closed;
+    assert.deepEqual(errors, []);
+    console.log('PROVIDER-ELECTRON PASS');
+  } finally {
+    if (app) {
+      const child = app.process();
+      if (child.exitCode == null && child.signalCode == null) {
+        const exit = once(child, 'exit');
+        app.windows()[0]?.evaluate(() => { void window.api.invoke('app:quit'); }).catch(() => {});
+        await Promise.race([exit, delay(3000, null, { ref: false })]);
+        if (child.exitCode == null && child.signalCode == null) {
+          child.kill('SIGKILL');
+          await exit;
+        }
+      }
+    }
+    await Promise.all(servers.map((server) => {
+      server.closeAllConnections();
+      return new Promise((resolve) => server.close(resolve));
+    }));
+    await fs.rm(dir, { force: true, recursive: true });
+  }
+}
+
+main().catch((error) => { console.error(error); process.exitCode = 1; });
