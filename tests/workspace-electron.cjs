@@ -115,11 +115,18 @@ async function main() {
     await terminalPolicy.selectOption('allow');
     await page.waitForFunction(() => document.querySelector('[data-tool-policy="terminal.run"]').dataset.saved === 'allow');
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
+    await page.locator('#file-input').setInputFiles({
+      name: 'fixture.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4\nfixture'),
+    });
+    await page.getByRole('button', { name: 'Убрать fixture.pdf' }).waitFor();
     await page.locator('#input').fill('Покажи список файлов');
     await page.locator('#btn-send').click();
     await page.getByRole('heading', { name: 'Готово', exact: true }).waitFor();
     assert.equal(requests.length, 2);
     assert.equal(requests[0].stream, true);
+    const attached = requests[0].messages.at(-1).content.match(/document-[0-9a-f-]+\.pdf/)[0];
+    assert.equal(await fs.readFile(path.join(copy, 'data', 'projects', attached), 'utf8'), '%PDF-1.4\nfixture');
+    assert.ok(requests[0].tools.some((tool) => tool.function.name === 'document.read'));
     assert.ok(requests[0].tools.some((tool) => tool.function.name === 'delegate.task'));
     assert.equal(requests[1].messages.at(-1).role, 'tool');
     await page.getByText('Просматриваю песочницу.').waitFor();

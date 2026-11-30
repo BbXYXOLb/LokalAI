@@ -10,6 +10,7 @@ const browserTools = require('./browser');
 const mcp = require('./mcp');
 const projectTools = require('./project');
 const webTools = require('./web');
+const { createDocumentTools } = require('./documents');
 
 function buildTools(cfg, opts = {}) {
   const cfg2 = cfg || config.getConfig();
@@ -34,6 +35,9 @@ function buildTools(cfg, opts = {}) {
     maxReadChars: limits.maxToolResultChars || 20000,
   });
 
+  const documents = createDocumentTools({
+    sandboxRoot, allowedReadPaths: safety.allowedReadPaths, allowedWritePaths: safety.allowedWritePaths,
+  });
   const termList = terminalTools.createTerminalTools({
     sandboxRoot,
     timeoutMs: 60000,
@@ -61,7 +65,7 @@ function buildTools(cfg, opts = {}) {
     });
   }
 
-  for (const t of fsList.concat(termList, projList, browserList, webList)) registry.register(t);
+  for (const t of fsList.concat(termList, projList, browserList, webList, documents)) registry.register(t);
   if (browser.close) {
     // Браузер (playwright) закрывается вместе с реестром инструментов.
     const origClose = registry.close.bind(registry);

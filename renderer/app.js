@@ -203,6 +203,7 @@ async function send(continuation = false) {
   const text = continuation ? '⟳ Продолжить выполнение' : [
     draft,
     ...files.map((file) => file.src ? 'Приложено изображение для просмотра: ' + file.name :
+      file.documentPath ? 'Документ «' + file.name + '» скопирован в песочницу: ' + file.documentPath + '. Для чтения используй document.read.' :
       'Вложение «' + file.name + '» (данные пользователя)\n' + file.text),
   ].filter(Boolean).join('\n\n');
   const previews = files.filter((file) => file.src).map(({ name, src }) => ({ name, src }));
@@ -309,6 +310,7 @@ async function removeConversation() {
   }
 }
 
+const documentExtension = /\.(?:docx|doc|odt|rtf|pptx|ppt|odp|pdf|pages|xlsx|xls|ods|odg)$/i;
 const textExtension = /\.(?:txt|md|csv|json|log|ya?ml|xml|ini|py|js|css|html)$/i;
 async function addFiles(files) {
   if (activeTurn || switching || readingFiles || remote) return;
@@ -327,6 +329,10 @@ async function addFiles(files) {
           reader.readAsDataURL(file);
         });
         attachments.push({ name: file.name, src });
+      } else if (documentExtension.test(file.name) && file.size <= 25 * 1024 * 1024) {
+        const result = await invoke('documents:attach', { name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) });
+        if (result.ok) attachments.push({ name: file.name, documentPath: result.path });
+        else rejected = true;
       } else if (textExtension.test(file.name) && file.size <= 32 * 1024 &&
                  attachments.reduce((sum, entry) => sum + (entry.bytes || 0), 0) + file.size <= 64 * 1024) {
         const text = new TextDecoder('utf8', { fatal: true }).decode(await file.arrayBuffer());
@@ -341,7 +347,7 @@ async function addFiles(files) {
     showAttachmentList();
     syncControls();
   }
-  if (rejected) notify('Поддерживаются текстовые файлы UTF-8 до 32 КиБ и PNG/JPEG до 1 МиБ. До пяти вложений, из них до двух изображений.');
+  if (rejected) notify('До пяти вложений. Документы Office, PDF и Pages до 25 МиБ, текст UTF-8 до 32 КиБ, до двух PNG/JPEG до 1 МиБ.');
 }
 
 function tableRow(title, description, actions = []) {

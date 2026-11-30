@@ -16,6 +16,8 @@ const db = require('../core/db');
 const compress = require('../core/compress');
 const loopguard = require('../core/loop-guard');
 const toolsIndex = require('../core/tools/index');
+const { inputFormats, maxInput } = require('../core/tools/documents');
+const { randomUUID } = require('node:crypto');
 const agentMod = require('../core/agent');
 const errorlog = require('../core/error-log');
 const telegramGate = require('../telegram/gate');
@@ -450,6 +452,26 @@ function emergencyStop() {
 function registerIpc() {
   require('../telegram/ipc').register(ipcMain);
   workspace.register(ipcMain);
+  ipcMain.handle('documents:attach', async (evt, payload) => {
+    if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame ||
+        currentAbort || remoteConversation(currentConvId)) return { ok: false, error: 'Вложения недоступны в текущем диалоге' };
+    const { name, bytes } = payload || {};
+    if (typeof name !== 'string' || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > maxInput) {
+      return { ok: false, error: 'Требуется файл до 25 МиБ' };
+    }
+    const format = path.extname(name).slice(1).toLowerCase();
+    if (!inputFormats.has(format)) return { ok: false, error: 'Формат не поддерживается' };
+    const cfg = config.getConfig();
+    const base = config.resolvePath(cfg.safety?.sandboxRoot || cfg.paths?.projectsDir || 'data/projects');
+    const filename = 'document-' + randomUUID() + '.' + format;
+    try {
+      await fs.promises.mkdir(base, { recursive: true });
+      await fs.promises.writeFile(path.join(base, filename), bytes, { flag: 'wx' });
+      return { ok: true, path: filename };
+    } catch {
+      return { ok: false, error: 'Не удалось сохранить копию документа' };
+    }
+  });
   ipcMain.handle('browser:settings', (evt) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
     return { ok: true, settings: browserSettings };
