@@ -19,6 +19,7 @@ const INVOKE_CHANNELS = [
   'workspace:logs',
   'workspace:link',
   'engine:status',
+  'engine:model',
   'engine:start',
   'engine:stop',
   'chat:send',

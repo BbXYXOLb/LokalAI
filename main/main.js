@@ -641,6 +641,24 @@ function registerIpc() {
     };
   });
 
+  ipcMain.handle('engine:model', async (evt, name) => {
+    if (!fromMainFrame(evt) || currentAbort || typeof name !== 'string') return { ok: false, error: 'Модель сейчас нельзя переключить' };
+    const status = await engine.status();
+    if (status.mode !== 'ollama' || !status.models.includes(name) || currentAbort) {
+      return { ok: false, error: 'Выберите модель, уже скачанную в Ollama' };
+    }
+    const settings = config.getConfig().engine;
+    const previous = settings.modelId;
+    try {
+      settings.modelId = name;
+      config.saveConfig();
+      return { ok: true };
+    } catch {
+      settings.modelId = previous;
+      return { ok: false, error: 'Не удалось сохранить модель' };
+    }
+  });
+
   ipcMain.handle('engine:start', async () => {
     try {
       await sup.desiredOn();

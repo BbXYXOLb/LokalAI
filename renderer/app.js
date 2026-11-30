@@ -436,6 +436,7 @@ const loaders = {
   async settings() {
     const [result, remoteResult] = await Promise.all([invoke('browser:settings'), invoke('remote:settings')]);
     if (remoteResult.ok) showRemoteSettings(remoteResult);
+    await loadOllamaModels();
     if (!result.ok) throw new Error();
     $('#browser-mode').value = result.settings.mode;
     $('#browser-channel').value = result.settings.channel;
@@ -703,6 +704,26 @@ $('#agent-limits').onchange = () => run(async () => {
   const result = await invoke('agent:limits', { maxAgentSteps: Number($('#agent-limits').value) });
   if (!result.ok) await loaders.agents();
 });
+async function loadOllamaModels() {
+  const { engine } = await invoke('engine:status');
+  $('#ollama-model-label').hidden = engine?.mode !== 'ollama';
+  if (engine?.mode !== 'ollama') return;
+  const select = $('#ollama-model');
+  select.replaceChildren(new Option('Выберите скачанную модель', '', false, !engine.model),
+    ...engine.models.map((model) => new Option(model, model, false, model === engine.model)));
+  select.disabled = !engine.models.length;
+  if (!engine.models.length && engine.running) {
+    $('#engine-note').textContent = 'Скачайте модель: docker exec -e OLLAMA_HOST=127.0.0.1:11434 lokalai-ollama ollama pull qwen2.5:3b';
+  }
+}
+$('#ollama-model').onchange = () => run(async () => {
+  const name = $('#ollama-model').value;
+  if (!name) return loadOllamaModels();
+  const result = await invoke('engine:model', name);
+  $('#engine-note').textContent = result.ok ? 'Модель выбрана' : result.error;
+  if (!result.ok) await loadOllamaModels();
+});
+
 for (const [id, channel, statusText, done] of [
   ['#btn-load', 'engine:start', 'Запуск модели…', 'Запуск запрошен'],
   ['#btn-unload', 'engine:stop', 'Выгрузка модели…', 'Выгрузка запрошена'],
@@ -714,6 +735,7 @@ for (const [id, channel, statusText, done] of [
     try {
       const result = await invoke(channel);
       $('#engine-note').textContent = result.ok ? done : 'Ошибка управления моделью. См. Журналы.';
+      await loadOllamaModels();
     } finally {
       buttons.forEach((button) => { button.disabled = false; });
     }

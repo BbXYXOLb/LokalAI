@@ -9,6 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const config = require('./config');
 const net = require('./net');
+const ollama = require('./ollama');
 
 function eng() { return config.getConfig().engine; }
 function root() { return config.ROOT; }
@@ -25,7 +26,7 @@ function writeState(st) {
     fs.writeFileSync(stateFile(), JSON.stringify(st, null, 2));
   } catch (e) { console.error('engine: writeState:', e); }
 }
-function currentMode() { return readState().mode || 'wsl'; }
+function currentMode() { return ollama.enabled(eng()) ? 'ollama' : readState().mode || 'wsl'; }
 function setMode(mode) {
   const st = readState();
   st.mode = mode;
@@ -89,7 +90,7 @@ function wslShell(command, { timeoutMs = 120000 } = {}) {
 function apiHostPort() {
   const e = eng();
   const st = readState();
-  if (st.mode === 'local' && st.port) return { host: st.host || '127.0.0.1', port: st.port };
+  if (!ollama.enabled(e) && st.mode === 'local' && st.port) return { host: st.host || '127.0.0.1', port: st.port };
   return { host: e.host, port: e.port };
 }
 function apiBase() {
@@ -99,6 +100,7 @@ function apiBase() {
 
 async function health() {
   try {
+    if (ollama.enabled(eng())) { await ollama.tags(eng()); return true; }
     const r = await net.httpJson('GET', `${apiBase()}/health`, { timeoutMs: 4000 });
     return !!(r.data && r.data.status === 'ok');
   } catch (e) { return false; }
@@ -107,6 +109,12 @@ async function health() {
 async function status() {
   const { host, port } = apiHostPort();
   const e = eng();
+  if (ollama.enabled(e)) {
+    const models = await ollama.tags(e).catch(() => null);
+    const model = models?.includes(e.modelId) ? e.modelId : null;
+    return { running: models !== null, modelLoaded: !!model, ok: !!model, model, models: models || [],
+      ctx: e.contextSize || null, host, port, pid: null, mode: 'ollama' };
+  }
   const running = await health();
   let model = null;
   let ctx = null;
@@ -247,11 +255,25 @@ async function stopWsl() {
 
 // ---------- единый интерфейс ----------
 async function start(opts = {}) {
+  if (currentMode() === 'ollama') {
+    await ollama.docker(eng(), 'start');
+    const deadline = Date.now() + 45000;
+    do {
+      const result = await status();
+      if (result.running) return { started: true, status: result };
+      await sleep(1000);
+    } while (Date.now() < deadline);
+    throw new Error('Контейнер запущен, но Ollama не ответила');
+  }
   if (currentMode() === 'local') return startLocal(opts);
   return startWsl(opts);
 }
 
 async function stop() {
+  if (currentMode() === 'ollama') {
+    await ollama.docker(eng(), 'stop');
+    return { stopped: true, status: await status() };
+  }
   if (currentMode() === 'local') return stopLocal();
   return stopWsl();
 }

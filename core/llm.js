@@ -5,6 +5,7 @@ const https = require('https');
 const { createHash } = require('node:crypto');
 const config = require('./config');
 const net = require('./net');
+const ollama = require('./ollama');
 
 function eng() {
   return config.getConfig().engine;
@@ -15,11 +16,12 @@ function base() {
 }
 function authHeaders() {
   const e = eng();
-  return { Authorization: `Bearer ${e.apiKey}` };
+  return e.apiKey ? { Authorization: `Bearer ${e.apiKey}` } : {};
 }
 
 async function health() {
   try {
+    if (ollama.enabled(eng())) return (await ollama.tags(eng())).includes(eng().modelId);
     const r = await net.httpJson('GET', `${base()}/health`, { timeoutMs: 4000 });
     return !!(r.data && r.data.status === 'ok');
   } catch (e) {
@@ -63,9 +65,10 @@ function normalizeToolCalls(raw) {
 // Hosted providers typically restrict function names to alphanumerics, '_' and '-'.
 function completionRequest(messages, opts, stream) {
   const target = opts.provider;
+  const useOllama = !target && ollama.enabled(eng());
   const original = new Map();
   function encode(name) {
-    if (!target) return name;
+    if (!target && !useOllama) return name;
     const wire = 'tool_' + createHash('sha256').update(name).digest('hex').slice(0, 32);
     original.set(wire, name);
     return wire;
@@ -75,14 +78,15 @@ function completionRequest(messages, opts, stream) {
   }
   const body = {
     model: target?.model || opts.model || eng().modelId,
-    messages: target ? messages.map((m) => Array.isArray(m.tool_calls)
+    messages: target || useOllama ? messages.map((m) => Array.isArray(m.tool_calls)
       ? { ...m, tool_calls: m.tool_calls.map(encodeTool) } : m) : messages,
     stream,
   };
   if (opts.temperature != null) body.temperature = opts.temperature;
   if (opts.maxTokens != null) body.max_tokens = opts.maxTokens;
   if (opts.stop) body.stop = opts.stop;
-  if (opts.tools) body.tools = target ? opts.tools.map(encodeTool) : opts.tools;
+  if (opts.tools) body.tools = target || useOllama ? opts.tools.map(encodeTool) : opts.tools;
+  if (useOllama && !body.model) throw new Error('Выберите загруженную модель Ollama в настройках');
   if (target && new URL(target.url).hostname === 'api.deepseek.com') body.thinking = { type: 'disabled' };
   return {
     body, originalName: (name) => original.get(name) || name,
@@ -186,9 +190,9 @@ async function chatComplete(messages, opts = {}) {
 function chatStream(messages, opts = {}) {
   return new Promise((resolve, reject) => {
     const { body, originalName, transport, url, headers } = completionRequest(messages, opts, true);
-    if (!opts.provider && opts.thinking != null) body.thinking = opts.thinking;
+    if (!opts.provider && !ollama.enabled(eng()) && opts.thinking != null) body.thinking = opts.thinking;
     body.stream_options = { include_usage: true };
-    if (!opts.provider && opts.onWorkspaceMetrics) body.timings_per_token = true;
+    if (!opts.provider && !ollama.enabled(eng()) && opts.onWorkspaceMetrics) body.timings_per_token = true;
     const payload = JSON.stringify(body);
 
     // Один и только один исход (resolve/reject) — защита от двойного

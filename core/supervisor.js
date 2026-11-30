@@ -89,7 +89,7 @@ async function tick() {
   const desired = st.desired || 'off';
 
   if (desired === 'on') {
-    if (es.running && es.modelLoaded) {
+    if (es.running && (es.modelLoaded || es.mode === 'ollama')) {
       if (!st.lastReady) {
         st.lastReady = Date.now();
         writeState(st);
@@ -108,7 +108,7 @@ async function tick() {
     try {
       const r = await engine.start({ force: true });
       const s = r && r.status;
-      const ready = !!(s && s.running && s.modelLoaded);
+      const ready = !!(s && s.running && (s.modelLoaded || s.mode === 'ollama'));
       st.lastReady = ready ? Date.now() : null;
       st.lastError = ready ? null : s ? 'статус после start: ' + JSON.stringify(s) : 'нет статуса';
     } catch (e) {
@@ -117,7 +117,7 @@ async function tick() {
     st.starting = false;
     writeState(st);
     logEvent(st.lastError ? 'start-failed' : 'started', st.lastError ? { error: st.lastError } : {});
-  } else if (desired === 'off' && st.managed && es.running && es.modelLoaded) {
+  } else if (desired === 'off' && st.managed && es.running && (es.modelLoaded || es.mode === 'ollama')) {
     st.starting = true;
     writeState(st);
     logEvent('stop');

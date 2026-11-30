@@ -9,13 +9,16 @@ const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { families, filters, inputFormats, outputFormats, familyOf, makeFlat, parseFlat, extractText, replaceText } = require('./document-formats');
 
+const config = require('../config');
 const exec = promisify(execFile);
 const maxInput = 25 * 1024 * 1024;
 const maxFlat = 40 * 1024 * 1024;
 const formatOf = (file) => path.extname(file).slice(1).toLowerCase();
 
 async function executable(name) {
-  if (name === 'soffice' && process.platform === 'win32' && !process.env.LOKALAI_SOFFICE) {
+  const override = process.env['LOKALAI_' + name.toUpperCase()] || config.getConfig().documents?.[name];
+  if (override) return override;
+  if (name === 'soffice' && process.platform === 'win32') {
     for (const root of [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean)) {
       const candidate = path.join(root, 'LibreOffice', 'program', 'soffice.com');
       try {
@@ -24,7 +27,7 @@ async function executable(name) {
       } catch { /* try the next standard installation directory */ }
     }
   }
-  return process.env['LOKALAI_' + name.toUpperCase()] || (name === 'python' && process.platform !== 'win32' ? 'python3' : name);
+  return (name === 'python' && process.platform !== 'win32' ? 'python3' : name);
 }
 
 async function command(name, args, timeout = 45000) {
@@ -174,7 +177,9 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
         image = path.join(dir, 'ocr.' + format);
         await fs.copyFile(source, image);
       }
-      const text = await command('tesseract', [image, 'stdout', '-l', lang]);
+      const tessdata = config.getConfig().documents?.tessdataDir;
+      const languageFiles = tessdata ? ['--tessdata-dir', config.resolvePath(tessdata)] : [];
+      const text = await command('tesseract', [image, 'stdout', ...languageFiles, '-l', lang]);
       return { page, content: text.slice(0, 20000), truncated: text.length > 20000 };
     })),
     tool('convert', 'Экспортировать документ, таблицу или презентацию в совместимый формат или PDF. Pages импортируется в форматы Writer. Исходник сохраняется.', {
