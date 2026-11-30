@@ -46,7 +46,7 @@ function bigMsgs(n) {
   // ломает Jinja-шаблон llama.cpp: «System message must be at the beginning»).
   ok(r.messages[0].role === 'system' && r.messages[0].content.indexOf('Ты помощник') >= 0 && r.messages[0].content.indexOf('СВОДКА') >= 0, 'ведущий system сохранён со сводкой');
   ok(r.messages.filter((m) => m.role === 'system').length === 1, 'ровно одно system-сообщение');
-  ok(r.messages.length === 1 + 4, 'system (со сводкой) + последние 4 сообщения');
+  ok(r.messages.length === 1 + 1 + 4, 'system (со сводкой) + исходный user + последние 4');
   ok(r.messages[r.messages.length - 1].content.indexOf('20') >= 0, 'последнее сообщение сохранено');
   ok(r.after < r.before, 'размер уменьшился: ' + r.before + ' -> ' + r.after);
   ok(r.summary && r.summary.indexOf('СВОДКА') >= 0, 'сводка возвращена');
@@ -78,7 +78,7 @@ function bigMsgs(n) {
   // 5) без summarizer — жёсткое урезание (без ошибок)
   const r3 = await compress.prepareMessages(big, 500, { keepRecent: 4, summarizer: null });
   ok(r3.did === true, 'fallback сработал');
-  ok(r3.messages.length === 1 + 4, 'head + последние 4');
+  ok(r3.messages.length === 1 + 1 + 4, 'head + исходный user + последние 4');
   ok(r3.messages.every((m) => m.content !== 'СВОДКА: обсуждали 16 сообщений.'), 'без сводки при её отсутствии');
 
   // 6) summarizer упал — тоже fallback
@@ -88,15 +88,55 @@ function bigMsgs(n) {
       throw new Error('LLM down');
     },
   });
-  ok(r4.did === true && r4.messages.length === 1 + 4, 'ошибка summarizer -> hardTrim');
+  ok(r4.did === true && r4.messages.length === 1 + 1 + 4, 'ошибка summarizer -> hardTrim');
 
-  // 7) planSplit: только system в начале
+  // 7) planSplit: только system в начале; первое user-сообщение защищено
+  //     (leadUser) и в сжимаемую зону не попадает.
   const p = compress.planSplit([{ role: 'system', content: 's' }, ...bigMsgs(10)], 4);
-  ok(p.head.length === 1 && p.compress.length === 6 && p.keep.length === 4, 'planSplit корректен');
+  ok(p.head.length === 1 && p.leadUser.length === 1 && p.leadUser[0].role === 'user' && p.compress.length === 5 && p.keep.length === 4, 'planSplit корректен (leadUser защищён)');
 
   // 8) buildSummaryPrompt
   const prompt = compress.buildSummaryPrompt([{ role: 'user', content: 'вопрос' }, { role: 'assistant', content: 'ответ' }], null);
   ok(prompt.indexOf('Пользователь: вопрос') >= 0 && prompt.indexOf('Ассистент: ответ') >= 0, 'промпт содержит диалог');
+
+  // 9) РЕГРЕССИЯ (Jinja «No user query found in messages.»): форма агентной
+  //    истории в момент сжатия: [system, user (исходный запрос),
+  //    assistant(tool_calls), tool, …]. Единственное user-сообщение НЕ
+  //    должно удаляться сжатием: шаблон модели (Qwen3) требует минимум
+  //    одного user в запросе, иначе llama.cpp отвечает HTTP 500.
+  const agentLike = [
+    { role: 'system', content: 'Ты агент' },
+    { role: 'user', content: 'исходный запрос' },
+  ];
+  for (let i = 1; i <= 9; i++) {
+    agentLike.push({ role: 'assistant', content: '', tool_calls: [{ id: 'c' + i, type: 'function', function: { name: 't', arguments: '{}' } }] });
+    agentLike.push({ role: 'tool', tool_call_id: 'c' + i, content: 'результат '.repeat(200) });
+  }
+  const r5 = await compress.prepareMessages(agentLike, 100, {
+    keepRecent: 2,
+    summarizer: async () => 'СВОДКА',
+  });
+  ok(r5.did === true, 'agent-like: сжатие выполнено');
+  ok(r5.messages.some((m) => m && m.role === 'user'), 'agent-like: user-сообщение сохранилось (Jinja)');
+  ok(r5.messages.some((m) => m && m.role === 'user' && m.content === 'исходный запрос'), 'agent-like: исходный запрос сохранён');
+  ok(r5.messages[0] && r5.messages[0].role === 'system' && r5.messages[1] && r5.messages[1].role === 'user', 'agent-like: system, затем user');
+
+  // 9b) keep-окно накрывает ВСЕ сообщения после исходного запроса:
+  //    суммаризировать нечего → список не меняется и summarizer не
+  //    вызывается (защитённое user-сообщение не «сжимается» в пустоту).
+  let summCalls = 0;
+  const r6 = await compress.prepareMessages(
+    [
+      { role: 'system', content: 's' },
+      { role: 'user', content: 'запрос' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 't', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: 'x'.repeat(2000) },
+    ],
+    100,
+    { keepRecent: 2, summarizer: async () => { summCalls++; return 'СВОДКА'; } }
+  );
+  ok(r6.did === false && r6.messages.length === 4, 'keep-окно всё: список без изменений');
+  ok(summCalls === 0, 'keep-окно всё: summarizer не вызывался');
 
   console.log(`compress-mock: PASS (${pass} проверок)`);
   process.exit(0);

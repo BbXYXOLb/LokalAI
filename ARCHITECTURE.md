@@ -89,6 +89,16 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
 - Агентный путь (`core/agent.js`) аналогично сливает ведущие `system`-сообщения
   переданной history (после сжатия там идёт system со сводкой) в своё ведущее
   system-сообщение — на сервер уходит ровно одно `system` на позиции 0.
+- **Инвариант user-запроса:** любой запрос к модели обязан содержать хотя бы
+  одно user-сообщение (шаблон Jinja Qwen3 требует `{{% set user_message %}}`;
+  иначе «No user query found in messages»). Изначальный user-запрос может быть
+  ЕДИНСТВЕННЫМ user-сообщением в истории (агентный цикл: все остальные
+  сообщения — assistant/tool), поэтому `planSplit` выносит первое user-сообщение
+  после head в отдельный сегмент `leadUser`, который НЕ попадает ни в сжатие,
+  ни в hardTrim. `applySummary` сохраняет `leadUser`; `prepareMessages`
+  возвращает исходный список, если сжимать нечего. Итоговый порядок:
+  head/сводка (system, позиция 0) → исходный user → последние `keepRecent`.
+  Regression-тесты: `tests/compress-mock.js` (9, 9b), `tests/agent-mock.js` (15).
 
 ## 5. Агентный цикл (core/agent.js)
 - plan → tool call → observe → повтор, до выполнения или лимита.

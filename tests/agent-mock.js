@@ -402,6 +402,65 @@ async function main() {
       }
     }
   }
+
+  // 15) РЕГРЕССИЯ (Jinja «No user query found in messages.», data/errors.log,
+  //     11-й шаг): длинная агентная задача + сжатие внутри цикла. Единственное
+  //     user-сообщение в истории — исходный запрос; keep-окно (последние
+  //     assistant/tool-блоки) не должно вытеснить его из запроса к модели.
+  //     Фейковый LLM эмулирует Jinja-шаблон модели: нет user в messages →
+  //     бросает то же исключение, что и llama.cpp (HTTP 500).
+  {
+    const { reg } = makeTools();
+    let bigN = 0;
+    // Результат каждый раз РАЗНЫЙ (прогресс) — loop-guard не останавливает;
+    // объёмный вывод вынуждает сжатие срабатывать на каждом шаге.
+    reg.register({
+      name: 'big2',
+      description: 'big2',
+      inputSchema: { type: 'object', properties: {} },
+      run: async () => ({ step: ++bigN, data: 'x'.repeat(30000) }),
+    });
+    const script = [];
+    for (let i = 1; i <= 10; i++) script.push({ toolCalls: [tc('c' + i, 'big2', {})] });
+    script.push({ content: 'готово: длинная задача' });
+    const jinjaLlm = {
+      calls: [],
+      chatComplete: async (messages) => {
+        jinjaLlm.calls.push({ messages: messages.slice() });
+        if (!messages.some((m) => m && m.role === 'user')) {
+          throw new Error('HTTP 500: Jinja Exception: No user query found in messages.');
+        }
+        const step = jinjaLlm.calls.length <= script.length ? script[jinjaLlm.calls.length - 1] : { content: 'скрипт закончился' };
+        return {
+          content: step.content || '',
+          reasoning: '',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          toolCalls: step.toolCalls || null,
+        };
+      },
+    };
+    const agent = createAgent({
+      llm: jinjaLlm,
+      tools: reg,
+      limits: { maxAgentSteps: 20 },
+      compression: { budgetTokens: 100, summarizer: async () => 'СВОДКА' },
+    });
+    const r = await agent.run({ prompt: 'длинная задача с инструментами' });
+    assert.ok(r.ok, 'jinja-reg: ok (reason=' + r.reason + ')');
+    assert.strictEqual(r.reason, 'done', 'jinja-reg: reason done');
+    assert.strictEqual(r.llmCalls, 11, 'jinja-reg: 11 вызовов LLM (10 tool-раундов + финал)');
+    assert.ok(r.compression && r.compression.did === true, 'jinja-reg: сжатие выполнялось');
+    // Jinja-инвариант: в КАЖДОМ запросе к модели есть user-сообщение.
+    for (let i = 0; i < jinjaLlm.calls.length; i++) {
+      assert.ok(jinjaLlm.calls[i].messages.some((m) => m && m.role === 'user'), 'jinja-reg: user есть в запросе #' + (i + 1));
+    }
+    // Исходный пользовательский запрос сохранён в финальном запросе.
+    const lastMsgs = jinjaLlm.calls[jinjaLlm.calls.length - 1].messages;
+    assert.ok(lastMsgs.some((m) => m && m.role === 'user' && m.content === 'длинная задача с инструментами'), 'jinja-reg: исходный запрос сохранён');
+    assert.strictEqual(lastMsgs[0].role, 'system', 'jinja-reg: system первым');
+    assert.strictEqual(lastMsgs[1].role, 'user', 'jinja-reg: user сразу после system');
+    console.log('ok   - agent: сжатие не теряет user-запрос (Jinja regression)');
+  }
 }
 
 main().then(

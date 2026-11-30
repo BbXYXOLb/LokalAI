@@ -9,6 +9,16 @@
 //   3) если summarizer недоступен/ошибся — жёсткое урезание:
 //      удаляем старые сообщения, последние keepRecent сохраняем.
 //
+// Инвариант Jinja (Qwen3-шаблон модели): в запросе к модели ДОЛЖНО быть
+// минимум одно user-сообщение, иначе llama.cpp отвечает HTTP 500
+// «No user query found in messages». В агентном цикле ЕДИНСТВЕННОЕ user
+// сообщение — исходный запрос (остальное assistant/tool), а keep-окно
+// состоит из последних tool-блоков. Если бы исходный запрос попадал в
+// сжимаемую среднюю зону, он бы исчезал. Поэтому ПЕРВОЕ user-сообщение
+// сразу после ведущих system (leadUser) НИКОГДА не сжимается — как head
+// и keep. Если при этом суммаризировать нечего (compress пуст) — список
+// не меняется и summarizer не вызывается.
+//
 // Чистые функции + UMD: тестируется в Node без Electron.
 
 // ~3 символа на токен для смешанного ru/en текста (с запасом).
@@ -35,9 +45,12 @@ function isSystem(m) {
   return m && m.role === 'system';
 }
 
-// Разбивает messages на [head, compress, keep].
-// head — ведущие system-сообщения (не сжимаются), keep — последние
-// keepRecent сообщений (не сжимаются), compress — всё среднее.
+// Разбивает messages на [head, leadUser, compress, keep].
+// head — ведущие system-сообщения (не сжимаются), leadUser — ПЕРВОЕ
+// user-сообщение сразу после head (не сжимается: это исходный запрос,
+// без него Jinja-шаблон модели бросит «No user query found in messages»),
+// keep — последние keepRecent сообщений (не сжимаются), compress —
+// всё среднее.
 function planSplit(messages, keepRecent) {
   const keep = keepRecent || 6;
   const head = [];
@@ -47,10 +60,12 @@ function planSplit(messages, keepRecent) {
     i++;
   }
   const rest = messages.slice(i);
-  if (rest.length <= keep) {
-    return { head, compress: [], keep: rest };
+  const leadUser = rest.length > 0 && rest[0] && rest[0].role === 'user' ? [rest[0]] : [];
+  const body = leadUser.length > 0 ? rest.slice(1) : rest;
+  if (body.length <= keep) {
+    return { head, leadUser, compress: [], keep: body };
   }
-  return { head, compress: rest.slice(0, rest.length - keep), keep: rest.slice(rest.length - keep) };
+  return { head, leadUser, compress: body.slice(0, body.length - keep), keep: body.slice(body.length - keep) };
 }
 
 // Нужно ли сжимать?
@@ -77,12 +92,14 @@ function buildSummaryPrompt(oldMessages, existingSummary) {
   );
 }
 
-// Применяет сводку: head (ведущие system) + сводка + keep.
+// Применяет сводку: head (ведущие system) + сводка + leadUser + keep.
 // Сводка прибивается К ПОСЛЕДНЕМУ head-сообщению — отдельное system-сообщение
 // после начала диалога ломает Jinja-шаблон модели (llama.cpp:
 // «System message must be at the beginning», HTTP 500).
 // Если head пуст — сводка идёт первым system-сообщением.
-function applySummary(summary, keep, head) {
+// leadUser (первое user-сообщение) остаётся между head и keep — без
+// него Jinja-шаблон модели бросит «No user query found in messages».
+function applySummary(summary, keep, head, leadUser) {
   const out = [];
   const summaryText = 'Сводка предыдущей части разговора:\n' + summary;
   const h = head || [];
@@ -93,6 +110,7 @@ function applySummary(summary, keep, head) {
   } else if (summary) {
     out.push({ role: 'system', content: summaryText });
   }
+  for (const m of leadUser || []) out.push({ ...m, content: m.content });
   // Справа — последние keepRecent; сохраняем ВСЕ поля сообщения (у агента в
   // keep-части могут быть assistant tool_calls и tool-сообщения —
   // tool_calls/tool_call_id не должны теряться, иначе llama.cpp не свяжет
@@ -101,10 +119,11 @@ function applySummary(summary, keep, head) {
   return out;
 }
 
-// Жёсткое урезание (fallback без summarizer): head + последние keepRecent.
+// Жёсткое урезание (fallback без summarizer): head + leadUser + последние
+// keepRecent.
 function hardTrim(messages, keepRecent) {
   const p = planSplit(messages, keepRecent);
-  return p.head.concat(p.keep);
+  return p.head.concat(p.leadUser || [], p.keep);
 }
 
 // Главный async-вход: возвращает { messages, did, summary, before, after }.
@@ -119,7 +138,13 @@ async function prepareMessages(messages, budgetTokens, opts) {
     return { messages, did: false, summary: existingSummary, before, after: before };
   }
   const plan = planSplit(messages, keepRecent);
-  const oldPart = plan.head.concat(plan.compress);
+  // Суммаризировать нечего: keep-окно накрывает всё, что не защищено
+  // (head + leadUser), а user-запрос трогать нельзя — список не меняем и
+  // summarizer не вызываем.
+  if (plan.compress.length === 0) {
+    return { messages, did: false, summary: existingSummary, before, after: before };
+  }
+  const oldPart = plan.head.concat(plan.leadUser || [], plan.compress);
   let summary = existingSummary || '';
   let usedSummary = false;
   if (summarizer && oldPart.length > 0) {
@@ -132,7 +157,7 @@ async function prepareMessages(messages, budgetTokens, opts) {
   }
   let out;
   if (usedSummary) {
-    out = applySummary(summary, plan.keep, plan.head);
+    out = applySummary(summary, plan.keep, plan.head, plan.leadUser);
   } else {
     out = hardTrim(messages, keepRecent);
   }

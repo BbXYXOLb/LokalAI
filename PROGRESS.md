@@ -94,7 +94,10 @@
 - [x] `core/compress.js` — сжатие контекста: оценка токенов
       (~3 символа = 1 токен), суммаризация старых сообщений основной
       моделью (summarizer injectable), fallback hardTrim (head + последние
-      keepRecent), `planSplit` и промт суммаризации.
+      keepRecent), `planSplit` и промт суммаризации. Инвариант: исходное
+      user-сообщение защищено (`leadUser`) и не сжимается — иначе в истории
+      агентного цикла, где user-запрос единственный, запрос к модели терял
+      user-сообщение (Qwen3/Jinja: «No user query found in messages»).
 - [x] `core/loop-guard.js` — защита агентного цикла: sha1-хэш действия
       (порядок ключей аргументов не влияет), лимит повторов одного
       действия (жёсткий), сигнал «повторный результат» (мягкий), maxLoops,
@@ -112,7 +115,8 @@
       удаление), `window.send()` ждёт полного завершения хода (используется
       headless-проверкой), CSP `default-src/style-src/script-src 'self'`.
 - [x] Тесты (mock, реальный сервер не трогают): `tests/chat-turn-mock.js`
-      (29 проверок), `tests/compress-mock.js` (20), `tests/db-mock.js` (28,
+      (29 проверок), `tests/compress-mock.js` (30, включая инвариант
+      user-запроса для Jinja), `tests/db-mock.js` (28,
       включая переживание перезапуска и миграцию старых БД),
       `tests/loop-guard-mock.js` (17). RUN-ALL PASS (6 тестов).
 - [x] Headless UI-проверка (нужен движок с загруженной моделью):
@@ -183,9 +187,10 @@
 - [x] `renderer/app.js` — обработчик `chat:step` (строка состояния:
       «Инструмент N: имя…»), `metaFor` показывает число вызовов
       инструментов в итоговой строке (плюрализация).
-- [x] Тесты: `tests/agent-mock.js` (11 сценариев: happy path, history,
+- [x] Тесты: `tests/agent-mock.js` (15 сценариев: happy path, history,
       ошибки инструментов/LLM, truncation, loop-guard hard/soft,
-      maxAgentSteps, abort до/посреди), `tests/tools-mock.js`
+      maxAgentSteps, abort до/посреди, сжатие внутри цикла — hardTrim
+      fallback и сохранение user-запроса для Jinja), `tests/tools-mock.js`
       (registry + fs/terminal/browser/project, фейковый браузер-адаптер),
       `tests/mcp-mock.js` (stdio-сервер-заглушка, http, addMcpTools).
       **RUN-ALL PASS (9 тестов)**.
