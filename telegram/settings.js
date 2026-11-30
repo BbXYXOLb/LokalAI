@@ -1,15 +1,14 @@
 'use strict';
 const fs = require('node:fs'), path = require('node:path'), { spawn, spawnSync } = require('node:child_process'), { randomUUID } = require('node:crypto');
 const dir = path.join(require('../core/config').ROOT, 'data', 'telegram');
+const { policy } = require('./performance');
 const secretDir = () => { if (process.platform !== 'win32' || !process.env.LOCALAPPDATA)
     throw Error('Требуется Windows и LOCALAPPDATA'); return path.join(process.env.LOCALAPPDATA, 'LokalAI-Telegram'); };
 function read() { try {
     const c = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
-    return { enabled: c.enabled === true, owner: /^[1-9]\d{0,15}$/.test(c.owner) && Number.isSafeInteger(Number(c.owner)) ? c.owner : '', steps: Number.isInteger(c.steps) && c.steps >= 1 && c.steps <= 12 ? c.steps : 8, tools: c.tools === true, revision: String(c.revision || ''), notBefore: Number(c.notBefore) || 0 };
-}
-catch {
-    return { enabled: false, owner: '', steps: 8, tools: true, revision: '' };
-} }
+    const p = policy({...c, steps: c.permissions === undefined && c.steps === 8 ? 30 : c.steps});
+    return { enabled: c.enabled === true, owner: typeof c.owner === 'string' && /^[1-9]\d{0,15}$/.test(c.owner) && Number.isSafeInteger(Number(c.owner)) ? c.owner : '', ...p, tools:p.permissions.stats, revision:String(c.revision||''), notBefore:Number(c.notBefore)||0 };
+} catch { const p=policy({tools:true}); return {enabled:false,owner:'',...p,tools:true,revision:'',notBefore:0}; } }
 function atomic(file, data) { fs.mkdirSync(path.dirname(file), { recursive: true }); const temp = file + '.' + randomUUID(); try {
     fs.writeFileSync(temp, data, { flag: 'wx', mode: 0o600 });
     fs.renameSync(temp, file);

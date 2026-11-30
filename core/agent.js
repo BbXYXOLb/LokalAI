@@ -95,9 +95,16 @@ function createAgent(opts = {}) {
     const n = messages.length;
     for (let b = n - 1; b >= 2; b--) {
       const prev = messages[b - 1];
-      if (!prev || !Array.isArray(prev.tool_calls)) return b;
+      if (messages[b]?.role !== 'tool' && (!prev || !Array.isArray(prev.tool_calls))) return b;
     }
-    return n;
+    return 1; // no safe split: do not break a tool-call batch
+  }
+
+  function logAgentError(tag, error, ctx) {
+    if (!opts.redactErrors) return errorlog.logError(tag, error, ctx);
+    const safe = new Error('Ошибка удалённого агентного хода');
+    safe.stack = safe.name + ': ' + safe.message + '\n' + String(error?.stack || '').split('\n').filter(x => /^\s+at /.test(x)).slice(0,20).join('\n');
+    return errorlog.logError(tag, safe, ctx);
   }
 
   function sendStep(info) {
@@ -200,6 +207,8 @@ function createAgent(opts = {}) {
           }
         }
       }
+      // Optional durable checkpoint for alternate interfaces (complete protocol messages only).
+      if (opts.onCheckpoint) opts.onCheckpoint(messages);
       llmCalls++;
       let res;
       try {
@@ -213,7 +222,7 @@ function createAgent(opts = {}) {
         steps.push(info);
         sendStep(info);
         try {
-          errorlog.logError('agent-llm', e, { step: llmCalls });
+          logAgentError('agent-llm', e, { step: llmCalls });
         } catch (e2) {
           /* журнал не должен ронять цикл */
         }
@@ -253,7 +262,7 @@ function createAgent(opts = {}) {
         // Браузерные задачи требуют длинных сессий: при первом вызове
         // browser.* лимит шагов автоматически повышается до 100
         // (никогда не понижается — пользовательский лимит 150/200 сохранён).
-        if (name.indexOf('browser.') === 0 && maxAgentSteps < BROWSER_MIN_STEPS) {
+        if (opts.autoRaiseBrowserLimit !== false && name.indexOf('browser.') === 0 && maxAgentSteps < BROWSER_MIN_STEPS) {
           const from = maxAgentSteps;
           maxAgentSteps = BROWSER_MIN_STEPS;
           sendStep({ kind: 'limit-raised', from, to: BROWSER_MIN_STEPS, step: stepNo });
@@ -290,6 +299,7 @@ function createAgent(opts = {}) {
         // Tool-сообщение для модели (OpenAI-формат, tool_call_id — тот же,
         // что в tool_calls ассистента выше).
         messages.push({ role: 'tool', tool_call_id: modelToolCalls[ti].id, content });
+        if (ti === toolCalls.length - 1 && opts.onCheckpoint) opts.onCheckpoint(messages);
 
         if (!v.ok) {
           return finish(lastContent || null, v.reason); // частичный результат
@@ -306,7 +316,7 @@ function createAgent(opts = {}) {
       steps.push(info);
       sendStep(info);
       try {
-        errorlog.logError('agent', err, { step: llmCalls, llmCalls });
+        logAgentError('agent', err, { step: llmCalls, llmCalls });
       } catch (e2) {
         /* журнал не должен ронять цикл */
       }

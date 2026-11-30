@@ -8,6 +8,7 @@ const { createApi } = require('./api');
 const { open } = require('./state');
 const { service } = require('./service');
 const core = require('../core/config');
+const { limits } = require('./performance');
 async function main() {
     if (process.platform !== 'win32')
         throw Error('Production worker: Windows only');
@@ -61,14 +62,12 @@ async function main() {
                     }
                     state = open(path.join(cfg.dir, 'state.sqlite'));
                     store = require('../core/db').createStore(core.resolvePath(core.getConfig().paths.sqlite));
-                    // Общие настройки (config.limits): контекстный бюджет и
-                    // потолок лимита шагов берутся из основного config.json,
-                    // а не из собственных констант модуля.
-                    const sharedLimits = core.getConfig().limits || {};
-                    const contextBudget = Number(sharedLimits.defaultTokenBudget) > 0 ? Number(sharedLimits.defaultTokenBudget) : 12000;
-                    const remoteMaxSteps = Number(sharedLimits.maxAgentSteps) > 0 ? Number(sharedLimits.maxAgentSteps) : c.steps;
-                    const maxToolResultChars = Number(sharedLimits.maxToolResultChars) > 0 ? Number(sharedLimits.maxToolResultChars) : 4000;
-                    svc = service({ api, state, store, owner: c.owner, bot: String(me.id), llm: require('../core/llm'), monitor: require('../core/monitor'), steps: Math.min(c.steps, remoteMaxSteps), tools: c.tools, contextBudget, maxToolResultChars, notBefore: c.notBefore, signal: ctrl.signal, enabled, onConnection: s => { connection = s; } });
+                    // Each turn reads the latest shared limits from disk; endpoint and DB remain fixed for this worker.
+                    // A change of owner/token/permissions is a revision change and aborts the old worker.
+                    svc = service({ api, state, store, owner:c.owner, bot:String(me.id), llm:require('../core/llm'), monitor:require('../core/monitor'),
+                        permissions:c.permissions, sharedHistory:c.sharedHistory, sharedMemory:c.sharedMemory,
+                        getLimits:()=>limits(c,core.loadConfig()), notBefore:c.notBefore, signal:ctrl.signal, enabled,
+                        onConnection:s=>{connection=s;} });
                     connection = 'polling';
                     await svc.poll();
                     return;

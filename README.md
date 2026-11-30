@@ -40,10 +40,10 @@ runtime\node\node.exe core\engine-cli.js stop     # выгрузить моде�
 - Двойной клик по `launcher\LokalAI.bat` (или ярлык на рабочем столе).
 - `npm run start` (после `npm install` для Electron).
 
-## Telegram Remote Assistant
-- Тесты (без модели и сети):
-
-  runtime\node\node.exe telegram\test\remote.test.js
+## Telegram Remote Assistant 0.2.0
+- В панели Telegram доступны отдельные разрешения на веб-поиск, чтение публичных страниц, артефакты, общие диалоги и память.
+- Каждый внешний HTTPS-запрос требует подтверждения. В общих диалогах настольный агент ограничен инструментом `text_stats`.
+- Тесты с макетами: `node --test telegram/test/remote.test.js telegram/test/remote-upgrade.test.js`.
 
 - Включение: GUI → dashboard → «Telegram» → User ID и токен бота, включить.
 - Локальное управление: `runtime\node\node.exe telegram\control.js status|start|disable|identify`

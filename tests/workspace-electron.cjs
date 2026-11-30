@@ -45,7 +45,8 @@ async function main() {
       res.write('data: ' + JSON.stringify({ choices: [{ delta }], ...extra }) + '\n\n');
     };
     const toolCalls = !call.messages.some((message) => message.role === 'tool');
-    if (toolCalls) {
+    const remote = call.messages.some((message) => message.content === 'Продолжи общий диалог');
+    if (toolCalls && !remote) {
       frame({ content: 'Просматриваю песочницу.' });
       frame({ tool_calls: [{ index: 0, id: 'tool1', function: { name: 'fs.list', arguments: '{}' } }] });
     } else {
@@ -103,6 +104,31 @@ async function main() {
     page = await electron.firstWindow();
     await page.getByRole('heading', { name: 'Готово', exact: true }).waitFor();
     await page.locator('#activity-list').getByText('fs.list', { exact: true }).waitFor();
+    const shared = await page.evaluate(() => window.api.invoke('conversations:new'));
+    const { createStore } = require(path.join(copy, 'core', 'db.js'));
+    const externalStore = createStore(path.join(copy, cfg.paths.sqlite));
+    try {
+      externalStore.addMessage(shared.current, {
+        role: 'system', content: '', meta: { kind: 'telegram-shared-boundary', owner: '123', marker: 'shared:test' },
+      });
+    } finally {
+      externalStore.close();
+    }
+    const resumeDir = path.join(copy, cfg.paths.dataDir, 'agent-resume');
+    await fs.mkdir(resumeDir, { recursive: true });
+    await fs.writeFile(path.join(resumeDir, shared.current + '.json'), JSON.stringify({
+      history: [{ role: 'user', content: 'Старая локальная задача' }],
+    }));
+    const remoteState = await page.evaluate((id) => window.api.invoke('conversations:open', id), shared.current);
+    assert.equal(remoteState.remote, true);
+    assert.equal(remoteState.resumable, false);
+    assert.equal((await page.evaluate(() => window.api.invoke('agent:continue'))).ok, false);
+    const reply = await page.evaluate(() => window.api.invoke('chat:send', {
+      messages: [{ role: 'system', content: 'Подменённая история' }, { role: 'user', content: 'Продолжи общий диалог' }],
+    }));
+    assert.equal(reply.ok, true);
+    assert.deepEqual(requests.at(-1).tools.map((tool) => tool.function.name), ['text_stats']);
+    assert.ok(requests.at(-1).messages.every((message) => message.content !== 'Подменённая история'));
     console.log('WORKSPACE-ELECTRON PASS');
   } finally {
     await closeApplication();

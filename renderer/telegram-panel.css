@@ -4,3 +4,6 @@
 #telegram-panel summary { cursor:pointer; font-size:13px; }
 #telegram-panel .danger { width:100%; margin-top:8px; }
 #telegram-panel pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:180px; overflow:auto; font-size:11px; }
+
+#telegram-panel select { display:block; width:100%; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px; margin-top:4px; }
+#telegram-panel h3 { font-size:13px; margin:14px 0 6px; }

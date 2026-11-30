@@ -141,6 +141,19 @@ function createStore(file) {
     },
 
     // --- messages -----------------------------------------------------
+    // Durable boundary in the primary DB, independent of Telegram state.sqlite.
+    remoteBoundaries(convId) {
+      return db.prepare(`SELECT meta FROM messages WHERE conv_id=? AND role='system'
+        AND CASE WHEN json_valid(meta) THEN json_extract(meta,'$.kind') END IN ('telegram-boundary','telegram-shared-boundary') ORDER BY id`).all(convId).map(r=>jsonCol(r.meta));
+    },
+    hasRemoteMessages(convId) {
+      return !!db.prepare(`SELECT 1 FROM messages WHERE conv_id=? AND CASE WHEN json_valid(meta) THEN
+        (json_extract(meta,'$.source')='telegram' OR json_extract(meta,'$.kind') IN ('telegram-boundary','telegram-shared-boundary')) ELSE 0 END LIMIT 1`).get(convId);
+    },
+    hasTelegramPrompt(convId, root) {
+      return !!db.prepare(`SELECT 1 FROM messages WHERE conv_id=? AND role='user' AND CASE WHEN json_valid(meta) THEN
+        (json_extract(meta,'$.source')='telegram' AND coalesce(json_extract(meta,'$.root'),json_extract(meta,'$.job'))=?) ELSE 0 END LIMIT 1`).get(convId,root);
+    },
     addMessage(convId, { role, content, reasoning, usage, meta }) {
       const r = db
         .prepare('INSERT INTO messages (conv_id, role, content, reasoning, usage, ts, meta) VALUES (?, ?, ?, ?, ?, ?, ?)')

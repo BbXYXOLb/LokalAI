@@ -5,7 +5,7 @@ const fs = require('node:fs'), path = require('node:path');
 const root = path.resolve(__dirname, '../data');
 const sleep = (ms, signal) => new Promise((resolve, reject) => { if (signal?.aborted)
     return reject(new Error('aborted')); const done = () => { clearTimeout(t); signal?.removeEventListener('abort', abort); resolve(); }; const abort = () => { clearTimeout(t); signal?.removeEventListener('abort', abort); reject(new Error('aborted')); }; const t = setTimeout(done, ms); signal?.addEventListener('abort', abort, { once: true }); });
-async function gate(fn, { signal, file = path.join(root, 'telegram-turn-lock.sqlite'), wait = 600000 } = {}) {
+async function gate(fn, { signal, file = path.join(root, 'telegram-turn-lock.sqlite'), wait = Infinity } = {}) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const db = new DatabaseSync(file);
     let locked = false;

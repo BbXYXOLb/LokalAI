@@ -18,6 +18,7 @@ const agentMod = require('../core/agent');
 const errorlog = require('../core/error-log');
 const telegramGate = require('../telegram/gate');
 const telegramSettings = require('../telegram/settings');
+const { safeTools } = require('../telegram/security');
 const { createWorkspace, createHostSampler, createContextProbe, attachmentPreviews, inspect, redactValue, safeHistory } = require('./workspace');
 
 function publish(channel, payload) {
@@ -90,11 +91,12 @@ function saveAgentResume(convId, state) {
     console.error('[lokalai] saveAgentResume:', e);
   }
 }
-function loadAgentResume(convId) {
+function loadAgentResume(convId, remoteSafe = remoteConversation(convId)) {
   try {
     const f = resumeFile(convId);
     if (!fs.existsSync(f)) return null;
-    return JSON.parse(fs.readFileSync(f, 'utf8'));
+    const state = JSON.parse(fs.readFileSync(f, 'utf8'));
+    return state && !!state.remoteSafe === remoteSafe ? state : null;
   } catch (e) {
     return null;
   }
@@ -122,7 +124,7 @@ function isResumableReason(reason) {
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
 // задачи + стриминг финального ответа. Возвращает объект результата
 // (та же форма, что и chat:send для агентного пути).
-async function runAgentTurn({ convId, prompt, history, controller = new AbortController(), activity = workspace.turn(convId) }) {
+async function runAgentTurn({ convId, prompt, history, remoteSafe = false, controller = new AbortController(), activity = workspace.turn(convId) }) {
   currentAbort = controller;
   const t0 = Date.now();
   try {
@@ -163,7 +165,9 @@ async function runAgentTurn({ convId, prompt, history, controller = new AbortCon
     }
     const ag = agentMod.createAgent({
       llm: { chatComplete: callAgentModel },
-      tools: activity.tools(toolRegistry, controller.signal),
+      tools: activity.tools(remoteSafe ? safeTools() : toolRegistry, controller.signal),
+      autoRaiseBrowserLimit: !remoteSafe,
+      redactErrors: remoteSafe,
       safety: cfg.safety || {},
       limits: cfg.limits || {},
       signal: controller.signal,
@@ -201,7 +205,7 @@ async function runAgentTurn({ convId, prompt, history, controller = new AbortCon
     }
     const resumable = isResumableReason(r.reason);
     if (resumable && Array.isArray(r.history) && r.history.length) {
-      saveAgentResume(convId, { prompt, history: r.history, reason: r.reason, limit: r.limit, at: Date.now() });
+      saveAgentResume(convId, { prompt, remoteSafe, history: r.history, reason: r.reason, limit: r.limit, at: Date.now() });
     } else if (r.reason === 'done') {
       deleteAgentResume(convId);
     }
@@ -303,8 +307,8 @@ async function runAgentTurn({ convId, prompt, history, controller = new AbortCon
 }
 
 function remoteConversation(convId) {
-  return !!convId && (telegramSettings.isRemoteConversation(convId) || store?.getConversation(convId)?.title === 'Telegram' ||
-    store?.listMessages(convId, 1)[0]?.meta?.kind === 'telegram-boundary');
+  return !!(convId && (store?.hasRemoteMessages(convId) || telegramSettings.isRemoteConversation(convId) ||
+    store?.getConversation(convId)?.title === 'Telegram'));
 }
 
 function ipcConversationsItems() {
@@ -385,7 +389,7 @@ function registerIpc() {
       convId: currentConvId,
       remote: !!remoteConversation(currentConvId),
       resumable: !!currentConvId && !!loadAgentResume(currentConvId),
-      remoteReadOnly: true,
+      remoteReadOnly: false,
       history,
     };
   });
@@ -421,10 +425,10 @@ function registerIpc() {
     }
   });
 
-  const chatSendHandler = async (evt, payload, controller, convId) => {
+  const chatSendHandler = async (evt, payload, controller, convId, remoteSafe) => {
     const activity = workspace.turn(convId);
     try {
-      const reqMsgs = payload.messages || [];
+      let reqMsgs = payload.messages || [];
       // 1) Сохраняем сообщение пользователя в историю (SQLite).
       let userText = '';
       for (let i = reqMsgs.length - 1; i >= 0; i--) {
@@ -433,8 +437,14 @@ function registerIpc() {
           break;
         }
       }
+      if (remoteSafe && store && userText) {
+        reqMsgs = store.lastMessagesBefore(convId, Number.MAX_SAFE_INTEGER, 1000)
+          .filter(({ role }) => role === 'user' || role === 'assistant')
+          .map(({ role, content }) => ({ role, content }));
+        reqMsgs.push({ role: 'user', content: userText });
+      }
       if (store && convId) {
-        const attachments = attachmentPreviews(payload.attachments);
+        const attachments = remoteSafe ? [] : attachmentPreviews(payload.attachments);
         store.addMessage(convId, { role: 'user', content: userText, meta: attachments.length ? { attachments } : undefined });
         autoTitleConversation(convId, userText);
       }
@@ -478,7 +488,7 @@ function registerIpc() {
         }
         const prompt = splitAt < msgs.length ? String((msgs[splitAt] && msgs[splitAt].content) || userText) : userText;
         const history = msgs.slice(0, splitAt);
-        const r = await runAgentTurn({ convId, prompt, history, controller, activity });
+        const r = await runAgentTurn({ convId, prompt, history, remoteSafe, controller, activity });
         // Слияние: сжатие контекста ДО запроса (шаг 2) + сжатие внутри цикла.
         if (r && compression.did) {
           if (!r.compression) r.compression = { did: true, before: 0, after: 0 };
@@ -556,12 +566,10 @@ function registerIpc() {
     const convId = currentConvId;
     currentAbort = controller;
     try {
-      const r = await telegramGate.gate(async () => {
-        if (remoteConversation(convId)) {
-          return { ok: false, error: 'Диалог Telegram доступен для просмотра. Для локального агента создайте новый диалог.' };
-        }
-        return chatSendHandler(evt, payload, controller, convId);
-      }, { signal: controller.signal });
+      const r = await telegramGate.gate(
+        () => chatSendHandler(evt, payload, controller, convId, remoteConversation(convId)),
+        { signal: controller.signal },
+      );
       lastChatResult = r; // Phase 4: --agent-verify читает результат на main-стороне
       return r;
     } catch (e) {
@@ -586,7 +594,7 @@ function registerIpc() {
     currentConvId = id;
     if (loopGuard) loopGuard.reset();
     const remote = !!remoteConversation(id);
-    return { current: id, messages: safeHistory(store.listMessages(id)), remote, resumable: (!remote && !!loadAgentResume(id)) };
+    return { current: id, messages: safeHistory(store.listMessages(id)), remote, resumable: !!loadAgentResume(id, remote) };
   });
   ipcMain.handle('conversations:new', () => {
     if (!store) return { current: currentConvId, items: [] };
@@ -643,29 +651,28 @@ function registerIpc() {
   ipcMain.handle('agent:continue', async () => {
     const convId = currentConvId;
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется', convId };
-    const state = loadAgentResume(convId);
-    if (!state || !Array.isArray(state.history) || state.history.length === 0) {
-      return { ok: false, error: 'нет сохранённого состояния задачи', convId };
-    }
-    if (store && convId) {
-      try {
-        store.addMessage(convId, { role: 'user', content: '⟳ Продолжить выполнение' });
-      } catch (e) {
-        /* ignore */
-      }
-    }
-    const prompt =
-      'Продолжи выполнение задания с места остановки (причина: ' +
-      (state.reason || 'max-steps') +
-      '). Не повторяй уже выполненные шаги; доделай задание и дай краткий итог.';
-    // Общий механизм блокировки модельного хода (Telegram + GUI): повторный
-    // агентный ход тоже не должен параллелиться с ходом из Telegram.
     const controller = new AbortController();
     currentAbort = controller;
     try {
-      const r = await telegramGate.gate(async () => runAgentTurn({ convId, prompt, history: state.history, controller }), {
-        signal: controller.signal,
-      });
+      const r = await telegramGate.gate(async () => {
+        const remoteSafe = remoteConversation(convId);
+        const state = loadAgentResume(convId, remoteSafe);
+        if (!state || !Array.isArray(state.history) || state.history.length === 0) {
+          return { ok: false, error: 'нет сохранённого состояния задачи', convId };
+        }
+        if (store && convId) {
+          try {
+            store.addMessage(convId, { role: 'user', content: '⟳ Продолжить выполнение' });
+          } catch (error) {
+            /* ignore */
+          }
+        }
+        const prompt =
+          'Продолжи выполнение задания с места остановки (причина: ' +
+          (state.reason || 'max-steps') +
+          '). Не повторяй уже выполненные шаги; доделай задание и дай краткий итог.';
+        return runAgentTurn({ convId, prompt, history: state.history, remoteSafe, controller });
+      }, { signal: controller.signal });
       lastChatResult = r;
       return r;
     } catch (e) {

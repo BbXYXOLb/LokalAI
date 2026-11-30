@@ -1,6 +1,6 @@
 'use strict';
 const { randomUUID } = require('node:crypto');
-const MAX = 2 * 1024 * 1024;
+const MAX = 10 * 1024 * 1024;
 const MAX_PIXELS = 16000000;
 function dimensions(w, h) { if (!w || !h || w > 4096 || h > 4096 || w * h > MAX_PIXELS)
     throw Error('image dimensions'); }
@@ -54,7 +54,7 @@ function save(state, owner, bytes, expected) {
     if (expected && expected !== kind)
         throw Error('type');
     const totals = state.db.prepare('SELECT count(*) n,coalesce(sum(length(bytes)),0) b FROM files WHERE owner=?').get(owner);
-    if (totals.n >= 50 || totals.b + bytes.length > 20 * 1024 * 1024)
+    if (totals.n >= 50 || totals.b + bytes.length > 100 * 1024 * 1024)
         throw Error('quota');
     const id = randomUUID();
     state.db.prepare('INSERT INTO files VALUES(?,?,?,?)').run(id, owner, kind, bytes);
