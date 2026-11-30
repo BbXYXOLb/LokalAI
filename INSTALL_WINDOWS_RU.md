@@ -18,6 +18,8 @@ docker --context desktop-linux exec -e OLLAMA_HOST=127.0.0.1:11434 lokalai-ollam
 
 При обновлении закройте LokalAI через трей. Setup сохранит старую установку с данными в отдельном каталоге резервной копии и перенесёт историю и настройки. Существующий том Ollama останется на месте. Запуск ZIP-версии с `installer\Setup.cmd -SkipDocumentDependencies` пропускает LibreOffice, Poppler, Tesseract и Python. Базовый чат и браузер сохраняются.
 
+Если Windows сообщает, что PowerShell не найден, скачайте обновлённый установщик. Он ищет Windows PowerShell по системному пути и поддерживает PowerShell 7.
+
 ## Сборка и проверка
 
 Установите NSIS и запустите `installer/Build-Release.ps1`. Результаты появятся в `release/`. При отправке тега версии workflow собирает EXE и ZIP и публикует их как предварительный выпуск. Чтобы добавить отсутствующие файлы в уже созданный выпуск, откройте в GitHub **Actions → Windows installer → Run workflow**, выберите ветку `main` и введите тег выпуска. Workflow проверит наличие всех трёх файлов в конце.
