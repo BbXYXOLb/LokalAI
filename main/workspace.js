@@ -10,7 +10,7 @@ const config = require('../core/config');
 const net = require('../core/net');
 
 const READ_ONLY = new Set(['fs.read', 'fs.list', 'project.list', 'web.search', 'web.read']);
-const canAutoApprove = (name) => name === 'terminal.run' || READ_ONLY.has(name);
+const AUTOMATION_KEY = '$automatic';
 const PRIVATE = /(?:token|secret|password|passwd|authorization|cookie|credential|api.?key|private.?key)/i;
 const MAX_IMAGE = 1024 * 1024;
 const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -109,7 +109,7 @@ function attachmentPreviews(value) {
   });
 }
 
-function createWorkspace({ emit, getRegistry, getWindow, getContext = () => null, dialog, shell }) {
+function createWorkspace({ emit, getRegistry, getExtraTool = () => null, getWindow, getContext = () => null, dialog, shell }) {
   const policyPath = path.join(config.ROOT, 'data', 'workspace-tool-policy.json');
   let policy;
   let writes = Promise.resolve();
@@ -117,14 +117,24 @@ function createWorkspace({ emit, getRegistry, getWindow, getContext = () => null
     if (!policy) policy = fs.readFile(policyPath, 'utf8').then(JSON.parse).catch(() => ({}));
     return (await policy) || {};
   }
-  async function mode(name) {
-    const saved = (await readPolicy())[name];
-    if (saved === 'deny' || saved === 'confirm' || (saved === 'allow' && canAutoApprove(name))) return saved;
+  function individualMode(saved, name) {
+    const selected = saved[name];
+    if (selected === 'deny' || selected === 'confirm' || selected === 'allow') return selected;
     return READ_ONLY.has(name) ? 'allow' : 'confirm';
   }
-  async function setPolicy(name, selected) {
-    if (!getRegistry()?.get(name) || !['deny', 'confirm', 'allow'].includes(selected) ||
-      (selected === 'allow' && !canAutoApprove(name))) return { ok: false, error: 'Недопустимое разрешение' };
+  async function mode(name) {
+    const saved = await readPolicy();
+    const selected = individualMode(saved, name);
+    return selected === 'confirm' && saved[AUTOMATION_KEY] === true ? 'allow' : selected;
+  }
+  function setPolicy(name, selected) {
+    const extraTool = getExtraTool();
+    if (typeof name !== 'string' || name === AUTOMATION_KEY ||
+        (!getRegistry()?.get(name) && extraTool?.name !== name) ||
+        !['deny', 'confirm', 'allow'].includes(selected)) return { ok: false, error: 'Недопустимое разрешение' };
+    return savePolicy(name, selected);
+  }
+  function savePolicy(name, selected) {
     const save = writes.then(async () => {
       const draft = { ...await readPolicy(), [name]: selected };
       await fs.mkdir(path.dirname(policyPath), { recursive: true });
@@ -294,9 +304,21 @@ function createWorkspace({ emit, getRegistry, getWindow, getContext = () => null
       }
       return callback(payload);
     });
-    handle('tools', async () => Promise.all((getRegistry()?.list() || []).map(async (item) => ({
-      name: item.name, description: redactText(item.description), mode: await mode(item.name), canAllow: canAutoApprove(item.name),
-    }))));
+    handle('tools', async () => {
+      const saved = await readPolicy();
+      const tools = getRegistry()?.list() || [];
+      const extraTool = getExtraTool();
+      if (extraTool) tools.push(extraTool);
+      return tools.map((item) => ({
+        name: item.name, description: redactText(item.description), mode: individualMode(saved, item.name),
+      }));
+    });
+    handle('automation', async (payload) => {
+      if (typeof payload === 'undefined') return { ok: true, enabled: (await readPolicy())[AUTOMATION_KEY] === true };
+      if (typeof payload?.enabled !== 'boolean') return { ok: false, error: 'Некорректный режим' };
+      const result = await savePolicy(AUTOMATION_KEY, payload.enabled);
+      return result.ok ? { ok: true, enabled: payload.enabled } : result;
+    });
     handle('policy', (p) => setPolicy(p?.name, p?.mode));
     handle('projects', async () => {
       const list = await getRegistry()?.call('project.list', {});

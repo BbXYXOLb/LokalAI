@@ -8,6 +8,7 @@ const INVOKE_CHANNELS = [
   'models:save',
   'workspace:projects',
   'workspace:tools',
+  'workspace:automation',
   'workspace:policy',
   'workspace:logs',
   'workspace:link',

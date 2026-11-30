@@ -123,6 +123,14 @@ async function main() {
     await page.getByRole('button', { name: 'Модель', exact: true }).click();
     await page.getByText('4 096', { exact: true }).waitFor();
     await page.locator('#task-metrics dd').filter({ hasText: /^80$/ }).waitFor();
+    await page.getByRole('button', { name: 'Инструменты', exact: true }).click();
+    const automatic = page.getByRole('button', { name: 'Полностью автоматический режим' });
+    assert.equal(await automatic.getAttribute('aria-pressed'), 'false');
+    const destructivePolicy = page.getByRole('combobox', { name: 'Разрешение · fs.delete' });
+    await destructivePolicy.selectOption('allow');
+    await page.waitForFunction(() => document.querySelector('[data-tool-policy="fs.delete"]').dataset.saved === 'allow');
+    await automatic.click();
+    await page.getByText('Включён. Все разрешённые инструменты выполняются автоматически.').waitFor();
     await closeApplication();
     electron = await launch();
     page = await electron.firstWindow();
@@ -163,12 +171,31 @@ async function main() {
     await page.evaluate(() => window.api.invoke('conversations:new'));
     const permissions = await page.evaluate(() => window.api.invoke('workspace:tools'));
     assert.equal(permissions.find(({ name }) => name === 'terminal.run').mode, 'allow');
+    assert.equal(permissions.find(({ name }) => name === 'fs.delete').mode, 'allow');
+    assert.ok(permissions.some(({ name }) => name === 'delegate.task'));
+    assert.equal((await page.evaluate(() => window.api.invoke('workspace:automation'))).enabled, true);
+    await page.evaluate(() => window.api.invoke('workspace:policy', { name: 'terminal.run', mode: 'confirm' }));
     const terminalReply = await page.evaluate(() => window.api.invoke('chat:send', {
       messages: [{ role: 'user', content: 'Проверь автозапуск терминала' }],
     }));
     assert.equal(terminalReply.ok, true);
     assert.match(requests.at(-1).messages.at(-1).content, /terminal-auto-approved/);
     assert.ok(!terminalReply.workspace.journal.some((entry) => entry.state === 'approval'));
+    await page.evaluate(async () => {
+      await window.api.invoke('workspace:policy', { name: 'fs.list', mode: 'deny' });
+      await window.api.invoke('conversations:new');
+    });
+    const deniedReply = await page.evaluate(() => window.api.invoke('chat:send', {
+      messages: [{ role: 'user', content: 'Проверь запрет списка файлов' }],
+    }));
+    assert.ok(deniedReply.workspace.journal.some((entry) => entry.name === 'fs.list' && entry.state === 'denied'));
+    await page.getByRole('button', { name: 'Инструменты', exact: true }).click();
+    const restoredAutomatic = page.getByRole('button', { name: 'Полностью автоматический режим' });
+    await page.getByText('Включён. Все разрешённые инструменты выполняются автоматически.').waitFor();
+    await restoredAutomatic.click();
+    await page.getByText('Выключен. При включении', { exact: false }).waitFor();
+    assert.equal((await page.evaluate(() => window.api.invoke('workspace:automation'))).enabled, false);
+    assert.equal(await page.getByRole('combobox', { name: 'Разрешение · terminal.run' }).inputValue(), 'confirm');
     console.log('WORKSPACE-ELECTRON PASS');
   } finally {
     await closeApplication();

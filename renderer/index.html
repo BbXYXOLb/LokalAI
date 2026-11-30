@@ -102,7 +102,14 @@
       </section>
       <section id="page-tools" class="page collection-page" hidden>
         <div class="section-heading"><h1>Инструменты</h1><button data-refresh="tools" data-icon="refresh">Обновить</button></div>
-        <div class="page-content"><div class="section-tabs"><strong>Локальный режим</strong><button data-page="telegram">Разрешения Telegram ↗</button></div><div id="tools-list" class="collection"></div></div>
+        <div class="page-content">
+          <div class="section-tabs"><strong>Настольный агент</strong><button data-page="telegram">Разрешения Telegram ↗</button></div>
+          <div class="card settings-card">
+            <button type="button" id="tool-automation" aria-pressed="false" aria-describedby="tool-automation-info" disabled>Полностью автоматический режим</button>
+            <p id="tool-automation-info" role="status">Загрузка режима…</p>
+          </div>
+          <div id="tools-list" class="collection"></div>
+        </div>
       </section>
       <section id="page-telegram" class="page collection-page" hidden>
         <div class="section-heading"><h1>Telegram</h1></div>

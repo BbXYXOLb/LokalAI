@@ -55,7 +55,8 @@ async function main() {
           if (channel === 'engine:status') return { engine: { running: true, modelLoaded: true, model: 'llama-test', slotContext: 8192 } };
           if (channel === 'telegram:settings') return { config: { owner: '', steps: 8, tools: true, enabled: false, permissions: {} }, status: { state: 'offline' }, audit: [], effective: {} };
           if (channel === 'workspace:projects') return ['demo'];
-          if (channel === 'workspace:tools') return [{ name: 'fs.read', description: 'Чтение файла', mode: 'confirm', canAllow: true }];
+          if (channel === 'workspace:automation') return { ok: true, enabled: false };
+          if (channel === 'workspace:tools') return [{ name: 'fs.read', description: 'Чтение файла', mode: 'confirm' }];
           if (channel === 'agent:limits') return { maxAgentSteps: 100 };
           if (channel === 'chat:send' || channel === 'agent:continue') return new Promise((resolve) => { resolveTurn = resolve; });
           return { ok: true };

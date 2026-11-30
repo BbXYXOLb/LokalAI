@@ -30,6 +30,7 @@ let currentSlotContext = null;
 const workspace = createWorkspace({
   emit: publish, getRegistry: () => toolRegistry, getWindow: () => win,
   getContext: () => currentSlotContext, dialog, shell,
+  getExtraTool: () => modelNetwork.delegationTool(modelSettings),
 });
 
 const modelSettingsFile = path.join(config.ROOT, 'data', 'model-network.json');

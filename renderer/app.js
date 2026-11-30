@@ -364,6 +364,15 @@ function actionButton(label, dataset, value) {
 }
 
 const taskLabels = { pending: 'ожидает', in_progress: 'выполняется', failed: 'ошибка', done: 'готово' };
+function showToolAutomation(enabled) {
+  const button = $('#tool-automation');
+  button.setAttribute('aria-pressed', String(enabled));
+  button.disabled = false;
+  $('#tool-automation-info').textContent = enabled
+    ? 'Включён. Все разрешённые инструменты выполняются автоматически.'
+    : 'Выключен. При включении команды, изменения файлов и отправка данных исполнителям выполняются без запроса. Запреты действуют в обоих режимах.';
+}
+
 const policyLabels = { allow: 'Без подтверждения', confirm: 'Подтверждать', deny: 'Запретить' };
 function options(values, selected, label) {
   const select = element('select');
@@ -398,9 +407,10 @@ const loaders = {
     renderList('#projects-list', items.map((name) => tableRow(name)), 'В песочнице пока нет проектов.');
   },
   async tools() {
-    const items = await invoke('workspace:tools');
+    const [items, automation] = await Promise.all([invoke('workspace:tools'), invoke('workspace:automation')]);
+    if (automation?.ok) showToolAutomation(automation.enabled);
     renderList('#tools-list', items.map((item) => {
-      const entries = Object.entries(policyLabels).filter(([key]) => key !== 'allow' || item.canAllow);
+      const entries = Object.entries(policyLabels);
       const handler = options(entries, item.mode, 'Разрешение · ' + item.name);
       handler.dataset.toolPolicy = item.name;
       handler.dataset.saved = item.mode;
@@ -529,6 +539,19 @@ $('#memory-search').onsubmit = (e) => {
   e.preventDefault();
   run(loaders.memory);
 };
+$('#tool-automation').onclick = () => run(async () => {
+  const button = $('#tool-automation');
+  const enabled = button.getAttribute('aria-pressed') === 'true';
+  button.disabled = true;
+  try {
+    const result = await invoke('workspace:automation', { enabled: !enabled });
+    if (!result.ok) throw new Error();
+    showToolAutomation(result.enabled);
+  } finally {
+    button.disabled = false;
+  }
+});
+
 $('#model-settings').onsubmit = (event) => {
   event.preventDefault();
   const form = event.currentTarget;
