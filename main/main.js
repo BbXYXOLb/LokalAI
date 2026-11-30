@@ -1175,6 +1175,51 @@ function closeTools() {
   toolRegistry = null;
 }
 
+// ---------- Telegram Personal Assistant (модуль data/projects/telegram-personal-assistant) ----------
+// Подключение через готовый адаптер integration/patch.js (docs/integration-patch.md):
+// адаптер регистрирует 7 инструментов telegram.* в реестр. Исходники модуля не меняются.
+// Инструменты модуля имеют вид { description, parameters, execute(args) },
+// а реестр ожидает { name, description, inputSchema, run } — конвертация ниже.
+let telegramAssistant = null;
+function toRegistryTool(name, raw) {
+  const properties = {};
+  for (const [pname, spec] of Object.entries((raw && raw.parameters) || {})) {
+    properties[pname] = { type: (spec && spec.type) || 'string', description: (spec && spec.description) || '' };
+  }
+  // Обязательные аргументы — те, что требует собственный execute() модуля.
+  const requiredByTool = {
+    'telegram.find_contact': ['query'],
+    'telegram.search_messages': ['q'],
+    'telegram.prepare_message': ['text'],
+    'telegram.send_message': ['draftId', 'confirm'],
+  };
+  return {
+    name,
+    description: (raw && raw.description) || '',
+    inputSchema: { type: 'object', properties, required: requiredByTool[name] || [] },
+    run: (args) => raw.execute(args || {}),
+  };
+}
+async function initTelegramAssistant() {
+  if (!toolRegistry) return;
+  try {
+    const { registerTelegramModule } = require(path.join(config.ROOT, 'data', 'projects', 'telegram-personal-assistant', 'integration', 'patch.js'));
+    const telegram = registerTelegramModule({
+      dataDir: path.join(config.ROOT, 'data'),
+      registry: { register: (name, tool) => toolRegistry.register(toRegistryTool(name, tool)) },
+    });
+    const status = await telegram.start();
+    telegramAssistant = telegram;
+    console.log(
+      '[lokalai] telegram assistant: authorized=' + String(status && status.authorized) +
+      ', инструменты: ' + Object.keys(telegram.tools).join(', ')
+    );
+  } catch (e) {
+    console.error('[lokalai] telegram assistant init error:', e);
+    telegramAssistant = null;
+  }
+}
+
 // ---------- smoke-тест ----------
 function runSmoke() {
   win.webContents.once('did-finish-load', async () => {
@@ -1934,6 +1979,8 @@ if (!gotLock) {
           console.error('Telegram: launch failed');
         }
       }
+      await toolsReady;
+      await initTelegramAssistant();
     }
   });
 }
@@ -1947,6 +1994,11 @@ app.on('will-quit', () => {
     } catch (e) {
       /* ignore */
     }
+  }
+  try {
+    if (telegramAssistant) telegramAssistant.stop().catch(() => {});
+  } catch (e) {
+    /* ignore */
   }
   closeTools();
 });
