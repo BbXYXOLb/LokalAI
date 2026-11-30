@@ -283,7 +283,7 @@ window.WorkspaceTelemetry = (() => {
         }
         schedule();
       },
-      load(messages) {
+      load(messages, delegationEvents = []) {
         journal = [];
         journalIndex = new Map();
         selectedRows = new Map();
@@ -313,6 +313,7 @@ window.WorkspaceTelemetry = (() => {
             }
           }
         });
+        for (const entry of delegationEvents) ingest(entry, 'delegation', false);
         schedule();
       },
       begin() {
@@ -328,6 +329,10 @@ window.WorkspaceTelemetry = (() => {
       },
       ingest(entry) {
         ingest(entry, 'live-' + prefix, true);
+        schedule();
+      },
+      delegation(entry) {
+        ingest(entry, 'delegation', false);
         schedule();
       },
       metrics(id, sample) {

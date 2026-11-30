@@ -21,7 +21,7 @@ function publicTask(row) {
   return {
     task_id: row.id, provider: row.provider, model: row.model, status: row.status,
     durationMs: (row.finished ?? Date.now()) - (row.started ?? row.created),
-    tokens: row.tokens, error: row.error,
+    tokens: row.tokens, error: row.error, finishedAt: row.finished,
   };
 }
 
@@ -139,10 +139,10 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
   }
 
   function finish(id, status, result, error) {
-    db.prepare(`UPDATE provider_tasks SET status = ?, finished = ?, tokens = ?, error = ?, result = ?
-      WHERE id = ? AND status IN ('queued', 'running')`)
-      .run(status, Date.now(), result?.usage?.total_tokens ?? null, error ?? null, result ? JSON.stringify(result) : null, id);
-    changed();
+    const row = db.prepare(`UPDATE provider_tasks SET status = ?, finished = ?, tokens = ?, error = ?, result = ?
+      WHERE id = ? AND status IN ('queued', 'running') RETURNING *`)
+      .get(status, Date.now(), result?.usage?.total_tokens ?? null, error ?? null, result ? JSON.stringify(result) : null, id);
+    if (row) changed({ scope: row.scope, task: publicTask(row) });
   }
 
   function pump() {

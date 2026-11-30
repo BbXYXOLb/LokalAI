@@ -65,6 +65,18 @@ let providerTest;
 const delegationTools = (scope, signal, count) =>
   delegation?.turn(String(scope), signal, count) || { tools: [], count: () => 0 };
 const providerState = () => ({ providers: delegation?.providers() || [], tasks: delegation?.list() || [] });
+function delegationEvent(task) {
+  return {
+    id: task.task_id, kind: 'tool', name: 'Фоновая задача', provider: task.provider, at: task.finishedAt,
+    state: task.status === 'done' ? 'done' : task.status === 'failed' ? 'error' : 'stopped',
+    ms: task.durationMs, result: task.error || 'Ответ получен' + (task.tokens == null ? '' : ' · Токенов ' + task.tokens),
+  };
+}
+function delegationHistory(convId) {
+  if (!delegation || !convId || remoteConversation(convId)) return [];
+  return delegation.list(String(convId)).filter((task) => task.finishedAt != null).reverse().map(delegationEvent);
+}
+
 
 async function confirmProvider({ provider, model, text, signal }) {
   if (!win || win.isDestroyed() || !win.isVisible() || signal?.aborted) return false;
@@ -83,7 +95,10 @@ function initDelegation() {
     delegation = createDelegation({
       file: path.join(path.dirname(modelSettingsFile), 'provider-tasks.sqlite'),
       settings: () => modelSettings, authorize: confirmProvider,
-      changed: () => publish('models:changed'),
+      changed(update) {
+        publish('models:changed');
+        if (update) publish('workspace:delegation', { convId: Number(update.scope), entry: delegationEvent(update.task) });
+      },
     });
   } catch (error) {
     console.error('[lokalai] provider tasks:', error.code || error.name);
@@ -694,6 +709,7 @@ function registerIpc() {
       remoteReadOnly: false,
       remoteChatUrl: remoteSettings.mode === 'client' ? remoteSettings.url : '',
       history,
+      delegationEvents: delegationHistory(currentConvId),
     };
   });
 
@@ -985,7 +1001,8 @@ function registerIpc() {
     currentConvId = id;
     if (loopGuard) loopGuard.reset();
     const remote = !!remoteConversation(id);
-    return { current: id, messages: safeHistory(store.listMessages(id)), remote, resumable: !!loadAgentResume(id, remote) };
+    return { current: id, messages: safeHistory(store.listMessages(id)), remote, resumable: !!loadAgentResume(id, remote),
+      delegationEvents: delegationHistory(id) };
   });
   ipcMain.handle('conversations:new', () => {
     if (!store) return { current: currentConvId, items: [] };

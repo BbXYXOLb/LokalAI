@@ -105,7 +105,7 @@ function displayHistory(data) {
   });
   messages = chatHistory.filter((m) => m.content).map(({ role, content }) => ({ role, content }));
   chat.replace(rows);
-  telemetry.load(history);
+  telemetry.load(history, data.delegationEvents);
   status(remote && remoteReadOnly ? 'Режим просмотра' : '');
   renderConversations();
 }
@@ -191,6 +191,9 @@ subscribe('workspace:event', ({ convId, entry }) => {
   if (entry.kind === 'tool' && entry.state === 'approval') status('Ожидается подтверждение');
   else if (entry.kind === 'tool' && entry.state === 'running') status('Инструмент · ' + entry.name);
   else if (entry.kind === 'model' && entry.state === 'running') status(entry.summary ? 'Сжатие контекста…' : 'Запрос к модели…');
+});
+subscribe('workspace:delegation', ({ convId, entry }) => {
+  if (!remote && convId === conversation) telemetry.delegation(entry);
 });
 subscribe('workspace:metrics', ({ convId, id, metrics }) => {
   if (activeTurn && convId === conversation) telemetry.metrics(id, metrics);

@@ -152,6 +152,8 @@ async function main() {
     await task(second).getByRole('button', { name: 'Отменить задачу' }).click();
     await task(second).getByText(/Отменено/).waitFor();
     await closed;
+    await page.getByRole('button', { name: 'Чаты', exact: true }).click();
+    await page.locator('#activity-list').getByText('Фоновая задача · deepseek', { exact: true }).first().waitFor();
     assert.deepEqual(errors, []);
     console.log('PROVIDER-ELECTRON PASS');
   } finally {
