@@ -10,6 +10,7 @@ const config = require('../core/config');
 const net = require('../core/net');
 
 const READ_ONLY = new Set(['fs.read', 'fs.list', 'project.list', 'web.search', 'web.read']);
+const canAutoApprove = (name) => name === 'terminal.run' || READ_ONLY.has(name);
 const PRIVATE = /(?:token|secret|password|passwd|authorization|cookie|credential|api.?key|private.?key)/i;
 const MAX_IMAGE = 1024 * 1024;
 const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -118,12 +119,12 @@ function createWorkspace({ emit, getRegistry, getWindow, getContext = () => null
   }
   async function mode(name) {
     const saved = (await readPolicy())[name];
-    if (saved === 'deny' || saved === 'confirm') return saved;
+    if (saved === 'deny' || saved === 'confirm' || (saved === 'allow' && canAutoApprove(name))) return saved;
     return READ_ONLY.has(name) ? 'allow' : 'confirm';
   }
   async function setPolicy(name, selected) {
     if (!getRegistry()?.get(name) || !['deny', 'confirm', 'allow'].includes(selected) ||
-      (selected === 'allow' && !READ_ONLY.has(name))) return { ok: false, error: 'Недопустимое разрешение' };
+      (selected === 'allow' && !canAutoApprove(name))) return { ok: false, error: 'Недопустимое разрешение' };
     const save = writes.then(async () => {
       const draft = { ...await readPolicy(), [name]: selected };
       await fs.mkdir(path.dirname(policyPath), { recursive: true });
@@ -294,7 +295,7 @@ function createWorkspace({ emit, getRegistry, getWindow, getContext = () => null
       return callback(payload);
     });
     handle('tools', async () => Promise.all((getRegistry()?.list() || []).map(async (item) => ({
-      name: item.name, description: redactText(item.description), mode: await mode(item.name), canAllow: READ_ONLY.has(item.name),
+      name: item.name, description: redactText(item.description), mode: await mode(item.name), canAllow: canAutoApprove(item.name),
     }))));
     handle('policy', (p) => setPolicy(p?.name, p?.mode));
     handle('projects', async () => {

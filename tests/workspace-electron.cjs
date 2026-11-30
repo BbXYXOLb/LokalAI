@@ -46,7 +46,12 @@ async function main() {
     };
     const toolCalls = !call.messages.some((message) => message.role === 'tool');
     const remote = call.messages.some((message) => message.content === 'Продолжи общий диалог');
-    if (toolCalls && !remote) {
+    const terminal = call.messages.some((message) => message.content === 'Проверь автозапуск терминала');
+    if (terminal && toolCalls) {
+      frame({ tool_calls: [{ index: 0, id: 'terminal1', function: {
+        name: 'terminal.run', arguments: JSON.stringify({ cmd: 'echo terminal-auto-approved', cwd: copy }),
+      } }] });
+    } else if (toolCalls && !remote) {
       frame({ reasoning_content: 'Сначала проверю список файлов.' });
       frame({ content: 'Просматриваю песочницу.' });
       frame({ tool_calls: [{ index: 0, id: 'tool1', function: { name: 'fs.list', arguments: '{}' } }] });
@@ -87,6 +92,10 @@ async function main() {
     }));
     await page.getByRole('button', { name: 'Инструменты', exact: true }).click();
     await page.getByRole('combobox', { name: 'Разрешение · fs.list' }).waitFor();
+    const terminalPolicy = page.getByRole('combobox', { name: 'Разрешение · terminal.run' });
+    assert.equal(await terminalPolicy.inputValue(), 'confirm');
+    await terminalPolicy.selectOption('allow');
+    await page.waitForFunction(() => document.querySelector('[data-tool-policy="terminal.run"]').dataset.saved === 'allow');
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
     await page.locator('#input').fill('Покажи список файлов');
     await page.locator('#btn-send').click();
@@ -138,6 +147,15 @@ async function main() {
     assert.equal(reply.ok, true);
     assert.deepEqual(requests.at(-1).tools.map((tool) => tool.function.name), ['text_stats']);
     assert.ok(requests.at(-1).messages.every((message) => message.content !== 'Подменённая история'));
+    await page.evaluate(() => window.api.invoke('conversations:new'));
+    const permissions = await page.evaluate(() => window.api.invoke('workspace:tools'));
+    assert.equal(permissions.find(({ name }) => name === 'terminal.run').mode, 'allow');
+    const terminalReply = await page.evaluate(() => window.api.invoke('chat:send', {
+      messages: [{ role: 'user', content: 'Проверь автозапуск терминала' }],
+    }));
+    assert.equal(terminalReply.ok, true);
+    assert.match(requests.at(-1).messages.at(-1).content, /terminal-auto-approved/);
+    assert.ok(!terminalReply.workspace.journal.some((entry) => entry.state === 'approval'));
     console.log('WORKSPACE-ELECTRON PASS');
   } finally {
     await closeApplication();

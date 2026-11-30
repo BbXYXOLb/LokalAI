@@ -364,7 +364,7 @@ function actionButton(label, dataset, value) {
 }
 
 const taskLabels = { pending: 'ожидает', in_progress: 'выполняется', failed: 'ошибка', done: 'готово' };
-const policyLabels = { allow: 'Разрешить', confirm: 'Подтверждать', deny: 'Запретить' };
+const policyLabels = { allow: 'Без подтверждения', confirm: 'Подтверждать', deny: 'Запретить' };
 function options(values, selected, label) {
   const select = element('select');
   select.setAttribute('aria-label', label);
