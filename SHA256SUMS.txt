@@ -1,0 +1,2 @@
+0f26db75cfc4913f99c42c57d674dd8f1fa260a5b731d47fab3a06e2f9e80f73  LokalAI-Setup-win-x64.exe
+26218f87f9e785c9b7239df0ca2576432bdd57b49350f564690dd9bdc6e0e167  LokalAI-Setup-win-x64.zip
