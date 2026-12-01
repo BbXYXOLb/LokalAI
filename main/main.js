@@ -23,6 +23,8 @@ const toolsIndex = require('../core/tools/index');
 const { inputFormats, maxInput } = require('../core/tools/documents');
 const { randomUUID } = require('node:crypto');
 const agentMod = require('../core/agent');
+const { createWorkspacePermissions } = require('../core/workspace-permissions');
+const projectPermissions = createWorkspacePermissions(path.join(config.ROOT, 'data', 'workspace-permissions.json'));
 const errorlog = require('../core/error-log');
 const telegramGate = require('../telegram/gate');
 const telegramSettings = require('../telegram/settings');
@@ -185,6 +187,7 @@ let currentAbort = null;
 let lastChatResult = null; // Phase 4: результат последнего chat:send (для --agent-verify)
 let quitting = false;
 let store = null; // SQLite-хранилище (core/db.js)
+let activeProjectTurn = null;
 let currentConvId = null; // текущий диалог
 let lastCompression = null; // {did, before, after, at}
 let loopGuard = null; // guard агентного цикла (Phase 4: инструменты)
@@ -266,13 +269,13 @@ function stepSummary(s) {
 
 // Причины остановки, при которых задачу можно продолжить.
 function isResumableReason(reason) {
-  return reason === 'max-steps' || reason === 'output-limit' || reason === 'generation-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
+  return reason === 'max-steps' || reason === 'output-limit' || reason === 'workspace-permission' || reason === 'generation-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
 }
 
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
 // задачи + стриминг финального ответа. Возвращает объект результата
 // (та же форма, что и chat:send для агентного пути).
-async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = primaryProvider(remoteSafe), controller = new AbortController(), activity = workspace.turn(convId), profile, delegationCount = 0, modelLabel = provider?.model || config.getConfig().engine.modelId }) {
+async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null, controller = new AbortController(), activity = workspace.turn(convId), profile, delegationCount = 0, modelLabel = provider?.model || config.getConfig().engine.modelId }) {
   currentAbort = controller;
   const t0 = Date.now();
   try {
@@ -280,13 +283,16 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     let compression = { did: false, before: 0, after: 0 };
     const gen = generation.resolve(cfg, profile, provider ? null : currentSlotContext, remoteSafe);
     activity.setLimit(gen.steps);
-    const delegated = !remoteSafe && !provider ? delegationTools(convId, controller.signal, delegationCount) : { tools: [], count: () => 0 };
+    const scope = remoteSafe ? null : projectPermissions.scope(projectPermissions.chat(convId).active);
+    const canShare = !remoteSafe && projectPermissions.canShare(convId);
+    const localRegistry = scope ? toolsIndex.buildTools(cfg, { scope }) : toolRegistry;
+    const delegated = canShare && !provider ? delegationTools(convId, controller.signal, delegationCount) : { tools: [], count: () => 0 };
     const legacySettings = delegated.sendWorker && modelSettings.autoDelegate ? modelSettings :
       { ...modelSettings, workers: modelSettings.workers.filter((worker) => !worker.provider) };
-    const delegate = remoteSafe ? null : modelNetwork.delegationTool(legacySettings, controller.signal, delegated.sendWorker);
+    const delegate = !canShare ? null : modelNetwork.delegationTool(legacySettings, controller.signal, delegated.sendWorker);
     const extra = [delegate, ...delegated.tools].filter(Boolean);
     const registry = remoteSafe ? safeTools() : extra.length
-      ? createRegistry().addMany([...toolRegistry.list(), ...extra]) : toolRegistry;
+      ? createRegistry().addMany([...localRegistry.list(), ...extra]) : localRegistry;
     const intermediateReplies = [];
     let finalReply = {};
     function callAgentModel(messages, opts) {
@@ -306,6 +312,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
           if (!timer) timer = setTimeout(flush, 50);
         };
         try {
+          if (provider && !projectPermissions.canShare(convId)) throw new Error('Передача данных проекта запрещена');
           const reply = await llm.chatStream(messages, {
             ...options,
             provider,
@@ -338,7 +345,10 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     }
     const ag = agentMod.createAgent({
       llm: { chatComplete: callAgentModel },
-      tools: activity.tools(registry, controller.signal),
+      tools: activity.tools(registry, controller.signal, scope, projectPermissions.hasProjects()),
+      system: scope ? agentMod.AGENT_SYSTEM_PROMPT + '\nРабочая директория: ' + JSON.stringify(scope.root) +
+        '\nРазрешения проекта: ' + scope.permissions().join(', ') +
+        '. Используй относительные пути. При ACCESS_DENIED сообщи о блокировке, без повторных попыток или обхода.' : undefined,
       takeUpdates: delegated.takeUpdates,
       ackUpdates: delegated.ackUpdates,
       onUpdateIteration: () => {
@@ -358,7 +368,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         summarizer: makeSummarizer(controller.signal, activity, provider, gen),
       } : null,
       onCheckpoint: gen.checkpoints && convId ? (messages) => {
-        saveAgentResume(convId, { prompt, remoteSafe, profile, history: messages, providerRequests: delegated.count(), reason: 'checkpoint', limit: gen.steps, at: Date.now() });
+        saveAgentResume(convId, { prompt, remoteSafe, profile, history: messages, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: 'checkpoint', limit: gen.steps, at: Date.now() });
       } : undefined,
       onCompressed: (s) => {
         if (store && convId && s) {
@@ -391,7 +401,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     }
     const resumable = gen.checkpoints && (isResumableReason(r.reason) || (r.reason === 'llm-error' && !!loadAgentResume(convId, remoteSafe)));
     if (resumable && Array.isArray(r.history) && r.history.length) {
-      saveAgentResume(convId, { prompt, remoteSafe, profile, history: r.history, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
+      saveAgentResume(convId, { prompt, remoteSafe, profile, history: r.history, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
     } else if (r.reason === 'done') {
       deleteAgentResume(convId);
     }
@@ -458,6 +468,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     } else {
       let stopText;
       if (r.reason === 'generation-loop') stopText = 'зацикливание генерации';
+      else if (r.reason === 'workspace-permission') stopText = r.error || 'доступ к рабочей директории отклонён';
       else if (r.reason === 'output-limit') stopText = 'достигнут лимит выходных токенов';
       else if (r.reason === 'max-steps') stopText = 'лимит шагов (' + (r.limit || '?') + ')';
       else if (r.reason === 'agent-error') stopText = 'внутренняя ошибка агента: ' + (r.error || 'см. data/errors.log');
@@ -479,7 +490,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     lastChatResult = result; // --agent-verify читает результат на main-стороне
     return { ...result, reasoning: finalReasoning, workspace: work, model: modelLabel, retries: r.retries,
       loopStops: r.loopStops, loopChannel: r.loopChannel,
-      stopReason: r.reason === 'generation-loop' ? 'repetition' : null,
+      stopReason: r.reason === 'generation-loop' ? 'repetition' : r.reason === 'workspace-permission' ? 'workspace-permission' : null,
       offerDelegation: !remoteSafe && r.reason === 'generation-loop' && r.loopStops > 1 };
 
   } catch (e) {
@@ -580,6 +591,52 @@ function emergencyStop() {
 
 // ---------- IPC ----------
 function registerIpc() {
+  const projectState = () => ({ ok: true, projects: projectPermissions.list().map((project) => ({
+    ...project, activeTask: projectPermissions.chat(activeProjectTurn).active === project.id ? activeProjectTurn : null,
+  })),
+    active: projectPermissions.chat(currentConvId).active, remote: remoteConversation(currentConvId) });
+  ipcMain.handle('project:permissions', async (evt, input = {}) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const convId = currentConvId;
+    try {
+      if (input.action === 'pick') {
+        const picked = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
+        if (picked.canceled) return projectState();
+        input = { ...input, action: 'add', root: picked.filePaths[0] };
+      }
+      if (input.activate && (convId !== currentConvId || remoteConversation(convId) || !convId || currentAbort)) {
+        throw new Error('Выбор проекта доступен в локальном чате без активной задачи');
+      }
+      if (input.action === 'add') {
+        const id = projectPermissions.add(input.root);
+        if (input.activate) projectPermissions.bind(convId, id);
+      }
+      if (input.action === 'bind') {
+        if (!convId || remoteConversation(convId) || currentAbort) throw new Error('Выбор проекта доступен в локальном чате без активной задачи');
+        projectPermissions.bind(convId, input.id);
+      }
+      if (input.action === 'save' || input.action === 'remove') {
+        if (projectPermissions.chat(activeProjectTurn).used.includes(input.id)) currentAbort?.abort();
+        if (input.action === 'save') projectPermissions.set(input.id, input.permissions);
+        else projectPermissions.remove(input.id);
+        for (const chatId of projectPermissions.chatsFor(input.id)) {
+          if (!projectPermissions.canShare(chatId)) {
+            for (const task of delegation?.list(chatId) || []) delegation.cancel(task.task_id);
+          }
+        }
+      }
+      if (input.action === 'open') {
+        const target = projectPermissions.list().find(({ id, available }) => id === input.id && available);
+        if (!target) throw new Error('Директория недоступна');
+        const error = await shell.openPath(target.root);
+        if (error) throw new Error(error);
+      }
+      return projectState();
+    } catch (error) {
+      return { ...projectState(), ok: false, error: error.message };
+    }
+  });
+
   require('../telegram/ipc').register(ipcMain);
   workspace.register(ipcMain);
   const fromMainFrame = (evt) => win && evt.sender === win.webContents && evt.senderFrame === win.webContents.mainFrame;
@@ -671,14 +728,16 @@ function registerIpc() {
     const format = path.extname(name).slice(1).toLowerCase();
     if (!inputFormats.has(format)) return { ok: false, error: 'Формат не поддерживается' };
     const cfg = config.getConfig();
-    const base = config.resolvePath(cfg.safety?.sandboxRoot || cfg.paths?.projectsDir || 'data/projects');
+    const scope = projectPermissions.scope(projectPermissions.chat(currentConvId).active);
+    const base = scope?.root || config.resolvePath(cfg.safety?.sandboxRoot || cfg.paths?.projectsDir || 'data/projects');
     const filename = 'document-' + randomUUID() + '.' + format;
     try {
-      await fs.promises.mkdir(base, { recursive: true });
-      await fs.promises.writeFile(path.join(base, filename), bytes, { flag: 'wx' });
+      if (!scope) await fs.promises.mkdir(base, { recursive: true });
+      const target = scope ? scope.check(filename, 'create') : path.join(base, filename);
+      fs.writeFileSync(target, bytes, { flag: 'wx' });
       return { ok: true, path: filename };
-    } catch {
-      return { ok: false, error: 'Не удалось сохранить копию документа' };
+    } catch (error) {
+      return { ok: false, error: error.code === 'ACCESS_DENIED' ? error.message : 'Не удалось сохранить копию документа' };
     }
   });
   ipcMain.handle('browser:settings', (evt) => {
@@ -859,7 +918,9 @@ function registerIpc() {
     try {
       const lan = !routed && useRemoteChat(remoteSafe);
       const external = routed && routed.id !== 'local';
-      const provider = lan ? remoteControl.clientProvider(remoteSettings) : routed ? undefined : primaryProvider(remoteSafe);
+      const share = projectPermissions.canShare(convId);
+      if ((lan || external) && !share) return { ok: false, code: 'ACCESS_DENIED', error: 'Передача истории проекта внешнему исполнителю запрещена', convId };
+      const provider = lan ? remoteControl.clientProvider(remoteSettings) : routed || !share ? null : primaryProvider(remoteSafe);
       let reqMsgs = lan ? remoteControl.textMessages(payload.messages) : payload.messages || [];
       // 1) Сохраняем сообщение пользователя в историю (SQLite).
       let userText = '';
@@ -1055,6 +1116,7 @@ function registerIpc() {
     const controller = new AbortController();
     const convId = currentConvId;
     currentAbort = controller;
+    activeProjectTurn = convId;
     try {
       const remoteSafe = remoteConversation(convId);
       const last = Array.isArray(payload?.messages) ? payload.messages.findLast((message) => message?.role === 'user') : null;
@@ -1070,6 +1132,7 @@ function registerIpc() {
     } catch (e) {
       return { ok: false, aborted: controller.signal.aborted, error: controller.signal.aborted ? 'остановлено' : 'Очередь или проверка безопасности недоступна' };
     } finally {
+      activeProjectTurn = null;
       if (currentAbort === controller) currentAbort = null;
     }
   });
@@ -1151,12 +1214,16 @@ function registerIpc() {
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется', convId };
     const controller = new AbortController();
     currentAbort = controller;
+    activeProjectTurn = convId;
     try {
       const r = await telegramGate.gate(async () => {
         const remoteSafe = remoteConversation(convId);
         const state = loadAgentResume(convId, remoteSafe);
         if (!state || !Array.isArray(state.history) || state.history.length === 0) {
           return { ok: false, error: 'нет сохранённого состояния задачи', convId };
+        }
+        if ((state.workspaceId ?? null) !== projectPermissions.chat(convId).active) {
+          return { ok: false, error: 'Откройте прежний проект, чтобы продолжить задачу', convId };
         }
         if (store && convId) {
           try {
@@ -1183,6 +1250,7 @@ function registerIpc() {
       }
       return { ok: false, aborted: controller.signal.aborted, error: controller.signal.aborted ? 'остановлено' : 'Очередь или проверка безопасности недоступна', convId };
     } finally {
+      activeProjectTurn = null;
       if (currentAbort === controller) currentAbort = null;
     }
   });
@@ -1362,7 +1430,7 @@ function initDb() {
 async function initTools() {
   try {
     const cfg = config.getConfig();
-    const reg = toolsIndex.buildTools(cfg, { getBrowserSession: () => browserSettings });
+    const reg = toolsIndex.buildTools(cfg, { getBrowserSession: () => browserSettings, protect: projectPermissions.protect, hasProjects: projectPermissions.hasProjects });
     closeMcp = await toolsIndex.addMcpTools(
       reg,
       (cfg.mcp && cfg.mcp.servers) || [],

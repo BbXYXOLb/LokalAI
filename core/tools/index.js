@@ -18,35 +18,37 @@ function buildTools(cfg, opts = {}) {
   const limits = cfg2.limits || {};
   const paths = cfg2.paths || {};
   const webCfg = cfg2.web || {};
-  const sandboxRoot = config.resolvePath(safety.sandboxRoot || paths.projectsDir || 'data/projects');
-  const projectsDir = config.resolvePath(paths.projectsDir || 'data/projects');
+  const check = opts.scope?.check;
+  const protect = opts.scope ? undefined : opts.protect;
+  const sandboxRoot = opts.scope?.root || config.resolvePath(safety.sandboxRoot || paths.projectsDir || 'data/projects');
+  const projectsDir = opts.scope?.root || config.resolvePath(paths.projectsDir || 'data/projects');
   const profileDir = config.resolvePath(paths.browserProfile || 'data/browser');
 
   const registry = registryMod.createRegistry();
 
-  const browser = browserTools.createBrowserTools({
-    profileDir, createAdapter: opts.createBrowserAdapter, getSession: opts.getBrowserSession,
+  const browser = opts.scope ? { tools: [] } : browserTools.createBrowserTools({
+    profileDir, protect, hasProjects: opts.hasProjects, createAdapter: opts.createBrowserAdapter, getSession: opts.getBrowserSession,
   });
 
   const fsList = fsTools.createFsTools({
-    sandboxRoot,
+    check, protect, sandboxRoot,
     allowedReadPaths: safety.allowedReadPaths || [],
     allowedWritePaths: safety.allowedWritePaths || [],
     maxReadChars: limits.maxToolResultChars || 20000,
   });
 
   const documents = createDocumentTools({
-    sandboxRoot, allowedReadPaths: safety.allowedReadPaths, allowedWritePaths: safety.allowedWritePaths,
+    check, protect, sandboxRoot, allowedReadPaths: safety.allowedReadPaths, allowedWritePaths: safety.allowedWritePaths,
   });
   const termList = terminalTools.createTerminalTools({
-    sandboxRoot,
+    check, protect, sandboxRoot,
     timeoutMs: 60000,
     maxOutputChars: limits.maxToolResultChars || 20000,
     blockedPatterns: safety.blockedCommandPatterns || [],
   });
 
   const projList = projectTools.createProjectTools({
-    projectsDir,
+    check, protect, projectsDir,
     runTerminal: (cmd, cwd) => {
       const tool = registry.get('terminal.run');
       return tool.run({ cmd, cwd });
@@ -57,7 +59,7 @@ function buildTools(cfg, opts = {}) {
 
   // Web (web.search / web.read) — выключается настройкой web.enabled=false.
   let webList = [];
-  if (webCfg.enabled !== false) {
+  if (!opts.scope && webCfg.enabled !== false) {
     webList = webTools.createWebTools({
       maxResults: webCfg.maxResults || 8,
       maxChars: limits.maxToolResultChars || 20000,
@@ -65,7 +67,7 @@ function buildTools(cfg, opts = {}) {
     });
   }
 
-  for (const t of fsList.concat(termList, projList, browserList, webList, documents)) registry.register(t);
+  for (const t of fsList.concat(termList, projList, browserList, webList, documents)) registry.register(opts.scope ? { ...t, parallel: false } : t);
   if (browser.close) {
     // Браузер (playwright) закрывается вместе с реестром инструментов.
     const origClose = registry.close.bind(registry);

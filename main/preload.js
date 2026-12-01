@@ -21,6 +21,7 @@ const INVOKE_CHANNELS = [
   'models:cancel',
   'workspace:projects',
   'workspace:tools',
+  'project:permissions',
   'workspace:automation',
   'workspace:policy',
   'workspace:logs',

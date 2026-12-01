@@ -231,7 +231,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
         throw error;
       }
     }
-    function tools(registry, signal) {
+    function tools(registry, signal, scope, hasProjects = false) {
       return {
         openai: () => registry.openai(),
         // Метаданные инструмента для агента (ARCHITECTURE.md §8): parallel —
@@ -250,7 +250,9 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           const provider = name.startsWith('delegate.') && typeof args?.provider === 'string' ? redactText(args.provider) : undefined;
           event('tool', { id, state: 'running', name, provider, description, args: redactSecrets(argsPreview.text), step: calls, limit });
           const start = performance.now();
-          const selected = await mode(name);
+          const policy = await mode(name);
+          const unrestricted = /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
+          const selected = policy !== 'deny' && unrestricted && hasProjects ? 'confirm' : policy;
           let response;
           let state;
           if (signal.aborted) state = 'stopped';
@@ -266,7 +268,9 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
                   type: 'warning',
                   title: 'Подтверждение действия',
                   message: name,
-                  detail: description + '\n\n' + exact.text,
+                  detail: (unrestricted && hasProjects
+                    ? 'Команда получает права процесса LokalAI и может читать, изменять и передавать данные за пределами проекта. Проверьте команду и её скрипты.\n\n' : '') +
+                    description + '\n\n' + exact.text,
                   buttons: ['Отклонить', 'Выполнить один раз'],
                   defaultId: 0,
                   cancelId: 0,
@@ -281,7 +285,21 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           }
           if (signal.aborted) state = 'stopped';
           if (!state) {
-            response = await registry.call(name, args);
+            const call = () => signal.aborted ? { ok: false, error: 'Действие остановлено' } : registry.call(name, args);
+            response = scope ? await scope.run(call, async (request) => {
+              const owner = getWindow();
+              if (signal.aborted || !owner || owner.isDestroyed() || !owner.isVisible()) return null;
+              event('tool', { id, state: 'approval', name, step: calls, limit });
+              try {
+                const answer = await dialog.showMessageBox(owner, {
+                  type: 'warning', title: 'Доступ к рабочей директории',
+                  message: request.operation + ' · ' + request.path,
+                  detail: 'Доступ на сессию или постоянно применяется ко всей папке ' + scope.root,
+                  buttons: ['Отклонить', 'Один раз', 'На сессию', 'Постоянно'], defaultId: 0, cancelId: 0, noLink: true, signal,
+                });
+                return signal.aborted ? null : [null, 'once', 'session', 'always'][answer.response];
+              } catch { return null; }
+            }) : await call();
             state = signal.aborted ? 'stopped' :
               response.ok && !(typeof response.result?.exit === 'number' && response.result.exit !== 0) ? 'done' : 'error';
           } else {

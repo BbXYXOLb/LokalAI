@@ -174,6 +174,7 @@ function createAgent(opts = {}) {
       const resumable =
         reason === 'max-steps' ||
         reason === 'output-limit' ||
+        reason === 'workspace-permission' ||
         reason === 'generation-loop' ||
         reason === 'same-action-repeated' ||
         reason === 'action-cycle' ||
@@ -388,7 +389,7 @@ function createAgent(opts = {}) {
 
         // Tool-сообщение для модели (OpenAI-формат, tool_call_id — тот же,
         // что в tool_calls ассистента выше).
-        return { v, message: { role: 'tool', tool_call_id: modelToolCalls[ti].id, content } };
+        return { v, denied: call.code === 'ACCESS_DENIED' ? call.error : null, message: { role: 'tool', tool_call_id: modelToolCalls[ti].id, content } };
       }
 
       if (parallelBatch) {
@@ -399,18 +400,21 @@ function createAgent(opts = {}) {
         if (signal && signal.aborted) return finish(null, 'aborted');
         messages.push(...verdicts.map((result) => result.message));
         if (opts.onCheckpoint) opts.onCheckpoint(messages);
+        const denied = verdicts.find((verdict) => verdict.denied);
+        if (denied) return finish(lastContent, 'workspace-permission', new Error(denied.denied));
         const failed = verdicts.find(({ v }) => !v.ok);
         if (failed) return finish(lastContent || null, failed.v.reason); // частичный
       } else {
         for (let ti = 0; ti < toolCalls.length; ti++) {
           if (signal && signal.aborted) return finish(null, 'aborted');
-          const { v, message } = await runTool(ti);
+          const { v, denied, message } = await runTool(ti);
           messages.push(message);
           if (ti === toolCalls.length - 1 && opts.onCheckpoint) opts.onCheckpoint(messages);
-          if (!v.ok) {
+          if (!v.ok || denied) {
             for (const skipped of modelToolCalls.slice(ti + 1)) {
-              messages.push({ role: 'tool', tool_call_id: skipped.id, content: 'Вызов пропущен защитой от повторов.' });
+              messages.push({ role: 'tool', tool_call_id: skipped.id, content: denied ? 'Вызов пропущен: доступ отклонён.' : 'Вызов пропущен защитой от повторов.' });
             }
+            if (denied) return finish(lastContent, 'workspace-permission', new Error(denied));
             return finish(lastContent || null, v.reason); // частичный результат
           }
         }

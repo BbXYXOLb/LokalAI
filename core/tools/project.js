@@ -14,30 +14,34 @@ function createProjectTools(opts = {}) {
   function projectPath(name) {
     const n = String(name || '').trim();
     if (!SAFE_NAME.test(n)) throw new Error('недопустимое имя проекта: ' + n);
-    return path.resolve(projectsDir, n);
+    return opts.check ? opts.check(n, 'create') : path.resolve(projectsDir, n);
   }
 
   // run/test: имя не строже SAFE_NAME (важно, что каталог существует),
   // но должен оставаться внутри песочницы.
   function existingProjectDir(name) {
     const n = String(name || '').trim();
+    if (opts.check) return opts.check(n || '.', 'terminal');
     if (!n || n === '.' || n === '..') throw new Error('недопустимое имя проекта: ' + n);
     const base = path.resolve(projectsDir);
     const p = path.resolve(base, n);
     if (p !== base && !p.startsWith(base + path.sep)) throw new Error('недопустимое имя проекта: ' + n);
+    opts.protect?.(p, 'terminal');
     if (!fs.existsSync(p) || !fs.statSync(p).isDirectory()) throw new Error('проект не найден: ' + n);
     return p;
   }
 
   function skeleton(name, type) {
     const dir = projectPath(name);
+    opts.protect?.(dir, 'create');
     fs.mkdirSync(dir, { recursive: true });
     const created = [];
     const w = (rel, content) => {
-      const p = path.join(dir, rel);
+      const p = opts.check ? opts.check(path.join(dir, rel), 'create') : path.join(dir, rel);
+      opts.protect?.(p, 'create');
       fs.mkdirSync(path.dirname(p), { recursive: true });
       if (!fs.existsSync(p)) {
-        fs.writeFileSync(p, content, 'utf8');
+        fs.writeFileSync(p, content, { encoding: 'utf8', flag: 'wx' });
         created.push(rel);
       }
     };
@@ -59,7 +63,8 @@ function createProjectTools(opts = {}) {
       description: 'Список проектов в песочнице (data/projects).',
       inputSchema: { type: 'object', properties: {} },
       run() {
-        fs.mkdirSync(projectsDir, { recursive: true });
+        if (opts.check) opts.check('.', 'list');
+        else fs.mkdirSync(projectsDir, { recursive: true });
         const entries = fs
           .readdirSync(projectsDir, { withFileTypes: true })
           .filter((e) => e.isDirectory())

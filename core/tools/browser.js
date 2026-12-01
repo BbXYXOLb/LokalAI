@@ -125,14 +125,21 @@ function createBrowserTools(opts = {}) {
       type: 'object',
       properties: { url: { type: 'string', description: 'URL' } },
       required: ['url'],
-    }, (a, args) => a.goto(String(args && args.url))),
+    }, (a, args) => {
+      const url = String(args?.url);
+      if (opts.hasProjects?.() && !['http:', 'https:'].includes(new URL(url).protocol)) throw new Error('Включены рабочие директории: браузер поддерживает только HTTP и HTTPS');
+      return a.goto(url);
+    }),
     mk('browser.screenshot', 'Скриншот страницы (PNG).', {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Путь для PNG (по умолчанию data/browser)' },
         fullPage: { type: 'boolean', description: 'Вся страница (не только видимая)' },
       },
-    }, (a, args) => a.screenshot(args || {})),
+    }, (a, args) => {
+      if (args?.path) opts.protect?.(path.resolve(args.path), 'edit');
+      return a.screenshot(args || {});
+    }),
     mk('browser.eval', 'Выполнить JS-выражение в контексте страницы.', {
       type: 'object',
       properties: { expression: { type: 'string', description: 'JS-выражение' } },

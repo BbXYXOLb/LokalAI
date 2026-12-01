@@ -240,6 +240,32 @@ async function main() {
     await page.getByText('Выключен. При включении', { exact: false }).waitFor();
     assert.equal((await page.evaluate(() => window.api.invoke('workspace:automation'))).enabled, false);
     assert.equal(await page.getByRole('combobox', { name: 'Разрешение · terminal.run' }).inputValue(), 'confirm');
+    const projectRoot = path.join(copy, 'Проект с пробелами');
+    await fs.mkdir(projectRoot);
+    await fs.writeFile(path.join(projectRoot, 'workspace-fixture.txt'), 'тест');
+    await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await page.getByRole('button', { name: 'Рабочие директории', exact: true }).click();
+    await page.getByLabel('Абсолютный путь').fill(projectRoot);
+    await page.getByRole('button', { name: 'Добавить', exact: true }).click();
+    const card = page.locator('#project-permission-list form');
+    await card.getByRole('heading', { name: 'Проект с пробелами' }).waitFor();
+    assert.equal(await card.getByLabel('Чтение файлов').isChecked(), true);
+    assert.equal(await card.getByLabel('Редактирование').isChecked(), false);
+    await page.getByRole('button', { name: 'Чаты', exact: true }).click();
+    const projectSelect = page.getByLabel('Рабочая директория чата');
+    await projectSelect.selectOption({ label: 'Проект с пробелами' });
+    await page.waitForFunction((root) => document.querySelector('#project-chat-path').textContent === root, projectRoot);
+    await page.evaluate(() => window.api.invoke('workspace:policy', { name: 'fs.list', mode: 'allow' }));
+    const projectReply = await page.evaluate(() => window.api.invoke('chat:send', {
+      messages: [{ role: 'user', content: 'Покажи файлы проекта' }],
+    }));
+    assert.equal(projectReply.ok, true);
+    assert.match(requests.at(-1).messages.at(-1).content, /workspace-fixture\.txt/);
+    assert.ok(!requests.at(-1).tools.some((tool) => tool.function.name.startsWith('delegate.')));
+    const externalReply = await page.evaluate(() => window.api.invoke('chat:send', {
+      messages: [{ role: 'user', content: '@deepseek Данные из этого проекта' }],
+    }));
+    assert.equal(externalReply.code, 'ACCESS_DENIED');
     console.log('WORKSPACE-ELECTRON PASS');
   } finally {
     await closeApplication();
