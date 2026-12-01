@@ -133,12 +133,17 @@ async function main() {
     await page.getByText(/Запросов 3 · Токенов 36/).waitFor();
     assert.equal(providerRequests[2].messages.at(-1).content, 'Текст из панели');
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
+    await page.locator('#generation-chat-profile').selectOption('coding');
+    const delegationStart = localRequests.length;
     await send('@local Запусти задачи');
     await page.getByText('Локальная модель продолжила работу').waitFor();
     await page.getByRole('button', { name: 'Модели', exact: true }).click();
     const active = page.locator('#provider-tasks .provider-entry').filter({ hasText: 'Выполняется' });
     await active.nth(1).waitFor();
-    const tools = localRequests.at(-1).messages.filter(({ role }) => role === 'tool');
+    const delegationRequests = localRequests.slice(delegationStart);
+    assert.equal(delegationRequests.length, 2);
+    assert.ok(delegationRequests.every(({ temperature, max_tokens }) => temperature === 0.25 && max_tokens === 8192));
+    const tools = delegationRequests.at(-1).messages.filter(({ role }) => role === 'tool');
     const first = JSON.parse(tools[0].content).result.task_id;
     const second = JSON.parse(tools[1].content).result.task_id;
     assert.notEqual(first, second);

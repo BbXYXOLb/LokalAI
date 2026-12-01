@@ -19,6 +19,8 @@ function assert(cond, msg) {
 (async () => {
   const PORT = 9901;
   const MOCK = `node ${path.join(__dirname, '..', 'tools', 'mock-server.js')}`;
+  engine.setMode('wsl');
+  const realBefore = await engine.status();
   engine.setMode('local');
   try {
     // Чистое состояние: тест не зависит от накопленного счёта перезапусков
@@ -71,7 +73,7 @@ function assert(cond, msg) {
 
   // реальный сервер не должен пострадать
   const real = await engine.status();
-  assert(real.mode === 'wsl' && real.running === true, 'реальный сервер не пострадал');
+  assert(real.mode === 'wsl' && real.port === realBefore.port && real.running === realBefore.running, 'реальный сервер не пострадал');
 
   console.log('SUPERVISOR MOCK: PASS');
 })().catch((e) => {

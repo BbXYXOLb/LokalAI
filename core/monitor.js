@@ -20,7 +20,9 @@ function parseGpuLine(line) {
 function gpu() {
   try {
     const r = spawnSync('nvidia-smi', ['--query-gpu=' + GPU_FIELDS, '--format=csv,noheader,nounits'], { encoding: 'utf8', timeout: 8000 });
-    if (r.status !== 0) return { ok: false, error: (r.stderr || '').trim() };
+    if (r.status !== 0) {
+      return { ok: false, error: r.error?.message || (r.stderr || '').trim() || 'nvidia-smi завершился без результата' };
+    }
     const line = (r.stdout || '').trim().split('\n')[0];
     if (!line) return { ok: false, error: 'пустой вывод' };
     return parseGpuLine(line);
@@ -47,7 +49,7 @@ function gpuAsync() {
     p.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, error: String(e && e.message ? e.message : e) }); });
     p.on('close', (code) => {
       clearTimeout(timer);
-      if (code !== 0) { resolve({ ok: false, error: (err || '').trim() }); return; }
+      if (code !== 0) { resolve({ ok: false, error: err.trim() || 'nvidia-smi завершился без результата' }); return; }
       const line = (out || '').trim().split('\n')[0];
       if (!line) { resolve({ ok: false, error: 'пустой вывод' }); return; }
       resolve(parseGpuLine(line));

@@ -4,6 +4,7 @@
 // запускается/останавливается (pid alive -> dead).
 // Запуск: node tests\lifecycle-mock.js
 const path = require('path');
+const { setTimeout: delay } = require('node:timers/promises');
 const engine = require('../core/engine');
 
 function assert(cond, msg) {
@@ -21,6 +22,8 @@ function pidAlive(pid) {
 (async () => {
   const PORT = 9901;
   const MOCK = `node ${path.join(__dirname, '..', 'tools', 'mock-server.js')}`;
+  engine.setMode('wsl');
+  const realBefore = await engine.status();
   engine.setMode('local');
   try {
     // 1) старт
@@ -44,7 +47,9 @@ function pidAlive(pid) {
     assert(r2.stopped === true, 'stop: остановлен');
     const s2 = await engine.status();
     assert(s2.running === false, 'stop: running=false');
-    assert(pidAlive(s2.pid || -1) === false, 'stop: pid мертв');
+    assert(s2.pid == null, 'stop: pid удалён из состояния');
+    for (let attempt = 0; attempt < 30 && pidAlive(r1.status.pid); attempt++) await delay(100);
+    assert(!pidAlive(r1.status.pid), 'stop: исходный процесс завершён');
 
     // 4) рестарт (команда/порт берутся из state — повторный startLocal без аргументов)
     console.log('--- start mock again ---');
@@ -66,8 +71,8 @@ function pidAlive(pid) {
 
   // 6) реальный сервер (wsl) не должен пострадать
   const real = await engine.status();
-  assert(real.mode === 'wsl' && real.port === 8003, 'real: режим wsl, порт 8003');
-  assert(real.running === true, 'real: реальный сервер всё ещё работает');
+  assert(real.mode === 'wsl' && real.port === realBefore.port, 'real: адрес WSL сохранён');
+  assert(real.running === realBefore.running, 'real: состояние сервера WSL сохранено');
 
   console.log('LIFECYCLE MOCK: PASS');
 })().catch((e) => {
