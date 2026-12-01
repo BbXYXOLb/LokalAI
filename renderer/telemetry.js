@@ -152,7 +152,7 @@ window.WorkspaceTelemetry = (() => {
       if (item.kind === 'tool') return item.name || 'Инструмент';
       if (item.kind === 'model') return item.summary ? 'Суммаризация' : 'Запрос к модели' + (item.step ? ' №' + item.step : '');
       if (item.kind === 'compression') return 'Сжатие контекста';
-      if (item.kind === 'retry') return 'Повтор запроса';
+      if (item.kind === 'retry') return 'Повтор запроса' + (number(item.attempt) ? ' ' + item.attempt : '');
       if (item.kind === 'limit') return 'Увеличен лимит шагов';
       if (item.kind === 'plan') return 'План выполнения';
       return 'Действие агента';

@@ -6,7 +6,7 @@ const { createHash } = require('node:crypto');
 const config = require('./config');
 const net = require('./net');
 const ollama = require('./ollama');
-const { repeated } = require('./generation');
+const { repeated, createLoopDetector } = require('./generation-loop');
 
 function eng() {
   return config.getConfig().engine;
@@ -58,7 +58,7 @@ function normalizeToolCalls(raw) {
         /* оставляем строкой */
       }
     }
-    out.push({ id: tc.id || null, name: String(tc.function.name), arguments: args == null ? {} : args });
+    out.push({ id: tc.id || null, name: String(tc.function.name), arguments: args === undefined ? {} : args === null ? 'null' : args });
   }
   return out.length ? out : null;
 }
@@ -221,16 +221,33 @@ function chatStream(messages, opts = {}) {
     // Сигнал отмены: принимаем и AbortSignal, и AbortController (в новых
     // Node контроллер уже не наследует EventTarget — listener только на
     // самом сигнале).
-    let abortSignal = null;
-    if (opts.signal) {
-      abortSignal =
-        typeof opts.signal.addEventListener === 'function'
-          ? opts.signal
-          : opts.signal.signal || null;
-    }
+    const userSignal = opts.signal?.signal || opts.signal;
+    const requestController = new AbortController();
+    const abortSignal = userSignal ? AbortSignal.any([userSignal, requestController.signal]) : requestController.signal;
+    const detectors = new Map();
+    let terminalFrame = false;
+    let doneMarker = false;
+    let loopChannel;
     const onAbort = () => {
-      if (req) req.destroy();
+      if (loopChannel) {
+        req?.destroy();
+        finish(null, { content: '', reasoning: '', toolCalls: null, finishReason: 'repetition', loopChannel });
+      } else {
+        req?.destroy();
+        finish(null, { toolCalls: null, aborted: true });
+      }
     };
+    function feed(channel, delta) {
+      if (opts.detectRepetition === false || !delta) return false;
+      if (!detectors.has(channel)) detectors.set(channel, createLoopDetector());
+      if (!detectors.get(channel).add(delta)) return false;
+      stopLoop(channel);
+      return true;
+    }
+    function stopLoop(channel) {
+      loopChannel = channel;
+      requestController.abort();
+    }
     const finalizeToolCalls = () => {
       if (!toolCallsAcc) return null;
       const out = [];
@@ -244,7 +261,7 @@ function chatStream(messages, opts = {}) {
             /* оставляем строкой */
           }
         }
-        out.push({ id: slot.id, name: originalName(slot.name), arguments: args == null ? {} : args });
+        out.push({ id: slot.id, name: originalName(slot.name), arguments: args === undefined ? {} : args === null ? 'null' : args });
       }
       return out.length ? out : null;
     };
@@ -258,7 +275,7 @@ function chatStream(messages, opts = {}) {
           /* ignore */
         }
       }
-      if (req) req.removeAllListeners();
+
       if (err) reject(err);
       else
         resolve(
@@ -276,7 +293,7 @@ function chatStream(messages, opts = {}) {
           )
         );
     };
-    const abortedByUser = () => !!(abortSignal && abortSignal.aborted);
+    const abortedByUser = () => !!userSignal?.aborted;
 
     req = transport.request(
       url,
@@ -314,7 +331,8 @@ function chatStream(messages, opts = {}) {
             line = line.replace(/\r$/, '');
             if (!line.startsWith('data:')) continue;
             const dataStr = line.slice(5).trim();
-            if (dataStr === '[DONE]') continue;
+            if (doneMarker) continue;
+            if (dataStr === '[DONE]') { terminalFrame = doneMarker = true; continue; }
             try {
               const evt = JSON.parse(dataStr);
               if (evt.error) {
@@ -324,24 +342,21 @@ function chatStream(messages, opts = {}) {
                 return;
               }
               const ch = evt.choices && evt.choices[0];
-              if (ch?.finish_reason) finishReason = ch.finish_reason;
+              if (ch?.finish_reason) { finishReason = ch.finish_reason; terminalFrame = true; }
               const d = ch && ch.delta ? ch.delta : {};
               const rDelta = d.reasoning_content || d.reasoning || '';
+              if (feed('reasoning', rDelta)) return;
               if (rDelta) {
                 if (firstTokenAt == null) firstTokenAt = Date.now();
                 reasoning += rDelta;
                 if (opts.onReasoningDelta) opts.onReasoningDelta(rDelta, reasoning);
               }
               const delta = d.content || '';
+              if (feed('content', delta)) return;
               if (delta) {
                 if (firstTokenAt == null) firstTokenAt = Date.now();
                 content += delta;
                 if (opts.onDelta) opts.onDelta(delta, content);
-              }
-              if (opts.detectRepetition && ((delta && repeated(content)) || (rDelta && repeated(reasoning)))) {
-                finish(null, { finishReason: 'repetition' });
-                res.destroy();
-                return;
               }
               // tool_calls по дельтам: index + фрагменты name/arguments.
               if (Array.isArray(d.tool_calls)) {
@@ -349,6 +364,7 @@ function chatStream(messages, opts = {}) {
                 for (const t of d.tool_calls) {
                   if (!t) continue;
                   const idx = t.index != null ? t.index : 0;
+                  if (!Number.isInteger(idx) || idx < 0 || idx > 255) { finishReason = 'incomplete-tool-call'; continue; }
                   if (!toolCallsAcc) toolCallsAcc = [];
                   if (!toolCallsAcc[idx]) toolCallsAcc[idx] = { id: null, name: '', arguments: '' };
                   const slot = toolCallsAcc[idx];
@@ -356,12 +372,8 @@ function chatStream(messages, opts = {}) {
                   if (t.function) {
                     if (t.function.name) slot.name += t.function.name;
                     if (typeof t.function.arguments === 'string') {
+                      if (feed('tool:' + idx, t.function.arguments)) return;
                       slot.arguments += t.function.arguments;
-                      if (opts.detectRepetition && repeated(slot.arguments)) {
-                        finish(null, { finishReason: 'repetition' });
-                        res.destroy();
-                        return;
-                      }
                     }
                   }
                 }
@@ -378,7 +390,14 @@ function chatStream(messages, opts = {}) {
             }
           }
         });
-        res.on('end', () => finish(null));
+        res.on('end', () => {
+          for (const [channel, detector] of detectors) {
+            if (detector.finish()) { stopLoop(channel); return; }
+          }
+          if (toolCallsAcc && (finishReason === 'incomplete-tool-call' || !terminalFrame || Array.from(toolCallsAcc).some((slot) => !slot?.name))) {
+            finish(null, { toolCalls: null, finishReason: 'incomplete-tool-call' });
+          } else finish(null);
+        });
         res.on('error', () => finish(abortedByUser() ? null : new Error('stream error (ошибка потока)')));
       }
     );
@@ -395,7 +414,7 @@ function chatStream(messages, opts = {}) {
     if (opts.timeoutMs) req.setTimeout(opts.timeoutMs, () => req.destroy(new Error('stream timeout')));
     if (abortSignal) {
       try {
-        if (abortSignal.aborted) req.destroy(new Error('aborted'));
+        if (abortSignal.aborted) { onAbort(); return; }
         else abortSignal.addEventListener('abort', onAbort);
       } catch (err) {
         /* ignore */

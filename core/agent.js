@@ -34,6 +34,7 @@
 // завершается reason='agent-error' (в r.error — текст ошибки).
 const loopguard = require('./loop-guard');
 const { sampling } = require('./generation');
+const { retrySampling, badToolBatch } = require('./generation-loop');
 const compress = require('./compress');
 const errorlog = require('./error-log');
 
@@ -97,6 +98,7 @@ function createAgent(opts = {}) {
   const guard = loopguard.createLoopGuard(Object.assign({}, safety, { maxLoops: 0 }));
   const generation = opts.generation;
   const maxRetries = generation?.retries || 0;
+  const maxLoopRetries = generation?.retries ?? 2;
   let lastSteps = [];
 
   // Метаданные инструмента для параллельной партии (parallel-флаг,
@@ -160,6 +162,9 @@ function createAgent(opts = {}) {
     compression = { did: false, before: 0, after: 0 };
     let stepNo = 0;
     let llmCalls = 0;
+    let retries = 0;
+    let loopStops = 0;
+    let loopChannel;
     let lastCompressionAttempt = -Infinity;
     let lastContent = ''; // последний текст модели (передаётся при max-steps)
 
@@ -169,6 +174,7 @@ function createAgent(opts = {}) {
       const resumable =
         reason === 'max-steps' ||
         reason === 'output-limit' ||
+        reason === 'generation-loop' ||
         reason === 'same-action-repeated' ||
         reason === 'action-cycle' ||
         reason === 'max-loops';
@@ -179,7 +185,7 @@ function createAgent(opts = {}) {
         error: error ? String((error && error.message) || error) : undefined,
         steps,
         usage,
-        llmCalls,
+        llmCalls, retries, loopStops, loopChannel,
         limit: maxAgentSteps, // фактический (учитывая подъём для browser)
         partial: resumable && !!(content || lastContent),
         compression,
@@ -225,6 +231,7 @@ function createAgent(opts = {}) {
       if (llmCalls === 0 && opts.onCheckpoint) opts.onCheckpoint(messages);
       let res;
       let repair = false;
+      let loopAttempt = 0;
       for (let attempt = 0; ; attempt++) {
         if (signal?.aborted) return finish(lastContent, 'aborted');
         if (llmCalls >= maxAgentSteps) return finish(lastContent, 'max-steps');
@@ -232,28 +239,40 @@ function createAgent(opts = {}) {
         try {
           const request = repair ? [...messages, { role: 'user', content: 'Предыдущая генерация прервалась. Продолжи исходную задачу без повторов. Если нужен инструмент, отправь один полный JSON-объект аргументов.' }] : messages;
           res = await llm.chatComplete(request, {
-            ...(generation ? sampling(generation) : { temperature: opts.temperature ?? 0.2 }),
+            ...retrySampling(generation ? sampling(generation) : { temperature: opts.temperature ?? 0.2 }, loopAttempt),
             tools: schemas, signal, maxTokens: maxAgentTokens,
           });
           accumulateUsage(usage, res.usage);
           if (res.aborted) break;
-          const badArguments = res.toolCalls?.some((t) => typeof t.arguments === 'string' || Array.isArray(t.arguments) ||
-            (t.arguments != null && typeof t.arguments !== 'object'));
-          if (badArguments || (res.toolCalls?.length && res.finishReason === 'length') || res.finishReason === 'repetition') {
-            if (attempt < maxRetries && (res.finishReason === 'repetition' || generation?.repairJson)) {
+          if (res.finishReason === 'repetition') {
+            loopChannel = res.loopChannel;
+            loopStops++;
+            if (attempt < maxLoopRetries && llmCalls < maxAgentSteps) {
+              loopAttempt++;
+              retries++;
               repair = true;
-              sendStep({ kind: 'retry', step: llmCalls, error: 'Неполная или повторяющаяся генерация' });
+              sendStep({ kind: 'retry', step: llmCalls, attempt: retries, channel: loopChannel, error: 'Зацикливание генерации' });
               continue;
             }
-            return finish(lastContent, 'llm-error', new Error('Генерация прервана: некорректные аргументы или повтор текста'));
+            return finish(lastContent, 'generation-loop', new Error('Генерация остановлена: модель повторяет текст'));
+          }
+          if (badToolBatch(res)) {
+            if (attempt < maxRetries && llmCalls < maxAgentSteps && generation?.repairJson) {
+              repair = true;
+              retries++;
+              sendStep({ kind: 'retry', step: llmCalls, attempt: retries, error: 'Неполные или некорректные аргументы инструмента' });
+              continue;
+            }
+            return finish(lastContent, 'llm-error', new Error('Некорректные или незавершённые аргументы инструмента'));
           }
           break;
         } catch (e) {
           const message = String(e.message || e);
           const invalidJson = /failed to parse tool call arguments as json/i.test(message);
-          if (attempt < maxRetries && (invalidJson ? generation?.repairJson : /HTTP (408|429|5\d\d)|timeout|ECONNRESET|stream error/i.test(message))) {
+          if (attempt < maxRetries && llmCalls < maxAgentSteps && (invalidJson ? generation?.repairJson : /HTTP (408|429|5\d\d)|timeout|ETIMEDOUT|ECONNRESET|socket hang up|stream (error|closed)/i.test(message))) {
             repair ||= invalidJson;
-            sendStep({ kind: 'retry', step: llmCalls, error: invalidJson ? 'Некорректный JSON вызова' : 'Временная ошибка API' });
+            retries++;
+            sendStep({ kind: 'retry', step: llmCalls, attempt: retries, error: invalidJson ? 'Некорректный JSON вызова' : 'Временная ошибка API' });
             await require('node:timers/promises').setTimeout(250 * (attempt + 1), undefined, { signal }).catch(() => {});
             continue;
           }

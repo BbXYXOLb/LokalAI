@@ -10,6 +10,7 @@ const engine = require('../core/engine');
 const sup = require('../core/supervisor');
 const llm = require('../core/llm');
 const generation = require('../core/generation');
+const { retrySampling, badToolBatch } = require('../core/generation-loop');
 const modelNetwork = require('../core/model-network');
 const remoteControl = require('../core/remote-control');
 const { createRegistry } = require('../core/tools/registry');
@@ -161,12 +162,12 @@ function autoTitleConversation(convId, userText) {
 // Сжатие контекста выполняет главная модель текущего настольного диалога.
 function makeSummarizer(signal, activity, provider, settings) {
   return async (prompt) => {
-    const invoke = (opts) => llm.chatComplete([{ role: 'user', content: prompt }], opts);
+    const invoke = (opts) => (settings ? llm.chatStream : llm.chatComplete)([{ role: 'user', content: prompt }], opts);
     const maxTokens = settings ? Math.min(settings.summary, settings.reserve) : 1024;
     if (settings && compress.estimateTokens([{ content: prompt }]) + maxTokens > settings.budget) {
       throw new Error('Вход сводки не помещается в рабочий бюджет');
     }
-    const opts = { maxTokens, temperature: 0, signal, provider, cachePrompt: settings?.cache };
+    const opts = { maxTokens, temperature: 0, signal, provider, cachePrompt: settings?.cache, detectRepetition: settings?.repeatedText };
     const r = activity ? await activity.modelCall(invoke, opts, { summary: true }) : await invoke(opts);
     return (r && r.content) || '';
   };
@@ -220,7 +221,7 @@ function stepSummary(s) {
 
 // Причины остановки, при которых задачу можно продолжить.
 function isResumableReason(reason) {
-  return reason === 'max-steps' || reason === 'output-limit' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
+  return reason === 'max-steps' || reason === 'output-limit' || reason === 'generation-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
 }
 
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
@@ -262,14 +263,25 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
             onDelta: (delta, full) => collect('content', delta, full),
             onReasoningDelta: (delta, full) => collect('reasoning', delta, full),
           });
+          if (!reply.aborted && (reply.finishReason === 'repetition' || badToolBatch(reply))) {
+            draft = {};
+            finalReply = {};
+            publish('workspace:draft', { convId, discard: true });
+            return reply;
+          }
           flush();
           finalReply = { content: reply.content, reasoning: reply.reasoning };
-          if (!reply.aborted && (reply.toolCalls?.length || reply.finishReason === 'repetition')) {
+          if (!reply.aborted && reply.toolCalls?.length) {
             if (finalReply.content || finalReply.reasoning) intermediateReplies.push(finalReply);
             finalReply = {};
             publish('workspace:draft', { convId, stepComplete: true });
           }
           return reply;
+        } catch (error) {
+          draft = {};
+          finalReply = {};
+          publish('workspace:draft', { convId, discard: true });
+          throw error;
         } finally {
           flush();
         }
@@ -330,7 +342,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     const work = activity.snapshot();
     const agentInfo = {
       reason: r.reason,
-      llmCalls: r.llmCalls,
+      llmCalls: r.llmCalls, retries: r.retries, loopStops: r.loopStops, loopChannel: r.loopChannel,
       limit: r.limit,
       resumable,
       partial: !!r.partial,
@@ -389,7 +401,8 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       };
     } else {
       let stopText;
-      if (r.reason === 'output-limit') stopText = 'достигнут лимит выходных токенов';
+      if (r.reason === 'generation-loop') stopText = 'зацикливание генерации';
+      else if (r.reason === 'output-limit') stopText = 'достигнут лимит выходных токенов';
       else if (r.reason === 'max-steps') stopText = 'лимит шагов (' + (r.limit || '?') + ')';
       else if (r.reason === 'agent-error') stopText = 'внутренняя ошибка агента: ' + (r.error || 'см. data/errors.log');
       else if (r.reason === 'llm-error') stopText = 'ошибка модели: ' + (r.error || 'неизвестно');
@@ -408,7 +421,11 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       };
     }
     lastChatResult = result; // --agent-verify читает результат на main-стороне
-    return { ...result, reasoning: finalReasoning, workspace: work };
+    return { ...result, reasoning: finalReasoning, workspace: work, retries: r.retries,
+      loopStops: r.loopStops, loopChannel: r.loopChannel,
+      stopReason: r.reason === 'generation-loop' ? 'repetition' : null,
+      offerDelegation: !remoteSafe && r.reason === 'generation-loop' && r.loopStops > 1 };
+
   } catch (e) {
     if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
     try {
@@ -847,14 +864,26 @@ function registerIpc() {
         if (!timer) timer = setTimeout(flush, 50);
       }
       let result;
+      let retries = 0;
+      let loopStops = 0;
+      const sampling = lan ? { temperature: payload.temperature, maxTokens: payload.maxTokens } : generation.sampling(gen);
       try {
-        result = await activity.modelCall((opts) => llm.chatStream(msgs, { ...opts, provider }), {
-          ...(lan ? { temperature: payload.temperature, maxTokens: payload.maxTokens } : generation.sampling(gen)),
-          timeoutMs: lan ? 190000 : undefined,
-          signal: controller.signal,
-          onDelta: (delta, content) => batch('chat:delta', delta, content),
-          onReasoningDelta: (delta, content) => batch('chat:reasoning', delta, content),
-        });
+        for (;;) {
+          result = await activity.modelCall((opts) => llm.chatStream(msgs, { ...opts, provider }), {
+            ...retrySampling(sampling, retries),
+            timeoutMs: lan ? 190000 : undefined,
+            signal: controller.signal,
+            onDelta: (delta, content) => batch('chat:delta', delta, content),
+            onReasoningDelta: (delta, content) => batch('chat:reasoning', delta, content),
+          });
+          if (result.finishReason !== 'repetition' || controller.signal.aborted) break;
+          loopStops++;
+          pending.clear();
+          publish('workspace:draft', { convId, discard: true });
+          if (retries >= gen.retries) break;
+          retries++;
+          activity.legacyStep({ kind: 'retry', step: retries + 1, attempt: retries, channel: result.loopChannel, error: 'Зацикливание генерации' });
+        }
       } finally {
         flush();
       }
@@ -872,6 +901,8 @@ function registerIpc() {
       }
       return {
         ok: result.finishReason !== 'repetition',
+        retries, loopStops, loopChannel: result.loopChannel,
+        offerDelegation: !remoteSafe && !lan && result.finishReason === 'repetition' && loopStops > 1,
         stopReason: ['length', 'repetition'].includes(result.finishReason) ? result.finishReason : null,
         content: result.content,
         reasoning: result.reasoning,

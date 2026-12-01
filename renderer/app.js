@@ -172,8 +172,13 @@ function updateStream(field, delta, exact) {
 
 subscribe('chat:delta', (data) => updateStream('content', data.delta, data.content));
 subscribe('chat:reasoning', (data) => updateStream('reasoning', data.delta, data.content));
-subscribe('workspace:draft', ({ convId, stepComplete, content, reasoning }) => {
+subscribe('workspace:draft', ({ convId, stepComplete, discard, content, reasoning }) => {
   if (!activeTurn || convId !== conversation) return;
+  if (discard) {
+    if (activeTurn.message) chat.discardLast(activeTurn.message);
+    activeTurn.message = null;
+    return;
+  }
   if (stepComplete && activeTurn.message) {
     chat.update(activeTurn.message, { streaming: false });
     activeTurn.message = null;
@@ -187,7 +192,8 @@ subscribe('workspace:event', ({ convId, entry }) => {
   if (!activeTurn || convId !== conversation) return;
   telemetry.ingest(entry);
   if (activeTurn.stopping) return;
-  if (entry.kind === 'tool' && entry.state === 'approval') status('Ожидается подтверждение');
+  if (entry.kind === 'retry') status(entry.error + ' · повтор ' + (entry.attempt ?? '—'));
+  else if (entry.kind === 'tool' && entry.state === 'approval') status('Ожидается подтверждение');
   else if (entry.kind === 'tool' && entry.state === 'running') status('Инструмент · ' + entry.name);
   else if (entry.kind === 'model' && entry.state === 'running') status(entry.summary ? 'Сжатие контекста…' : 'Запрос к модели…');
 });
@@ -248,8 +254,15 @@ async function send(continuation = false) {
   activeTurn = null;
   resumable = !!result.resumable;
   syncControls();
-  status(result.aborted ? 'Остановлено' : result.stopReason === 'repetition' ? 'Генерация остановлена: повтор текста' : result.stopReason === 'length' ? 'Достигнут лимит выходных токенов' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' :
+  const loopSources = { content: 'ответ', reasoning: 'рассуждение' };
+  const loopSource = result.loopChannel?.startsWith('tool:') ? 'аргументы инструмента' : loopSources[result.loopChannel];
+  const retryNote = result.retries ? ' · повторов: ' + result.retries : '';
+  status(result.aborted ? 'Остановлено' : result.stopReason === 'repetition' ?
+    'Зацикливание генерации' + (loopSource ? ': ' + loopSource : '') + ' · повторов: ' + (result.retries ?? 0) : result.stopReason === 'length' ? 'Достигнут лимит выходных токенов' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' + retryNote :
     remoteChatUrl && !remote && result.error ? result.error : 'Запрос завершился с ошибкой. Откройте хронологию для подробностей.');
+  if (result.offerDelegation) {
+    notify('Модель снова зациклилась. В разделе «Модели» можно выбрать внешнюю главную модель и продолжить задачу.');
+  }
   run(refreshConversations);
 }
 

@@ -195,7 +195,7 @@ function createWorkspace({ emit, getRegistry, getExtraTool = () => null, getWind
         });
       }
       if (step.kind === 'limit-raised') limit = step.to;
-      if (step.kind === 'retry') event('retry', { step: step.step, error: step.error });
+      if (step.kind === 'retry') event('retry', { step: step.step, attempt: step.attempt, channel: step.channel, error: step.error });
       if (step.kind === 'compression') event('compression', { before: step.before, after: step.after });
       if (step.kind === 'limit-raised') event('limit', { from: step.from, limit });
     }
@@ -223,7 +223,7 @@ function createWorkspace({ emit, getRegistry, getExtraTool = () => null, getWind
         const metrics = withContext(result);
         stats.push(metrics);
         const intermediate = agent && result.toolCalls?.length ? inspect(result.content, 3000).text : undefined;
-        event('model', { id, state: result.aborted ? 'stopped' : 'done', summary, step: calls, limit, metrics, intermediate });
+        event('model', { id, state: result.aborted || result.finishReason === 'repetition' ? 'stopped' : 'done', summary, step: calls, limit, metrics, intermediate });
         return result;
       } catch (error) {
         event('model', { id, state: 'error', summary, step: calls, limit, error: inspect(error.message, 2500).text, metrics: { ms: performance.now() - t0, reserve } });

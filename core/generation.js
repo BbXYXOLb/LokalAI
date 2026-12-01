@@ -82,16 +82,4 @@ function sampling(values) {
     detectRepetition: values.repeatedText, reserveTokens: values.reserve };
 }
 
-function repeated(text) {
-  if (typeof text !== 'string' || text.length < 72) return false;
-  const tail = text.slice(-1536);
-  const marker = tail.slice(-12);
-  for (let index = tail.lastIndexOf(marker, tail.length - 24); index >= 0; index = tail.lastIndexOf(marker, index - 1)) {
-    const size = tail.length - 12 - index;
-    if (size > 256 || size * 6 > tail.length || index === 0) break;
-    if (tail.endsWith(tail.slice(-size).repeat(6))) return true;
-  }
-  return false;
-}
-
-module.exports = { fields, defaults, presets, validate, read, resolve, sampling, repeated };
+module.exports = { fields, defaults, presets, validate, read, resolve, sampling, repeated: require('./generation-loop').repeated };

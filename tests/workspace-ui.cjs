@@ -137,6 +137,14 @@ async function main() {
     await page.getByText('200 → 100 токенов (оценка)', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Модель', exact: true }).click();
     await page.getByText('39 ток/с', { exact: true }).waitFor();
+    await page.evaluate(() => emitIPC('workspace:draft', { convId: 2, content: 'Повторяющийся черновик' }));
+    await page.getByText('Повторяющийся черновик').waitFor();
+    await page.evaluate(() => {
+      emitIPC('workspace:draft', { convId: 2, discard: true });
+      emitIPC('workspace:event', { convId: 2, entry: { kind: 'retry', seq: 7, attempt: 1, error: 'Зацикливание генерации' } });
+    });
+    await page.getByText('Повторяющийся черновик').waitFor({ state: 'detached' });
+    await page.locator('#chat-meta').getByText('Зацикливание генерации · повтор 1').waitFor();
     await page.evaluate(() => emitIPC('chat:reasoning', { delta: 'Скрытая секция' }));
     await page.getByText('Скрытая секция').waitFor({ state: 'attached' });
     const finalReasoning = page.locator('.msg.assistant').last().locator('details.reasoning');
