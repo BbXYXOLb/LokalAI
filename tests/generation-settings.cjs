@@ -50,6 +50,7 @@ test('both llama-server API paths send actual sampling, cache and thinking field
     const options = gen.sampling({ ...gen.defaults, output: 12000, reserve: 12000, temperature: 0.35,
       topP: .88, topK: 25, minP: .12, repeatPenalty: 1.15, frequencyPenalty: .3, presencePenalty: -.1,
       seed: 42, cache: false, thinking: 'on' });
+    options.reasoningBudgetTokens = 384;
     const messages = [{ role: 'user', content: 'test' }];
     assert.equal((await llm.chatStream(messages, options)).finishReason, 'length');
     assert.equal((await llm.chatComplete(messages, options)).finishReason, 'length');
@@ -57,7 +58,7 @@ test('both llama-server API paths send actual sampling, cache and thinking field
       assert.deepEqual({ ...body, model: undefined, messages: undefined, stream: undefined, stream_options: undefined }, {
         model: undefined, messages: undefined, stream: undefined, stream_options: undefined,
         temperature: .35, max_tokens: 12000, top_p: .88, top_k: 25, min_p: .12, repeat_penalty: 1.15,
-        frequency_penalty: .3, presence_penalty: -.1, seed: 42, cache_prompt: false, chat_template_kwargs: { enable_thinking: true },
+        frequency_penalty: .3, presence_penalty: -.1, seed: 42, cache_prompt: false, reasoning_budget_tokens: 384, chat_template_kwargs: { enable_thinking: true },
       });
     }
   } finally {

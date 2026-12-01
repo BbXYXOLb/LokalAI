@@ -166,13 +166,21 @@ test('LectureNotes на макете: локальный резервный пл
     ? { criteria: [{ type: 'changed', path: 'tests.txt' }, { type: 'test' }] } : {}));
   let planAttempts = 0;
   let externalAttempts = 0;
+  let terminalRuns = 0;
   const actual = new Map();
   const executed = [];
   const goal = 'Заверши разработку приложения для создания конспектов лекций';
   const constraints = 'Личные данные остаются локально.';
   const reports = [];
   const service = createProjectOrchestration({
-    store, context: () => 16384, tools: (_, registry) => registry,
+    store, context: () => 16384, tools: (_, registry) => ({
+      openai: () => registry.openai(),
+      get: (name) => registry.get(name),
+      call(name, args) {
+        if (name === 'terminal.run' && ++terminalRuns === 1) return { ok: true, result: { exit: 1 } };
+        return registry.call(name, args);
+      },
+    }),
     failure(error, stage, run) {
       const diagnostic = report(error, stage, { convId: run.convId, taskId: run.id });
       reports.push(diagnostic);
@@ -229,18 +237,19 @@ test('LectureNotes на макете: локальный резервный пл
     assert.ok(reports.some(({ phase, httpStatus }) => phase === 'local-planner' && httpStatus === 500));
     const all = await service.resume(convId);
     assert.equal(all.status, 'done');
-    assert.deepEqual(executed, ids);
+    assert.deepEqual(executed, [...ids.slice(0, -1), 'tests', ...ids.slice(-1)]);
     assert.equal(all.tasks.find(({ id }) => id === 'ocr').attempts, 2);
     assert.equal(all.tasks.find(({ id }) => id === 'ffmpeg').attempts, 2);
     assert.ok(reports.some(({ phase }) => phase === 'stage-verification'));
+    assert.equal(terminalRuns, 2);
     assert.ok(all.tasks.find(({ id }) => id === 'tests').result.checks.some(({ type }) => type === 'test'));
     assert.equal(fs.existsSync(path.join(dir, 'escape.txt')), false);
     await service.resume(convId);
-    assert.deepEqual(executed, ids);
+    assert.deepEqual(executed, [...ids.slice(0, -1), 'tests', ...ids.slice(-1)]);
     fs.writeFileSync(path.join(root, 'ocr.txt'), 'Изменено вручную');
     const changed = await service.resume(convId);
     assert.equal(changed.tasks.find(({ id }) => id === 'ocr').status, 'blocked');
-    assert.deepEqual(executed, ids);
+    assert.deepEqual(executed, [...ids.slice(0, -1), 'tests', ...ids.slice(-1)]);
   } finally {
     store.close();
     cfg.paths.projectsDir = previous;
