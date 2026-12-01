@@ -6,6 +6,8 @@ const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
 const config = require('../core/config');
+const { settings: orchestrationSettings, shouldPlan, validId } = require('../core/orchestrator');
+const { createProjectOrchestration, projectRoot } = require('./project-orchestration');
 const engine = require('../core/engine');
 const sup = require('../core/supervisor');
 const llm = require('../core/llm');
@@ -182,6 +184,8 @@ const AGENT_VERIFY_RESTORE = process.argv.includes('--agent-verify-restore'); //
 let win = null;
 let tray = null;
 let currentAbort = null;
+let projectOrchestration;
+let runningProject;
 let lastChatResult = null; // Phase 4: результат последнего chat:send (для --agent-verify)
 let quitting = false;
 let store = null; // SQLite-хранилище (core/db.js)
@@ -1048,6 +1052,47 @@ function registerIpc() {
     }
   };
 
+  ipcMain.handle('project:settings', (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const cfg = config.getConfig();
+    try {
+      if (input != null) {
+        const previous = cfg.orchestration;
+        cfg.orchestration = orchestrationSettings({ ...previous, ...input });
+        try { config.saveConfig(); } catch (error) { cfg.orchestration = previous; throw error; }
+      }
+      return { ok: true, settings: readProjectSettings(), projects: localProjects(),
+        providers: modelSettings.providers.map(({ id }) => id) };
+    } catch (error) { return { ok: false, error: error.message }; }
+  });
+  ipcMain.handle('project:plan', (evt) => fromMainFrame(evt) && !remoteConversation(currentConvId) ?
+    { ok: true, run: projectOrchestration?.get(currentConvId), active: runningProject?.convId === currentConvId } : { ok: false });
+  ipcMain.handle('project:control', async (evt, input) => {
+    const convId = currentConvId;
+    if (!fromMainFrame(evt) || !projectOrchestration || !convId || remoteConversation(convId) || useRemoteChat(false)) return { ok: false };
+    try {
+      if (['pause-project', 'cancel-project'].includes(input?.action) && runningProject?.convId === convId) {
+        if (input.action === 'cancel-project') runningProject.cancel = true;
+        runningProject.controller.abort();
+      } else if (input?.action === 'resume') {
+        if (currentAbort) throw new Error('Локальный запрос уже выполняется');
+        const controller = new AbortController();
+        currentAbort = controller;
+        try {
+          return await telegramGate.gate(() => projectRun(convId, controller,
+            () => projectOrchestration.resume(convId, controller.signal)), { signal: controller.signal });
+        } finally {
+          if (currentAbort === controller) currentAbort = null;
+        }
+      } else if (input?.action === 'edit') {
+        projectOrchestration.edit(convId, input.plan);
+      } else {
+        projectOrchestration.modify(convId, input?.id, input?.action);
+      }
+      return { ok: true };
+    } catch (error) { return { ok: false, error: error.message }; }
+  });
+
   ipcMain.handle('chat:send', async (evt, payload) => {
     if (!fromMainFrame(evt)) return { ok: false, error: 'Недоступно' };
     if (browserChanging || remoteChanging) return { ok: false, error: 'Дождитесь применения настроек' };
@@ -1062,6 +1107,15 @@ function registerIpc() {
       if (routed && !routed.text.trim()) return { ok: false, error: 'Введите текст после @' + routed.id };
       if (routed && routed.id !== 'local' && (providerTest || payload.attachments?.length)) {
         return { ok: false, error: providerTest ? 'Дождитесь проверки провайдера' : 'Прямой запрос поддерживает только текст' };
+      }
+      const preferences = readProjectSettings();
+      if (projectOrchestration && !remoteSafe && !routed && !useRemoteChat(remoteSafe) &&
+          typeof last?.content === 'string' && shouldPlan(preferences.mode, last.content)) {
+        try {
+          return await telegramGate.gate(() => projectFromChat(convId, last, controller, preferences), { signal: controller.signal });
+        } catch (error) {
+          return { ok: false, convId, error: error.message };
+        }
       }
       const handle = () => chatSendHandler(payload, controller, convId, remoteSafe, routed);
       const r = (routed ? routed.id !== 'local' : useRemoteChat(remoteSafe)) ? await handle() : await telegramGate.gate(handle, { signal: controller.signal });
@@ -1104,6 +1158,7 @@ function registerIpc() {
     return { ok: true, items: ipcConversationsItems() };
   });
   ipcMain.handle('conversations:delete', (evt, id) => {
+    if (runningProject?.convId === id) return { ok: false, error: 'Сначала остановите проект' };
     if (!store) return { ok: false, current: currentConvId, items: [] };
     store.deleteConversation(id);
     if (currentConvId === id) {
@@ -1336,11 +1391,88 @@ async function autoStartEngine() {
 }
 
 // ---------- SQLite: история диалогов, память, задачи ----------
+function readProjectSettings() {
+  try { return orchestrationSettings(config.getConfig().orchestration); }
+  catch { return orchestrationSettings(); }
+}
+
+function localProjects() {
+  const root = config.resolvePath(config.getConfig().paths?.projectsDir || 'data/projects');
+  try {
+    return fs.readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && validId(entry.name)).map(({ name }) => name).sort();
+  } catch { return []; }
+}
+
+function projectReport(run) {
+  const done = run.tasks.filter((task) => task.status === 'done');
+  const issue = run.tasks.find((task) => task.status === 'blocked' || task.status === 'paused');
+  const heading = run.status === 'done' ? 'Проверены все этапы проекта.' : 'Состояние сохранено в панели «План проекта».';
+  const lines = done.map((task) => '- ' + task.title + (task.result?.changedFiles?.length ? ' · ' + task.result.changedFiles.join(', ') : ''));
+  const detail = issue ? issue.title + ' · ' + issue.error : run.errors.at(-1);
+  return [heading, 'Завершено ' + done.length + ' из ' + run.tasks.length + ' этапов.', ...lines,
+    typeof detail === 'string' ? detail : detail?.error].filter(Boolean).join('\n');
+}
+
+async function projectRun(convId, controller, execute) {
+  const status = { convId, controller, cancel: false };
+  runningProject = status;
+  try {
+    let run = await execute();
+    if (status.cancel) {
+      projectOrchestration.modify(convId, null, 'cancel-project');
+      run = projectOrchestration.get(convId);
+    }
+    const content = projectReport(run);
+    store?.addMessage(convId, { role: 'assistant', content });
+    store?.touchConversation(convId);
+    return { ok: !['error', 'blocked'].includes(run.status), content, convId, projectPlan: true,
+      ...(run.status === 'error' ? { error: run.errors.at(-1) } : {}) };
+  } finally {
+    if (runningProject === status) runningProject = null;
+    publish('project:changed', { convId });
+  }
+}
+
+async function projectFromChat(convId, last, controller, preferences) {
+  projectRoot(preferences.project);
+  if (!store || !convId) throw new Error('Создайте локальный диалог для проекта');
+  const previous = projectOrchestration.get(convId);
+  if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
+    throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
+  }
+  const external = modelSettings.role === 'coordinator' && modelSettings.autoDelegate ? modelSettings.providers : [];
+  const options = { ...preferences, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
+  store.addMessage(convId, { role: 'user', content: last.content });
+  autoTitleConversation(convId, last.content);
+  deleteAgentResume(convId);
+  return projectRun(convId, controller, async () => {
+    const run = await projectOrchestration.start({ convId, goal: last.content, constraints: preferences.constraints,
+      config: options, providers: external.map(({ id }) => id), signal: controller.signal });
+    return run.tasks.length && options.autoContinue && !controller.signal.aborted
+      ? projectOrchestration.resume(convId, controller.signal) : run;
+  });
+}
+
 function initDb() {
   try {
     const cfg = config.getConfig();
     const file = config.resolvePath(cfg.paths && cfg.paths.sqlite);
     store = db.createStore(file);
+    projectOrchestration = createProjectOrchestration({
+      store, providers: () => modelSettings, context: () => currentSlotContext,
+      changed: (convId) => publish('project:changed', { convId }),
+      tools: (convId, registry, signal) => workspace.turn(convId).tools(registry, signal),
+      model: {
+        local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),
+        async external(convId, provider, text, signal, used) {
+          const registry = createRegistry().addMany(delegationTools(convId, signal, used).tools);
+          const result = await workspace.turn(convId).tools(registry, signal).call('delegate.ask', { provider, text });
+          if (!result.ok) throw new Error(result.error);
+          return result.result;
+        },
+      },
+    });
     const convs = store.listConversations();
     currentConvId = convs.length ? convs[0].id : store.createConversation();
     loopGuard = loopguard.createLoopGuard((cfg.safety || {}));

@@ -98,6 +98,10 @@ function createStore(file) {
   const db = openDb(file);
   migrate(db);
 
+  db.exec('CREATE TABLE IF NOT EXISTS orchestration (conv_id INTEGER PRIMARY KEY, state TEXT NOT NULL)');
+  const readOrchestration = db.prepare('SELECT state FROM orchestration WHERE conv_id = ?');
+  const writeOrchestration = db.prepare(`INSERT INTO orchestration (conv_id, state) VALUES (?, ?)
+    ON CONFLICT(conv_id) DO UPDATE SET state = excluded.state`);
   const api = {
     file: typeof file === 'string' && file !== ':memory:' ? path.resolve(file) : ':memory:',
     close() {
@@ -106,6 +110,13 @@ function createStore(file) {
       } catch (e) {
         /* ignore */
       }
+    },
+
+    getOrchestration(convId) {
+      return jsonCol(readOrchestration.get(convId)?.state);
+    },
+    saveOrchestration(run) {
+      writeOrchestration.run(run.convId, JSON.stringify(run));
     },
 
     // --- conversations ------------------------------------------------
@@ -137,6 +148,7 @@ function createStore(file) {
     },
     deleteConversation(id) {
       db.prepare('DELETE FROM messages WHERE conv_id = ?').run(id);
+      db.prepare('DELETE FROM orchestration WHERE conv_id = ?').run(id);
       db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
     },
 

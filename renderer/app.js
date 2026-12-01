@@ -269,6 +269,7 @@ async function send(continuation = false) {
     notify('Модель снова зациклилась. В разделе «Модели» можно выбрать внешнюю главную модель и продолжить задачу.');
   }
   run(refreshConversations);
+  if (result.projectPlan) show('project-plan');
 }
 
 function stop() {
@@ -593,7 +594,110 @@ $('#provider-check').onclick = () => run(() => testProvider(true));
 $('#provider-test').onclick = () => run(() => testProvider(false));
 $('#provider-test-abort').onclick = () => run(() => invoke('models:abort-test'));
 
+const projectStates = {
+  planning: 'Планирование', pending: 'Ожидает', running: 'Выполняется', verifying: 'Проверяется',
+  paused: 'Приостановлен', done: 'Завершён', error: 'Ошибка', blocked: 'Заблокирован', cancelled: 'Отменён',
+};
+let shownPlan;
+let planRefreshPending = false;
+function showProjectSettings(result) {
+  const form = $('#orchestration-settings');
+  form.elements.project.replaceChildren(new Option('Выберите проект', ''), ...(result.projects || []).map((id) => new Option(id, id)));
+  form.elements.planner.replaceChildren(new Option('Локальная модель', 'local'), ...(result.providers || []).map((id) => new Option(id, id)));
+  for (const [field, value] of Object.entries(result.settings)) {
+    const input = form.elements[field];
+    if (!input) continue;
+    if (input.type === 'checkbox') input.checked = value;
+    else input.value = value;
+  }
+}
+function drawProjectPlan({ run: plan, active }) {
+  shownPlan = plan;
+  const tasks = plan?.tasks || [];
+  const completed = tasks.filter(({ status }) => status === 'done').length;
+  $('#orchestration-goal').textContent = plan?.goal || 'Текущий план';
+  const lastError = plan?.errors?.at(-1);
+  $('#orchestration-progress').textContent = plan
+    ? projectStates[plan.status] + ' · ' + completed + ' из ' + tasks.length + ' этапов · Планировщик ' +
+      (plan.plannerUsed || plan.config.planner) + (typeof lastError === 'string' ? ' · ' + lastError : '')
+    : 'В этом диалоге пока нет плана';
+  $('#orchestration-resume').hidden = active || !tasks.length || ['done', 'cancelled'].includes(plan.status);
+  $('#orchestration-pause').hidden = !active;
+  $('#orchestration-cancel').hidden = !plan || ['done', 'cancelled'].includes(plan.status);
+  $('#orchestration-edit').hidden = active || !plan || plan.status === 'cancelled';
+  const open = document.activeElement?.dataset?.taskAction;
+  $('#orchestration-tasks').replaceChildren(...tasks.map((task) => {
+    const card = element('div', 'project-stage');
+    const blockedBy = task.dependencies.filter((id) => !tasks.some((dep) => dep.id === id && dep.status === 'done'));
+    const status = task.status === 'pending' && blockedBy.length ? 'Ожидает зависимость' : projectStates[task.status];
+    card.append(element('strong', '', task.title),
+      element('p', '', status + ' · ' + task.model + ' · Приоритет ' + task.priority + ' · Попыток ' + task.attempts +
+        ' · Токенов ' + task.tokens + ' · ' + (task.durationMs / 1000).toFixed(1) + ' с'));
+    if (task.dependencies.length) card.append(element('p', 'muted', 'Зависимости · ' + task.dependencies.join(', ')));
+    if (task.error) card.append(element('p', '', task.error));
+    if (task.result?.checks?.length) card.append(element('p', '', 'Проверки · ' + task.result.checks.map((check) =>
+      check.type + (check.path ? ' ' + check.path : '')).join(', ')));
+    if (task.result?.nextStep) card.append(element('p', '', task.result.finding + ' · ' + task.result.nextStep));
+    const action = !active && ['blocked', 'paused'].includes(task.status) ? 'retry' :
+      (active && ['running', 'verifying'].includes(task.status)) || (!active && task.status === 'pending') ? 'pause' : null;
+    if (action) {
+      const button = element('button', '', action === 'retry' ? 'Повторить этап' : 'Приостановить этап');
+      button.type = 'button';
+      button.dataset.taskAction = task.id + ':' + action;
+      button.onclick = () => run(() => projectControl(action, { id: task.id }));
+      card.append(button);
+    }
+    return card;
+  }));
+  if (open) [...document.querySelectorAll('[data-task-action]')].find((button) => button.dataset.taskAction === open)?.focus();
+}
+async function refreshProjectPlan() {
+  if ($('#page-project-plan').hidden || planRefreshPending) return;
+  planRefreshPending = true;
+  try { drawProjectPlan(await invoke('project:plan')); } finally { planRefreshPending = false; }
+}
+async function projectControl(action, payload = {}) {
+  const output = $('#orchestration-control-status');
+  const result = await invoke('project:control', { action, ...payload });
+  output.textContent = result.ok ? '' : result.error || 'Операция недоступна';
+  await refreshProjectPlan();
+  return result.ok;
+}
+subscribe('project:changed', ({ convId }) => { if (convId === conversation) run(refreshProjectPlan); });
+$('#orchestration-settings').onsubmit = (event) => {
+  event.preventDefault();
+  const values = Object.fromEntries([...event.currentTarget.elements].filter(({ name }) => name).map((field) => [
+    field.name, field.type === 'number' ? field.valueAsNumber : field.type === 'checkbox' ? field.checked : field.value,
+  ]));
+  run(async () => {
+    const result = await invoke('project:settings', values);
+    $('#orchestration-settings-status').textContent = result.ok ? 'Настройки сохранены' : result.error || 'Ошибка сохранения';
+    if (result.ok) showProjectSettings(result);
+  });
+};
+for (const action of ['resume', 'pause', 'cancel']) {
+  $('#orchestration-' + action).onclick = () => run(() => projectControl(action === 'resume' ? action : action + '-project'));
+}
+$('#orchestration-edit').onclick = () => {
+  $('#orchestration-json').value = JSON.stringify({ tasks: shownPlan.tasks, decisions: shownPlan.decisions }, null, 2);
+  $('#orchestration-edit-form').hidden = false;
+};
+$('#orchestration-edit-close').onclick = () => { $('#orchestration-edit-form').hidden = true; };
+$('#orchestration-edit-form').onsubmit = (event) => {
+  event.preventDefault();
+  run(async () => {
+    try {
+      if (await projectControl('edit', { plan: JSON.parse($('#orchestration-json').value) })) $('#orchestration-edit-form').hidden = true;
+    } catch { $('#orchestration-control-status').textContent = 'Проверьте JSON плана'; }
+  });
+};
+
 const loaders = {
+  async 'project-plan'() {
+    const result = await invoke('project:settings');
+    if (result.ok) showProjectSettings(result);
+    await refreshProjectPlan();
+  },
   async generation() { showGeneration(await invoke('generation:get')); },
   async tasks() {
     const tasks = await invoke('tasks:list');

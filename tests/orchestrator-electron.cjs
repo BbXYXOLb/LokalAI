@@ -1,0 +1,120 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const { createServer } = require('node:http');
+const { once } = require('node:events');
+const { setTimeout: delay } = require('node:timers/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { _electron } = require('playwright');
+
+async function main() {
+  const copy = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalai-orchestration-electron-'));
+  const root = path.resolve(__dirname, '..');
+  const sent = [];
+  const writes = [];
+  const goal = 'Заверши разработку приложения для создания конспектов лекций';
+  const tasks = ['ocr', 'export'].map((id, i) => ({
+    id, title: 'Проверяемый этап ' + id, goal: 'Запиши результат ' + id, priority: 3, model: 'local',
+    dependencies: i ? ['ocr'] : [], files: [id + '.txt'], artifacts: [id + '.txt'],
+    criteria: [{ type: 'changed', path: id + '.txt' }],
+  }));
+  const server = createServer(async (req, res) => {
+    const route = new URL(req.url, 'http://127.0.0.1').pathname;
+    const json = (value) => res.end(JSON.stringify(value));
+    if (route === '/health') return json({ status: 'ok' });
+    if (route === '/v1/models') return json({ data: [{ id: 'mock-model' }] });
+    if (route === '/props') return json({ default_generation_settings: { n_ctx: 16384 } });
+    if (route !== '/v1/chat/completions') return res.writeHead(404).end();
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const msg = JSON.parse(Buffer.concat(chunks));
+    sent.push(msg);
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    let delta, finish;
+    const user = msg.messages.findLast(({ role }) => role === 'user');
+    if (!msg.tools && user.content.includes('Разбей исходную цель')) {
+      delta = { content: JSON.stringify({ tasks, decisions: ['Один формат файла'] }) };
+      finish = 'stop';
+    } else {
+      let input;
+      try { input = JSON.parse(user.content); } catch { /* ordinary chat */ }
+      if (input?.task && !msg.messages.some(({ role }) => role === 'tool')) {
+        const { id } = input.task;
+        writes.push(id);
+        delta = { tool_calls: [{ index: 0, id, type: 'function', function: { name: 'fs.write',
+          arguments: JSON.stringify({ path: id + '.txt', content: 'Готов ' + id }) } }] };
+        finish = 'tool_calls';
+      } else {
+        delta = { content: 'Готово' };
+        finish = 'stop';
+      }
+    }
+    res.end('data: ' + JSON.stringify({ choices: [{ delta, finish_reason: finish }],
+      usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } }) + '\n\ndata: [DONE]\n\n');
+  });
+  let app;
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    await Promise.all(['core', 'main', 'renderer', 'telegram', 'config', 'package.json'].map((file) =>
+      fs.cp(path.join(root, file), path.join(copy, file), { recursive: true })));
+    await fs.symlink(path.join(root, 'node_modules'), path.join(copy, 'node_modules'), 'junction');
+    const configFile = path.join(copy, 'config', 'config.json');
+    const cfg = JSON.parse(await fs.readFile(configFile));
+    Object.assign(cfg.engine, { autoStart: false, mode: 'llama', port: server.address().port, modelId: 'mock-model' });
+    await fs.writeFile(configFile, JSON.stringify(cfg));
+    await fs.mkdir(path.join(copy, 'data', 'projects', 'lecture-test'), { recursive: true });
+    app = await _electron.launch({
+      args: [copy, '--user-data-dir=' + path.join(copy, 'profile'),
+        ...(process.env.LOKALAI_TEST_NO_SANDBOX === '1' ? ['--no-sandbox'] : [])],
+    });
+    const page = await app.firstWindow();
+    page.setDefaultTimeout(10000);
+    await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
+    await page.getByText('Чем помочь?').waitFor();
+    await page.getByRole('button', { name: 'План проекта', exact: true }).click();
+    await page.getByLabel('Проект', { exact: true }).selectOption('lecture-test');
+    await page.getByLabel('Режим выполнения проекта', { exact: true }).selectOption('project');
+    await page.getByLabel('Ограничения проекта', { exact: true }).fill('Сохраняй данные локально.');
+    await page.getByRole('button', { name: 'Сохранить настройки проекта' }).click();
+    await page.getByText('Настройки сохранены').waitFor();
+    await page.getByRole('button', { name: 'Чаты', exact: true }).click();
+    await page.locator('#input').fill(goal);
+    await page.locator('#btn-send').click();
+    await page.getByText(/Завершён · 2 из 2 этапов/).waitFor();
+    assert.deepEqual(writes, ['ocr', 'export']);
+    assert.equal(await fs.readFile(path.join(copy, 'data', 'projects', 'lecture-test', 'ocr.txt'), 'utf8'), 'Готов ocr');
+    assert.equal(await fs.readFile(path.join(copy, 'data', 'projects', 'lecture-test', 'export.txt'), 'utf8'), 'Готов export');
+    const exportRequest = sent.find(({ messages }) => messages.some(({ content }) => content.includes('"id":"export"') &&
+      content.startsWith('{') && content.includes('Сохраняй данные локально.')));
+    const input = JSON.parse(exportRequest.messages.find(({ role }) => role === 'user').content);
+    assert.deepEqual(input.dependencies.map(({ id }) => id), ['ocr']);
+    assert.equal(exportRequest.messages.some(({ role }) => role === 'tool'), false);
+    await page.getByLabel('Режим выполнения проекта', { exact: true }).selectOption('agent');
+    await page.getByRole('button', { name: 'Сохранить настройки проекта' }).click();
+    await page.waitForFunction(async () => (await window.api.invoke('project:settings')).settings.mode === 'agent');
+    await page.getByRole('button', { name: 'Чаты', exact: true }).click();
+    const planned = sent.filter(({ messages }) => messages[0].content.includes('Разбей исходную цель')).length;
+    await page.locator('#input').fill('Что такое OCR?');
+    await page.locator('#btn-send').click();
+    await page.locator('.msg.assistant').getByText('Готово', { exact: true }).last().waitFor();
+    assert.equal(sent.filter(({ messages }) => messages[0].content.includes('Разбей исходную цель')).length, planned);
+    console.log('ORCHESTRATOR-ELECTRON PASS');
+  } finally {
+    if (app) {
+      const child = app.process();
+      if (child.exitCode == null && child.signalCode == null) {
+        const exit = once(child, 'exit');
+        app.windows()[0]?.evaluate(() => { void window.api.invoke('app:quit'); }).catch(() => {});
+        await Promise.race([exit, delay(2500, null, { ref: false })]);
+        if (child.exitCode == null && child.signalCode == null) { child.kill('SIGKILL'); await exit; }
+      }
+    }
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(copy, { recursive: true, force: true });
+  }
+}
+main().catch((error) => { console.error(error); process.exitCode = 1; });

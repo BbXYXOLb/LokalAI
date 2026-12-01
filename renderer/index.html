@@ -33,6 +33,7 @@
       <nav id="navigation" aria-label="Разделы">
         <button data-page="chat" data-icon="chat" aria-current="page">Чаты</button>
         <button data-page="tasks" data-icon="tasks">Задачи</button>
+        <button data-page="project-plan" data-icon="tasks">План проекта</button>
         <button data-page="projects" data-icon="folder">Проекты</button>
         <button data-page="memory" data-icon="memory">Память</button>
         <button data-page="tools" data-icon="tools">Инструменты</button>
@@ -114,6 +115,49 @@
       <section id="page-telegram" class="page collection-page" hidden>
         <div class="section-heading"><h1>Telegram</h1></div>
         <div id="dash-panel" class="page-content"></div>
+      </section>
+      <section id="page-project-plan" class="page collection-page" hidden>
+        <div class="section-heading"><h1>План проекта</h1></div>
+        <div class="page-content">
+          <form id="orchestration-settings" class="card settings-card">
+            <h2>Планирование и оркестрация</h2>
+            <label for="orchestration-mode">Режим выполнения проекта</label><select id="orchestration-mode" name="mode"><option value="agent">Обычный агент</option><option value="auto">Автоматический</option><option value="project">Проектный</option></select>
+            <label for="orchestration-project">Проект</label><select id="orchestration-project" name="project"></select>
+            <label for="orchestration-planner">Планировщик</label><select id="orchestration-planner" name="planner"></select>
+            <label>Ограничения проекта <textarea name="constraints" rows="2" maxlength="4000"></textarea></label>
+            <label>Команда для критерия «тест» <input name="testCommand" type="text" maxlength="300"></label>
+            <details><summary>Бюджеты и запуск</summary>
+              <label>Максимум этапов <input name="maxTasks" type="number" min="1" max="24" required></label>
+              <label>Входных токенов на этап <input name="context" type="number" min="2048" max="32000" required></label>
+              <label>Выходных токенов на запрос <input name="output" type="number" min="256" max="4096" required></label>
+              <label>Шагов агента на этап <input name="steps" type="number" min="1" max="50" required></label>
+              <label>Запросов без прогресса <input name="noProgress" type="number" min="1" max="8" required></label>
+              <label>Попыток на этап <input name="attempts" type="number" min="1" max="4" required></label>
+              <label>Одновременных внешних этапов <input name="parallel" type="number" min="1" max="4" required></label>
+              <label><input name="autoContinue" type="checkbox"> Выполнить этапы сразу после планирования</label>
+            </details>
+            <button type="submit">Сохранить настройки проекта</button>
+            <p id="orchestration-settings-status" role="status"></p>
+          </form>
+          <article class="card settings-card">
+            <h2 id="orchestration-goal">Текущий план</h2>
+            <p id="orchestration-progress" role="status"></p>
+            <div class="button-row">
+              <button type="button" id="orchestration-resume" hidden>Продолжить план</button>
+              <button type="button" id="orchestration-pause" hidden>Приостановить проект</button>
+              <button type="button" id="orchestration-cancel" hidden>Отменить проект</button>
+              <button type="button" id="orchestration-edit" hidden>Редактировать план</button>
+            </div>
+            <div id="orchestration-tasks"></div>
+            <form id="orchestration-edit-form" hidden>
+              <label for="orchestration-json">Этапы, модели, зависимости и приоритеты (JSON)</label>
+              <textarea id="orchestration-json" rows="12"></textarea>
+              <button type="submit">Сохранить план</button>
+              <button type="button" id="orchestration-edit-close">Закрыть редактор</button>
+            </form>
+            <p id="orchestration-control-status" role="status"></p>
+          </article>
+        </div>
       </section>
       <section id="page-agents" class="page collection-page" hidden>
         <div class="section-heading"><h1>Агенты</h1></div>

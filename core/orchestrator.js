@@ -1,0 +1,336 @@
+'use strict';
+
+const { randomUUID } = require('node:crypto');
+
+const defaults = Object.freeze({
+  mode: 'agent', project: '', planner: 'local', maxTasks: 12, context: 12000,
+  output: 2048, steps: 12, noProgress: 3, attempts: 2, parallel: 2, autoContinue: true, constraints: '', testCommand: '',
+});
+const settingsRanges = {
+  maxTasks: [1, 24], context: [2048, 32000], output: [256, 4096], steps: [1, 50],
+  noProgress: [1, 8], attempts: [1, 4], parallel: [1, 4],
+};
+
+function settings(input = {}) {
+  const clean = { ...defaults, ...input };
+  if (!['agent', 'auto', 'project'].includes(clean.mode) || typeof clean.autoContinue !== 'boolean' || typeof clean.constraints !== 'string' || clean.constraints.length > 4000 ||
+      typeof clean.testCommand !== 'string' || clean.testCommand.length > 300 || /[\r\n\0]/.test(clean.testCommand) ||
+      (clean.project !== '' && !validId(clean.project)) || !validId(clean.planner)) throw new Error('Проверьте режим, проект и планировщик');
+  for (const [key, [min, max]] of Object.entries(settingsRanges)) {
+    if (!Number.isInteger(clean[key]) || clean[key] < min || clean[key] > max) throw new Error('Недопустимый параметр ' + key);
+  }
+  return Object.fromEntries(Object.keys(defaults).map((key) => [key, clean[key]]));
+}
+
+function validId(value) {
+  return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(value);
+}
+
+function relative(value) {
+  return typeof value === 'string' && value.length <= 240 &&
+    value.split('/').every((part) => /^[\p{L}\p{N}_. -]+$/u.test(part) &&
+      part === part.trim() && !part.startsWith('.') && !/[. ]$/.test(part) &&
+      !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(part));
+}
+
+function requiredText(value, length, label) {
+  if (typeof value !== 'string' || !value.trim() || value.length > length) throw new Error('Проверьте поле «' + label + '»');
+  return value.trim();
+}
+
+function list(value, limit, check, label) {
+  if (!Array.isArray(value) || value.length > limit || value.some((entry) => !check(entry))) throw new Error('Проверьте список «' + label + '»');
+  return [...new Set(value)];
+}
+
+function parseModelJson(text) {
+  const value = typeof text === 'string' ? text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '') : text;
+  return typeof value === 'string' ? JSON.parse(value) : value;
+}
+
+function validatePlan(input, config, providers = []) {
+  const raw = parseModelJson(input);
+  if (!raw || !Array.isArray(raw.tasks) || !raw.tasks.length || raw.tasks.length > config.maxTasks) {
+    throw new Error('План должен содержать от 1 до ' + config.maxTasks + ' подзадач');
+  }
+  const tasks = raw.tasks.map((entry) => {
+    if (!entry || !validId(entry.id) || !['local', ...providers].includes(entry.model) ||
+        !Number.isInteger(entry.priority) || entry.priority < 1 || entry.priority > 5) throw new Error('Проверьте ID, модель и приоритет этапа');
+    const local = entry.model === 'local';
+    const files = list(entry.files, 12, relative, 'файлы');
+    const artifacts = list(entry.artifacts, 8, relative, 'артефакты');
+    const criteria = entry.criteria;
+    if (!Array.isArray(criteria) || !criteria.length || criteria.length > 12) throw new Error('Укажите критерии для ' + entry.id);
+    const checks = criteria.map((check) => {
+      if (!local && check?.type === 'advice') return { type: 'advice' };
+      if (local && check?.type === 'test' && config.testCommand.trim()) return { type: 'test' };
+      if (!local || !check || !files.includes(check.path) || !['exists', 'changed', 'contains', 'json', 'javascript'].includes(check.type)) {
+        throw new Error('Критерий вне области этапа ' + entry.id);
+      }
+      return { type: check.type, path: check.path,
+        ...(check.type === 'contains' ? { text: requiredText(check.text, 500, 'фрагмент') } : {}) };
+    });
+    if (local && (!files.length || artifacts.some((file) => !checks.some((check) =>
+          check.path === file && ['changed', 'contains', 'json', 'javascript'].includes(check.type))))) {
+      throw new Error('Для каждого артефакта нужен критерий проверки');
+    }
+    if (!local && (files.length || artifacts.length || checks.length !== 1)) throw new Error('Внешний этап может вернуть только структурированную рекомендацию');
+    const budgets = {};
+    for (const key of ['context', 'output', 'steps']) {
+      const value = entry[key] ?? config[key];
+      if (!Number.isInteger(value) || value < settingsRanges[key][0] || value > config[key]) throw new Error('Бюджет вне настроек для ' + key);
+      budgets[key] = value;
+    }
+    return {
+      id: entry.id, title: requiredText(entry.title, 120, 'название'), goal: requiredText(entry.goal, 800, 'цель этапа'),
+      model: entry.model, priority: entry.priority, dependencies: list(entry.dependencies, config.maxTasks, validId, 'зависимости'),
+      files, artifacts, criteria: checks, inputs: list(entry.inputs || [], 8, (value) => typeof value === 'string' && value.length <= 300, 'входные данные'),
+      ...budgets,
+    };
+  });
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  if (byId.size !== tasks.length) throw new Error('Идентификаторы этапов должны быть уникальны');
+  const visited = new Set();
+  const active = new Set();
+  function visit(id) {
+    if (active.has(id)) throw new Error('Циклическая зависимость у ' + id);
+    if (visited.has(id)) return;
+    if (!byId.has(id)) throw new Error('Неизвестная зависимость ' + id);
+    active.add(id);
+    for (const dependency of byId.get(id).dependencies) visit(dependency);
+    active.delete(id);
+    visited.add(id);
+  }
+  for (const { id } of tasks) visit(id);
+  const decisions = list(raw.decisions || [], 10, (value) => typeof value === 'string' && value.length <= 500, 'решения');
+  return { tasks, decisions };
+}
+
+function shouldPlan(mode, goal) {
+  return mode === 'project' || (mode === 'auto' &&
+    /(?:реализуй|создай|разработ|заверши|перепиши|мигрируй|build|implement|develop|migrate)/iu.test(goal) &&
+    /(?:проект|приложени|систем|сервис|модул|application|project|service|pipeline)/iu.test(goal) &&
+    !/^(?:что|как|почему|объясни|what|how|why)(?:\s|[?!,:]|$)/iu.test(goal) &&
+    (goal.length > 65 || /(?:заверши разработ|целый|с нуля|end.to.end|from scratch)/iu.test(goal)));
+}
+
+function plannerPrompt(project, providerIds, hasTestCommand) {
+  return [
+    'Разбей исходную цель на небольшие действия с независимыми проверками. Верни только JSON.',
+    'Форма: {"decisions":[],"tasks":[{"id":"id","title":"...","goal":"...","priority":3,"model":"local","dependencies":[],"inputs":[],"files":["file.txt"],"artifacts":["file.txt"],"criteria":[{"type":"changed","path":"file.txt"}]}]}',
+    'Локальные инструменты читают и записывают только перечисленные файлы. Поддерживаемые проверки: exists, changed, contains (text), json, javascript (синтаксис скрипта). Для создания или изменения используй changed. ',
+    hasTestCommand ? 'Используй {"type":"test"} для проверки командой, заданной пользователем. Перечисляй в files входы тестирования.' : '',
+    'Опиши проверку конкретным наблюдаемым состоянием файла. Для исследования укажи короткий файл отчёта. Нумерацию и приоритеты используй осмысленно. Глубина декомпозиции — один уровень.',
+    'Доступные внешние модели для текстовых консультаций: ' + (providerIds.join(', ') || 'нет') +
+      '. У внешнего этапа files и artifacts пусты, единственный критерий {"type":"advice"}.',
+    'Не изменяй ограничения пользователя. Проект: ' + project,
+  ].join('\n');
+}
+
+function taskInput(run, task) {
+  return {
+    goal: run.goal,
+    constraints: run.constraints,
+    project: run.project,
+    decisions: run.decisions,
+    task: { id: task.id, title: task.title, goal: task.goal, files: task.files, inputs: task.inputs,
+      artifacts: task.artifacts, criteria: task.criteria },
+    dependencies: run.tasks.filter((item) => task.dependencies.includes(item.id)).map(({ id, result }) => ({ id, result })),
+    previousError: task.error,
+  };
+}
+
+function createOrchestrator({ store, plan, execute, verify, baseline, revalidate, changed = () => {} }) {
+  const active = new Map();
+  const save = (run) => { store.saveOrchestration(run); changed(run.convId); };
+
+  function get(convId) {
+    const run = store.getOrchestration(convId);
+    if (!run || active.has(convId)) return run;
+    let interrupted = run.status === 'running' || run.status === 'planning';
+    for (const task of run.tasks) {
+      if (!['running', 'verifying'].includes(task.status)) continue;
+      interrupted = true;
+      task.status = 'paused';
+      task.error = 'Работа прервана. Проверьте файлы перед повтором этапа.';
+    }
+    if (interrupted) {
+      run.status = 'paused';
+      save(run);
+    }
+    return run;
+  }
+
+  async function start({ convId, goal, constraints = '', config, providers, signal }) {
+    if (active.has(convId)) throw new Error('Проект уже выполняется');
+    const previous = get(convId);
+    if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
+      throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
+    }
+    const run = { id: randomUUID(), convId, goal: requiredText(goal, 12000, 'цель'),
+      constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project,
+      config, providers, status: 'planning', tasks: [], decisions: [], errors: [], providerRequests: 0 };
+    active.set(convId, new Map());
+    save(run);
+    try {
+      const response = await plan(run, signal, () => save(run));
+      signal?.throwIfAborted();
+      const validated = validatePlan(response, config, providers);
+      run.decisions = validated.decisions;
+      run.tasks = validated.tasks.map((task) => ({ ...task, status: 'pending', attempts: 0, tokens: 0, durationMs: 0 }));
+      run.status = 'paused';
+    } catch (error) {
+      run.status = signal?.aborted ? 'paused' : 'error';
+      run.errors.push(String(error.message).slice(0, 400));
+    } finally {
+      active.delete(convId);
+      save(run);
+    }
+    return run;
+  }
+
+  async function work(run, task, signal) {
+    task.startedAt = Date.now();
+    task.status = 'running';
+    task.attempts++;
+    save(run);
+    const cancelled = () => signal.aborted;
+    try {
+      task.baseline ??= await baseline(run, task);
+      save(run);
+      const response = await execute(run, task, taskInput(run, task), signal, () => save(run));
+      if (cancelled()) return;
+      task.tokens += response.tokens || 0;
+      task.status = 'verifying';
+      save(run);
+      const result = await verify(run, task, response, signal);
+      if (cancelled()) return;
+      task.result = result;
+      task.error = null;
+      task.status = 'done';
+      task.completedAt = Date.now();
+    } catch (error) {
+      const detail = error.checkpoint;
+      if (detail) {
+        if (detail.observations) task.checkpoint = detail.observations;
+        if (detail.tokens) task.tokens += detail.tokens;
+      }
+      if (!cancelled()) {
+        task.error = String(error.message).slice(0, 400);
+        run.errors.push({ task: task.id, error: task.error, at: Date.now() });
+        if (run.errors.length > 100) run.errors.shift();
+        task.status = task.model === 'local' && task.attempts - (task.retryFrom || 0) < run.config.attempts ? 'pending' : 'blocked';
+      }
+    } finally {
+      if (cancelled()) task.status = 'paused';
+      task.durationMs += Date.now() - task.startedAt;
+      save(run);
+    }
+  }
+
+  async function resume(convId, signal) {
+    if (active.has(convId)) throw new Error('Проект уже выполняется');
+    const run = get(convId);
+    if (!run?.tasks.length || run.status === 'cancelled') throw new Error('Нет плана для продолжения');
+    const running = new Map();
+    active.set(convId, running);
+    try {
+      for (const task of run.tasks.filter(({ status }) => status === 'done')) {
+        try { await revalidate(run, task); }
+        catch (error) {
+          task.status = 'blocked';
+          task.error = 'Контрольная точка изменилась: ' + String(error.message).slice(0, 300);
+        }
+      }
+      for (const task of run.tasks.filter((item) => item.status === 'paused' && item.model === 'local' && item.baseline && item.checkpoint?.length &&
+        !item.criteria.some(({ type }) => type === 'test'))) {
+        if (signal?.aborted || task.dependencies.some((id) => !run.tasks.some((dep) => dep.id === id && dep.status === 'done'))) continue;
+        try {
+          task.result = await verify(run, task, { progress: true }, signal);
+          task.status = 'done';
+          task.completedAt = Date.now();
+          task.error = null;
+        } catch { /* Пользователь решает, повторять ли прерванный этап. */ }
+      }
+      run.status = 'running';
+      save(run);
+      while (!signal?.aborted) {
+        const ready = run.tasks.filter((task) => task.status === 'pending' &&
+          task.dependencies.every((id) => run.tasks.find((candidate) => candidate.id === id)?.status === 'done'))
+          .sort((a, b) => b.priority - a.priority);
+        for (const task of ready) {
+          const runningTasks = [...running.values()];
+          const limit = task.model === 'local' ? 1 : run.config.parallel;
+          const sameKind = runningTasks.filter((job) => (job.task.model === 'local') === (task.model === 'local')).length;
+          if (sameKind >= limit) continue;
+          const controller = new AbortController();
+          const job = { task, controller };
+          running.set(task.id, job);
+          const cancellation = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+          job.promise = work(run, task, cancellation).finally(() => running.delete(task.id));
+        }
+        if (!running.size) break;
+        await Promise.race([...running.values()].map(({ promise }) => promise));
+      }
+    } finally {
+      await Promise.allSettled([...running.values()].map(({ promise }) => promise));
+      active.delete(convId);
+      run.status = run.tasks.every((task) => task.status === 'done') ? 'done' :
+        signal?.aborted || run.tasks.some((task) => task.status === 'paused') ? 'paused' : 'blocked';
+      save(run);
+    }
+    return run;
+  }
+
+  function edit(convId, input) {
+    if (active.has(convId)) throw new Error('Приостановите проект перед редактированием');
+    const run = get(convId);
+    if (!run || run.status === 'cancelled') throw new Error('Нет плана для редактирования');
+    const plan = validatePlan(input, run.config, run.providers);
+    for (const previous of run.tasks.filter(({ attempts }) => attempts > 0)) {
+      const task = plan.tasks.find(({ id }) => id === previous.id);
+      if (!task || Object.keys(task).some((key) => key !== 'priority' && JSON.stringify(task[key]) !== JSON.stringify(previous[key]))) {
+        throw new Error('У начатого этапа разрешено менять только приоритет');
+      }
+    }
+    run.tasks = plan.tasks.map((task) => {
+      const previous = run.tasks.find(({ id }) => id === task.id);
+      return previous?.attempts ? { ...previous, priority: task.priority } :
+        { ...task, status: 'pending', attempts: 0, tokens: 0, durationMs: 0 };
+    });
+    run.decisions = plan.decisions;
+    run.status = 'paused';
+    save(run);
+    return run;
+  }
+
+  function modify(convId, taskId, action) {
+    const current = active.get(convId);
+    if (current) {
+      if (action !== 'pause' || !current.has(taskId)) throw new Error('Проект выполняется');
+      current.get(taskId).controller.abort();
+      return;
+    }
+    const run = get(convId);
+    if (!run || run.status === 'cancelled') throw new Error('Проект отсутствует или отменён');
+    if (action === 'cancel-project') {
+      run.status = 'cancelled';
+      for (const task of run.tasks) if (task.status !== 'done') task.status = 'cancelled';
+    } else {
+      const task = run.tasks.find(({ id }) => id === taskId);
+      if (!task || !['pause', 'retry'].includes(action) || task.status === 'done') throw new Error('Недоступная операция этапа');
+      if (action === 'pause') task.status = 'paused';
+      else {
+        if (!['paused', 'blocked'].includes(task.status)) throw new Error('Этап не требует повторного запуска');
+        task.status = 'pending';
+        task.retryFrom = task.attempts;
+      }
+      run.status = 'paused';
+    }
+    save(run);
+  }
+
+  return { get, start, resume, edit, modify };
+}
+
+module.exports = { settings, defaults, settingsRanges, relative, validId, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson };

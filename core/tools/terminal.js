@@ -39,6 +39,7 @@ function createTerminalTools(opts = {}) {
           timeout: timeoutMs,
           maxBuffer: 8 * 1024 * 1024,
           windowsHide: true,
+          ...(opts.signal ? { signal: opts.signal } : {}),
         },
         (error, stdout, stderr) => {
           if (error) {
