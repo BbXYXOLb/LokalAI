@@ -36,6 +36,24 @@ test('маршрутизация, проверка схемы плана, лим
   for (const unsafe of ['../test', '.env', '/path', 'C:/path', 'path\\file', 'file:stream', 'folder/AUX', ' unsafe.txt']) assert.equal(relative(unsafe), false);
 });
 
+test('план LectureNotes нормализует Windows-пути и диагностирует именно поле критерия', () => {
+  const root = String.raw`C:\Users\Григорий\projects\LectureNotes`;
+  const limits = settings();
+  const file = 'исходники/Экспорт PDF.js';
+  const validate = (check) => validatePlan({ tasks: [step('t1', [], {
+    files: [root + String.raw`\исходники\Экспорт PDF.js`],
+    artifacts: [file],
+    criteria: [check],
+  })] }, limits, [], root);
+  assert.deepEqual(validate({ type: 'changed', path: String.raw`.\исходники\экспорт pdf.js` }).tasks[0].files, [file]);
+  assert.throws(() => validate({ type: 'changed', path: 'исходники/Другой.js' }), /tasks\[0\]\.criteria\[0\]\.path.*отсутствует в files/);
+  assert.throws(() => validate({ type: 'test' }), /criteria\[0\]\.type.*команда тестирования/);
+  assert.throws(() => validate({ type: 'exists', path: root + String.raw`\..\LectureNotes\исходники\Экспорт PDF.js` }), /обход пути/);
+  assert.throws(() => validate({ type: 'exists', path: String.raw`C:\Users\Григорий\projects\LectureNotes-old\файл.js` }), /вне проекта/);
+  assert.throws(() => validate({ type: 'exists', path: String.raw`C:файл.js` }), /обход пути/);
+  assert.throws(() => validate({ type: 'exists', path: file + ':stream' }), /недопустимое имя/);
+});
+
 test('область проекта отклоняет ссылку на файл за пределами проекта', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-orchestration-links-'));
   try {
@@ -258,4 +276,37 @@ test('Progress Guard прекращает уникальное длинное р
     cfg.paths.projectsDir = previous;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('этап с артефактом блокируется до вызова агента при доступе только на чтение', async (t) => {
+  const { createWorkspacePermissions } = require('../core/workspace-permissions');
+  const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'lokalai-orchestration-workspace-'));
+  const root = path.join(temp, 'Рабочая директория');
+  fs.mkdirSync(root);
+  const permissions = createWorkspacePermissions(path.join(temp, 'permissions.json'));
+  const workspaceId = permissions.add(root);
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(temp, { recursive: true, force: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, workspaceId);
+  let calls = 0;
+  const service = createProjectOrchestration({
+    store, workspacePermissions: permissions, tools: (_, registry) => registry,
+    context: () => 16384, providers: () => ({}),
+    model: { async local(_, opts) {
+      calls++;
+      assert.ok(!opts.tools);
+      return { content: JSON.stringify({ tasks: [step('t1'), step('t2', ['t1'])] }) };
+    } },
+  });
+  const start = await service.start({ convId, workspaceId, root, goal: 'Сделай отчёт и экспорт',
+    config: settings({ attempts: 2 }), providers: [] });
+  assert.equal(start.status, 'paused');
+  const run = await service.resume(convId);
+  assert.equal(run.status, 'blocked');
+  assert.equal(run.tasks[0].attempts, 1);
+  assert.match(run.tasks[0].error, /ACCESS_DENIED.*create/);
+  assert.equal(run.tasks[1].attempts, 0);
+  assert.equal(calls, 1);
+  assert.deepEqual(fs.readdirSync(root), []);
 });

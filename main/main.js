@@ -7,7 +7,7 @@ const fs = require('fs');
 const zlib = require('zlib');
 const config = require('../core/config');
 const { settings: orchestrationSettings, shouldPlan, validId } = require('../core/orchestrator');
-const { createProjectOrchestration, projectRoot } = require('./project-orchestration');
+const { createProjectOrchestration, projectRoot, access: projectAccess } = require('./project-orchestration');
 const engine = require('../core/engine');
 const sup = require('../core/supervisor');
 const llm = require('../core/llm');
@@ -279,17 +279,21 @@ function isResumableReason(reason) {
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
 // задачи + стриминг финального ответа. Возвращает объект результата
 // (та же форма, что и chat:send для агентного пути).
-async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null, controller = new AbortController(), activity = workspace.turn(convId), profile, delegationCount = 0, modelLabel = provider?.model || config.getConfig().engine.modelId }) {
+async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null, controller = new AbortController(), activity = workspace.turn(convId), profile, delegationCount = 0, projectFallback, modelLabel = provider?.model || config.getConfig().engine.modelId }) {
   currentAbort = controller;
   const t0 = Date.now();
   try {
     const cfg = config.getConfig();
     let compression = { did: false, before: 0, after: 0 };
     const gen = generation.resolve(cfg, profile, provider ? null : currentSlotContext, remoteSafe);
+    if (projectFallback && !projectFallback.id) gen.checkpoints = false;
     activity.setLimit(gen.steps);
-    const scope = remoteSafe ? null : projectPermissions.scope(projectPermissions.chat(convId).active);
-    const canShare = !remoteSafe && projectPermissions.canShare(convId);
-    const localRegistry = scope ? toolsIndex.buildTools(cfg, { scope }) : toolRegistry;
+    const scope = remoteSafe ? null : projectFallback || projectPermissions.scope(projectPermissions.chat(convId).active);
+    const canShare = !projectFallback && !remoteSafe && projectPermissions.canShare(convId);
+    let localRegistry = scope ? toolsIndex.buildTools(cfg, { scope }) : toolRegistry;
+    if (projectFallback && !projectFallback.id) {
+      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => ['fs.read', 'fs.write', 'fs.list'].includes(name)));
+    }
     const delegated = canShare && !provider ? delegationTools(convId, controller.signal, delegationCount) : { tools: [], count: () => 0 };
     const legacySettings = delegated.sendWorker && modelSettings.autoDelegate ? modelSettings :
       { ...modelSettings, workers: modelSettings.workers.filter((worker) => !worker.provider) };
@@ -351,7 +355,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       llm: { chatComplete: callAgentModel },
       tools: activity.tools(registry, controller.signal, scope, projectPermissions.hasProjects()),
       system: scope ? agentMod.AGENT_SYSTEM_PROMPT + '\nРабочая директория: ' + JSON.stringify(scope.root) +
-        '\nРазрешения проекта: ' + scope.permissions().join(', ') +
+        '\nРазрешения проекта: ' + (scope.permissions?.().join(', ') || 'локальные файловые инструменты с подтверждением записи') +
         '. Используй относительные пути. При ACCESS_DENIED сообщи о блокировке, без повторных попыток или обхода.' : undefined,
       takeUpdates: delegated.takeUpdates,
       ackUpdates: delegated.ackUpdates,
@@ -620,7 +624,7 @@ function registerIpc() {
         projectPermissions.bind(convId, input.id);
       }
       if (input.action === 'save' || input.action === 'remove') {
-        if (projectPermissions.chat(activeProjectTurn).used.includes(input.id)) currentAbort?.abort();
+        if (projectPermissions.chat(activeProjectTurn ?? runningProject?.convId).used.includes(input.id)) currentAbort?.abort();
         if (input.action === 'save') projectPermissions.set(input.id, input.permissions);
         else projectPermissions.remove(input.id);
         for (const chatId of projectPermissions.chatsFor(input.id)) {
@@ -1174,9 +1178,9 @@ function registerIpc() {
       if (projectOrchestration && !remoteSafe && !routed && !useRemoteChat(remoteSafe) &&
           typeof last?.content === 'string' && shouldPlan(preferences.mode, last.content)) {
         try {
-          return await telegramGate.gate(() => projectFromChat(convId, last, controller, preferences), { signal: controller.signal });
+          return await telegramGate.gate(() => projectFromChat(convId, last, controller, preferences, payload), { signal: controller.signal });
         } catch (error) {
-          return { ok: false, convId, error: error.message };
+          return { ok: false, aborted: controller.signal.aborted, convId, error: error.message, projectPlanError: true };
         }
       }
       const handle = () => chatSendHandler(payload, controller, convId, remoteSafe, routed);
@@ -1473,6 +1477,11 @@ function localProjects() {
 }
 
 function projectReport(run) {
+  if (!run.tasks.length) {
+    const status = run.status === 'cancelled' ? 'Планирование отменено.' :
+      run.status === 'paused' ? 'Планирование приостановлено.' : 'План проекта не сформирован. Этапы не запускались.';
+    return [status, run.errors.at(-1), 'Подробности в панели «План проекта».'].filter(Boolean).join('\n');
+  }
   const done = run.tasks.filter((task) => task.status === 'done');
   const issue = run.tasks.find((task) => task.status === 'blocked' || task.status === 'paused');
   const heading = run.status === 'done' ? 'Проверены все этапы проекта.' : 'Состояние сохранено в панели «План проекта».';
@@ -1482,7 +1491,7 @@ function projectReport(run) {
     typeof detail === 'string' ? detail : detail?.error].filter(Boolean).join('\n');
 }
 
-async function projectRun(convId, controller, execute) {
+async function projectRun(convId, controller, execute, fallback) {
   const status = { convId, controller, cancel: false };
   runningProject = status;
   try {
@@ -1491,10 +1500,15 @@ async function projectRun(convId, controller, execute) {
       projectOrchestration.modify(convId, null, 'cancel-project');
       run = projectOrchestration.get(convId);
     }
+    if (fallback && run.status === 'error' && !run.tasks.length && run.planningAttempts?.length && !controller.signal.aborted) {
+      const result = await fallback(run);
+      return { ...result, projectPlan: true, projectFallback: true };
+    }
     const content = projectReport(run);
     store?.addMessage(convId, { role: 'assistant', content });
     store?.touchConversation(convId);
-    return { ok: !['error', 'blocked'].includes(run.status), content, convId, projectPlan: true,
+    return { ok: run.tasks.length > 0 && !['error', 'blocked', 'cancelled'].includes(run.status),
+      aborted: controller.signal.aborted, content, convId, projectPlan: true,
       ...(run.status === 'error' ? { error: run.errors.at(-1) } : {}) };
   } finally {
     if (runningProject === status) runningProject = null;
@@ -1502,23 +1516,38 @@ async function projectRun(convId, controller, execute) {
   }
 }
 
-async function projectFromChat(convId, last, controller, preferences) {
-  projectRoot(preferences.project);
+async function projectFromChat(convId, last, controller, preferences, payload) {
+  const workspaceId = projectPermissions.chat(convId).active;
+  const bound = projectPermissions.scope(workspaceId);
+  const root = bound?.root || projectRoot(preferences.project);
+  const access = projectAccess({ convId, workspaceId, root, project: preferences.project }, projectPermissions);
+  access.check('.', 'list');
   if (!store || !convId) throw new Error('Создайте локальный диалог для проекта');
   const previous = projectOrchestration.get(convId);
   if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
     throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
   }
-  const external = modelSettings.role === 'coordinator' && modelSettings.autoDelegate ? modelSettings.providers : [];
-  const options = { ...preferences, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
-  store.addMessage(convId, { role: 'user', content: last.content });
+  const external = projectPermissions.canShare(convId) && modelSettings.role === 'coordinator' && modelSettings.autoDelegate ? modelSettings.providers : [];
+  const options = { ...preferences, planner: !projectPermissions.canShare(convId) ? 'local' : preferences.planner, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
+  const attachments = attachmentPreviews(payload.attachments);
+  store.addMessage(convId, { role: 'user', content: last.content, meta: attachments.length ? { attachments } : undefined });
   autoTitleConversation(convId, last.content);
   deleteAgentResume(convId);
   return projectRun(convId, controller, async () => {
     const run = await projectOrchestration.start({ convId, goal: last.content, constraints: preferences.constraints,
-      config: options, providers: external.map(({ id }) => id), signal: controller.signal });
+      config: options, providers: external.map(({ id }) => id), signal: controller.signal, workspaceId, root });
     return run.tasks.length && options.autoContinue && !controller.signal.aborted
       ? projectOrchestration.resume(convId, controller.signal) : run;
+  }, async (run) => {
+    const scope = bound ? projectPermissions.scope(workspaceId) : projectAccess(run, projectPermissions);
+    if (!scope || projectPermissions.chat(convId).active !== workspaceId || remoteConversation(convId)) {
+      return { ok: false, error: 'Доступ к рабочей директории изменился', convId };
+    }
+    scope.check('.', 'list');
+    const index = payload.messages.lastIndexOf(last);
+    const prompt = last.content + (preferences.constraints ? '\nОграничения проекта: ' + preferences.constraints : '');
+    return runAgentTurn({ convId, prompt, history: payload.messages.slice(0, index),
+      provider: null, controller, profile: payload.profile, projectFallback: scope });
   });
 }
 
@@ -1528,9 +1557,9 @@ function initDb() {
     const file = config.resolvePath(cfg.paths && cfg.paths.sqlite);
     store = db.createStore(file);
     projectOrchestration = createProjectOrchestration({
-      store, providers: () => modelSettings, context: () => currentSlotContext,
+      store, workspacePermissions: projectPermissions, providers: () => modelSettings, context: () => currentSlotContext,
       changed: (convId) => publish('project:changed', { convId }),
-      tools: (convId, registry, signal) => workspace.turn(convId).tools(registry, signal),
+      tools: (convId, registry, signal, scope) => workspace.turn(convId).tools(registry, signal, undefined, !!scope?.id || projectPermissions.hasProjects()),
       model: {
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),
         async external(convId, provider, text, signal, used) {

@@ -267,12 +267,13 @@ async function send(continuation = false) {
   const retryNote = result.retries ? ' · повторов: ' + result.retries : '';
   status(result.aborted ? 'Остановлено' : result.stopReason === 'repetition' ?
     'Зацикливание генерации' + (loopSource ? ': ' + loopSource : '') + ' · повторов: ' + (result.retries ?? 0) : result.stopReason === 'workspace-permission' ? (result.error || 'Доступ к рабочей директории отклонён') : result.stopReason === 'length' ? 'Достигнут лимит выходных токенов' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' + retryNote :
-    (result.code === 'ACCESS_DENIED' || remoteChatUrl && !remote) && result.error ? result.error : 'Запрос завершился с ошибкой. Откройте хронологию для подробностей.');
+    (result.projectPlanError || result.code === 'ACCESS_DENIED' || remoteChatUrl && !remote) && result.error ? result.error : 'Запрос завершился с ошибкой. Откройте хронологию для подробностей.');
+  if (result.projectFallback) notify('План не прошёл проверку. Выполнен переход к обычному агенту. Подробности в панели «План проекта».');
   if (result.offerDelegation) {
     notify('Модель снова зациклилась. В разделе «Модели» можно выбрать внешнюю главную модель и продолжить задачу.');
   }
   run(refreshConversations);
-  if (result.projectPlan) show('project-plan');
+  if (result.projectPlan && !result.projectFallback) show('project-plan');
 }
 
 function stop() {
@@ -621,9 +622,27 @@ function drawProjectPlan({ run: plan, active }) {
   $('#orchestration-goal').textContent = plan?.goal || 'Текущий план';
   const lastError = plan?.errors?.at(-1);
   $('#orchestration-progress').textContent = plan
-    ? projectStates[plan.status] + ' · ' + completed + ' из ' + tasks.length + ' этапов · Планировщик ' +
+    ? projectStates[plan.status] + (tasks.length ? ' · ' + completed + ' из ' + tasks.length + ' этапов'
+      : plan.status === 'planning' ? '' : ' · Этапы не запускались') + ' · Планировщик ' +
       (plan.plannerUsed || plan.config.planner) + (typeof lastError === 'string' ? ' · ' + lastError : '')
     : 'В этом диалоге пока нет плана';
+  const attempts = plan?.planningAttempts || [];
+  $('#orchestration-diagnostics').hidden = !attempts.length;
+  $('#orchestration-attempts').replaceChildren(...attempts.map((attempt) => {
+    const details = element('details');
+    details.append(element('summary', '', 'Попытка ' + attempt.number + ' · ' + attempt.source));
+    if (attempt.error) details.append(element('p', '', attempt.error));
+    if (attempt.raw != null) {
+      const raw = element('textarea');
+      raw.readOnly = true;
+      raw.rows = 7;
+      raw.setAttribute('aria-label', 'Ответ планировщика, попытка ' + attempt.number);
+      raw.value = attempt.raw;
+      details.append(raw);
+    }
+    if (attempt.truncated) details.append(element('p', '', 'Ответ сохранён частично.'));
+    return details;
+  }));
   $('#orchestration-resume').hidden = active || !tasks.length || ['done', 'cancelled'].includes(plan.status);
   $('#orchestration-pause').hidden = !active;
   $('#orchestration-cancel').hidden = !plan || ['done', 'cancelled'].includes(plan.status);
@@ -682,7 +701,8 @@ for (const action of ['resume', 'pause', 'cancel']) {
   $('#orchestration-' + action).onclick = () => run(() => projectControl(action === 'resume' ? action : action + '-project'));
 }
 $('#orchestration-edit').onclick = () => {
-  $('#orchestration-json').value = JSON.stringify({ tasks: shownPlan.tasks, decisions: shownPlan.decisions }, null, 2);
+  $('#orchestration-json').value = !shownPlan.tasks.length && shownPlan.planningAttempts?.at(-1)?.raw ||
+    JSON.stringify({ tasks: shownPlan.tasks, decisions: shownPlan.decisions }, null, 2);
   $('#orchestration-edit-form').hidden = false;
 };
 $('#orchestration-edit-close').onclick = () => { $('#orchestration-edit-form').hidden = true; };

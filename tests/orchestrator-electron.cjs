@@ -14,6 +14,10 @@ async function main() {
   const root = path.resolve(__dirname, '..');
   const sent = [];
   const writes = [];
+  const planning = [];
+  const fallbackGoal = 'Заверши разработку проекта лекций с ограниченными правами';
+  const workspaceRoot = path.join(copy, 'Проект LectureNotes');
+  const firstFile = 'исходники/ocr.txt';
   const goal = 'Заверши разработку приложения для создания конспектов лекций';
   const tasks = ['ocr', 'export'].map((id, i) => ({
     id, title: 'Проверяемый этап ' + id, goal: 'Запиши результат ' + id, priority: 3, model: 'local',
@@ -35,7 +39,11 @@ async function main() {
     let delta, finish;
     const user = msg.messages.findLast(({ role }) => role === 'user');
     if (!msg.tools && user.content.includes('Разбей исходную цель')) {
-      delta = { content: JSON.stringify({ tasks, decisions: ['Один формат файла'] }) };
+      planning.push(user.content);
+      const broken = user.content.includes(fallbackGoal) || planning.length === 1;
+      const first = { ...tasks[0], files: [path.join(workspaceRoot, 'исходники', 'ocr.txt')], artifacts: [firstFile],
+        criteria: [{ type: 'changed', path: broken ? 'исходники/другой.txt' : 'исходники\\ocr.txt' }] };
+      delta = { content: JSON.stringify({ tasks: [first, tasks[1]], decisions: ['Один формат файла'] }) };
       finish = 'stop';
     } else {
       let input;
@@ -44,7 +52,7 @@ async function main() {
         const { id } = input.task;
         writes.push(id);
         delta = { tool_calls: [{ index: 0, id, type: 'function', function: { name: 'fs.write',
-          arguments: JSON.stringify({ path: id + '.txt', content: 'Готов ' + id }) } }] };
+          arguments: JSON.stringify({ path: id === 'ocr' ? firstFile : id + '.txt', content: 'Готов ' + id }) } }] };
         finish = 'tool_calls';
       } else {
         delta = { content: 'Готово' };
@@ -65,7 +73,7 @@ async function main() {
     const cfg = JSON.parse(await fs.readFile(configFile));
     Object.assign(cfg.engine, { autoStart: false, mode: 'llama', port: server.address().port, modelId: 'mock-model' });
     await fs.writeFile(configFile, JSON.stringify(cfg));
-    await fs.mkdir(path.join(copy, 'data', 'projects', 'lecture-test'), { recursive: true });
+    await fs.mkdir(workspaceRoot, { recursive: true });
     app = await _electron.launch({
       args: [copy, '--user-data-dir=' + path.join(copy, 'profile'),
         ...(process.env.LOKALAI_TEST_NO_SANDBOX === '1' ? ['--no-sandbox'] : [])],
@@ -74,8 +82,13 @@ async function main() {
     page.setDefaultTimeout(10000);
     await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
     await page.getByText('Чем помочь?').waitFor();
+    const permissions = await page.evaluate((root) => window.api.invoke('project:permissions', { action: 'add', root, activate: true }), workspaceRoot);
+    assert.ok(permissions.ok);
+    const workspaceId = permissions.active;
+    await page.evaluate((id) => window.api.invoke('project:permissions', {
+      action: 'save', id, permissions: { read: true, list: true, create: true, edit: true },
+    }), workspaceId);
     await page.getByRole('button', { name: 'План проекта', exact: true }).click();
-    await page.getByLabel('Проект', { exact: true }).selectOption('lecture-test');
     await page.getByLabel('Режим выполнения проекта', { exact: true }).selectOption('project');
     await page.getByLabel('Ограничения проекта', { exact: true }).fill('Сохраняй данные локально.');
     await page.getByRole('button', { name: 'Сохранить настройки проекта' }).click();
@@ -85,13 +98,40 @@ async function main() {
     await page.locator('#btn-send').click();
     await page.getByText(/Завершён · 2 из 2 этапов/).waitFor();
     assert.deepEqual(writes, ['ocr', 'export']);
-    assert.equal(await fs.readFile(path.join(copy, 'data', 'projects', 'lecture-test', 'ocr.txt'), 'utf8'), 'Готов ocr');
-    assert.equal(await fs.readFile(path.join(copy, 'data', 'projects', 'lecture-test', 'export.txt'), 'utf8'), 'Готов export');
+    assert.equal(await fs.readFile(path.join(workspaceRoot, firstFile), 'utf8'), 'Готов ocr');
+    assert.equal(await fs.readFile(path.join(workspaceRoot, 'export.txt'), 'utf8'), 'Готов export');
     const exportRequest = sent.find(({ messages }) => messages.some(({ content }) => content.includes('"id":"export"') &&
       content.startsWith('{') && content.includes('Сохраняй данные локально.')));
     const input = JSON.parse(exportRequest.messages.find(({ role }) => role === 'user').content);
     assert.deepEqual(input.dependencies.map(({ id }) => id), ['ocr']);
     assert.equal(exportRequest.messages.some(({ role }) => role === 'tool'), false);
+    assert.equal(planning.length, 2);
+    assert.match(planning[1], /tasks\[0\]\.criteria\[0\]\.path/);
+    await page.getByText('Ответы планировщика и ошибки проверки', { exact: true }).click();
+    await page.getByText('Попытка 1 · local', { exact: true }).click();
+    await page.getByText(/Критерий вне области этапа ocr/).waitFor();
+    assert.match(await page.getByLabel('Ответ планировщика, попытка 1').inputValue(), /другой/);
+    await page.getByRole('button', { name: 'Новый чат', exact: true }).click();
+    await page.evaluate(async (id) => {
+      await window.api.invoke('project:permissions', { action: 'bind', id });
+      await window.api.invoke('project:permissions', { action: 'save', id, permissions: { read: true, list: true } });
+    }, workspaceId);
+    const result = await page.evaluate((content) => window.api.invoke('chat:send', {
+      messages: [{ role: 'user', content }],
+    }), fallbackGoal);
+    assert.equal(result.projectFallback, true);
+    assert.equal(result.ok, true);
+    assert.equal(planning.length, 4);
+    const fallback = sent.at(-1);
+    assert.ok(fallback.tools.some((tool) => tool.function.name === 'fs.read'));
+    assert.ok(!fallback.tools.some((tool) => tool.function.name.startsWith('delegate.')));
+    assert.match(fallback.messages[0].content, /Разрешения проекта: read, list/);
+    const failed = await page.evaluate(() => window.api.invoke('project:plan'));
+    assert.equal(failed.run.tasks.length, 0);
+    assert.equal(failed.run.planningAttempts.length, 2);
+    await page.getByRole('button', { name: 'План проекта', exact: true }).click();
+    await page.getByText(/Этапы не запускались/).waitFor();
+    assert.doesNotMatch(await page.locator('#orchestration-progress').innerText(), /0 из 0/);
     await page.getByLabel('Режим выполнения проекта', { exact: true }).selectOption('agent');
     await page.getByRole('button', { name: 'Сохранить настройки проекта' }).click();
     await page.waitForFunction(async () => (await window.api.invoke('project:settings')).settings.mode === 'agent');

@@ -1,5 +1,6 @@
 'use strict';
 
+const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 
 const defaults = Object.freeze({
@@ -33,6 +34,32 @@ function relative(value) {
       !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(part));
 }
 
+// Validate spelling before resolving, so normalization cannot erase traversal or aliases.
+function planPath(value, root) {
+  if (typeof value !== 'string' || value.length > 32767 || /[\x00-\x1f]/.test(value)) throw new Error('недопустимый путь');
+  const windows = !!root && (process.platform === 'win32' || /^[a-z]:[\\/]|^\\\\/i.test(root));
+  const flavor = windows ? path.win32 : path.posix;
+  const source = value.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (source.split('/').includes('..') || /^\/\/[?.]\//.test(source) || /^[a-z]:(?!\/)/i.test(source)) throw new Error('обход пути запрещён');
+  const absolute = flavor.isAbsolute(source);
+  if (absolute && (!root || flavor.parse(source).root === flavor.parse('/').root && windows)) throw new Error('нужен путь относительно корня проекта');
+  const candidate = absolute ? flavor.relative(root, source).replace(/\\/g, '/') : source;
+  if (!relative(candidate) || source.split('/').some((part) => /[ .]$/.test(part))) throw new Error('путь вне проекта или недопустимое имя файла');
+  return candidate;
+}
+
+class PlanValidationError extends Error {
+  constructor(field, message) {
+    super(field + ': ' + message);
+    this.field = field;
+  }
+}
+
+function normalizeField(value, root, field) {
+  try { return planPath(value, root); }
+  catch (error) { throw new PlanValidationError(field, error.message + ' (' + JSON.stringify(value)?.slice(0, 180) + ')'); }
+}
+
 function requiredText(value, length, label) {
   if (typeof value !== 'string' || !value.trim() || value.length > length) throw new Error('Проверьте поле «' + label + '»');
   return value.trim();
@@ -48,26 +75,42 @@ function parseModelJson(text) {
   return typeof value === 'string' ? JSON.parse(value) : value;
 }
 
-function validatePlan(input, config, providers = []) {
-  const raw = parseModelJson(input);
+function validatePlan(input, config, providers = [], root) {
+  let raw;
+  try { raw = parseModelJson(input); }
+  catch (error) { throw new PlanValidationError('JSON', error.message); }
+  const key = (file) => root && (process.platform === 'win32' || path.win32.isAbsolute(root) && !root.startsWith('/')) ? file.toLowerCase() : file;
   if (!raw || !Array.isArray(raw.tasks) || !raw.tasks.length || raw.tasks.length > config.maxTasks) {
     throw new Error('План должен содержать от 1 до ' + config.maxTasks + ' подзадач');
   }
-  const tasks = raw.tasks.map((entry) => {
+  const tasks = raw.tasks.map((entry, index) => {
+    const field = "tasks[" + index + "]";
     if (!entry || !validId(entry.id) || !['local', ...providers].includes(entry.model) ||
         !Number.isInteger(entry.priority) || entry.priority < 1 || entry.priority > 5) throw new Error('Проверьте ID, модель и приоритет этапа');
     const local = entry.model === 'local';
-    const files = list(entry.files, 12, relative, 'файлы');
-    const artifacts = list(entry.artifacts, 8, relative, 'артефакты');
+    const files = [...new Map(list(entry.files, 12, (value) => typeof value === 'string', 'файлы')
+      .map((value, i) => normalizeField(value, root, field + '.files[' + i + ']')).map((file) => [key(file), file])).values()];
+    const byPath = new Map(files.map((file) => [key(file), file]));
+    const artifacts = list(entry.artifacts, 8, (value) => typeof value === 'string', 'артефакты').map((value, i) => {
+      const label = field + '.artifacts[' + i + ']';
+      const file = byPath.get(key(normalizeField(value, root, label)));
+      if (!file) throw new PlanValidationError(label, 'путь артефакта отсутствует в files этапа ' + entry.id);
+      return file;
+    });
     const criteria = entry.criteria;
     if (!Array.isArray(criteria) || !criteria.length || criteria.length > 12) throw new Error('Укажите критерии для ' + entry.id);
-    const checks = criteria.map((check) => {
+    const checks = criteria.map((check, i) => {
+      const label = field + ".criteria[" + i + "]";
       if (!local && check?.type === 'advice') return { type: 'advice' };
       if (local && check?.type === 'test' && config.testCommand.trim()) return { type: 'test' };
-      if (!local || !check || !files.includes(check.path) || !['exists', 'changed', 'contains', 'json', 'javascript'].includes(check.type)) {
-        throw new Error('Критерий вне области этапа ' + entry.id);
+      if (!local || !check || !['exists', 'changed', 'contains', 'json', 'javascript'].includes(check.type)) {
+        const reason = check?.type === 'test' ? 'команда тестирования не задана пользователем' : 'неподдерживаемый тип ' + JSON.stringify(check?.type);
+        throw new PlanValidationError(label + '.type', 'Критерий этапа ' + entry.id + ': ' + reason);
       }
-      return { type: check.type, path: check.path,
+      const file = byPath.get(key(normalizeField(check.path, root, label + '.path')));
+      if (!file) throw new PlanValidationError(label + '.path', 'Критерий вне области этапа ' + entry.id +
+        '. Путь ' + JSON.stringify(check.path) + ' отсутствует в files: ' + JSON.stringify(files));
+      return { type: check.type, path: file,
         ...(check.type === 'contains' ? { text: requiredText(check.text, 500, 'фрагмент') } : {}) };
     });
     if (local && (!files.length || artifacts.some((file) => !checks.some((check) =>
@@ -120,6 +163,7 @@ function plannerPrompt(project, providerIds, hasTestCommand) {
     'Форма: {"decisions":[],"tasks":[{"id":"id","title":"...","goal":"...","priority":3,"model":"local","dependencies":[],"inputs":[],"files":["file.txt"],"artifacts":["file.txt"],"criteria":[{"type":"changed","path":"file.txt"}]}]}',
     'Локальные инструменты читают и записывают только перечисленные файлы. Поддерживаемые проверки: exists, changed, contains (text), json, javascript (синтаксис скрипта). Для создания или изменения используй changed. ',
     hasTestCommand ? 'Используй {"type":"test"} для проверки командой, заданной пользователем. Перечисляй в files входы тестирования.' : '',
+    'files и artifacts — массивы строк. Каждый путь artifacts и файлового criteria должен совпадать с элементом files того же этапа. Используй относительные пути с /, без .., абсолютных путей, шаблонов и каталогов. criteria — массив объектов type/path, а для contains добавь text.',
     'Опиши проверку конкретным наблюдаемым состоянием файла. Для исследования укажи короткий файл отчёта. Нумерацию и приоритеты используй осмысленно. Глубина декомпозиции — один уровень.',
     'Доступные внешние модели для текстовых консультаций: ' + (providerIds.join(', ') || 'нет') +
       '. У внешнего этапа files и artifacts пусты, единственный критерий {"type":"advice"}.',
@@ -161,21 +205,21 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     return run;
   }
 
-  async function start({ convId, goal, constraints = '', config, providers, signal }) {
+  async function start({ convId, goal, constraints = '', config, providers, signal, workspaceId, root }) {
     if (active.has(convId)) throw new Error('Проект уже выполняется');
     const previous = get(convId);
     if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
       throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
     }
     const run = { id: randomUUID(), convId, goal: requiredText(goal, 12000, 'цель'),
-      constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project,
+      constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project, workspaceId, root,
       config, providers, status: 'planning', tasks: [], decisions: [], errors: [], providerRequests: 0 };
     active.set(convId, new Map());
     save(run);
     try {
       const response = await plan(run, signal, () => save(run));
       signal?.throwIfAborted();
-      const validated = validatePlan(response, config, providers);
+      const validated = validatePlan(response, config, providers, root);
       run.decisions = validated.decisions;
       run.tasks = validated.tasks.map((task) => ({ ...task, status: 'pending', attempts: 0, tokens: 0, durationMs: 0 }));
       run.status = 'paused';
@@ -219,7 +263,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         task.error = String(error.message).slice(0, 400);
         run.errors.push({ task: task.id, error: task.error, at: Date.now() });
         if (run.errors.length > 100) run.errors.shift();
-        task.status = task.model === 'local' && task.attempts - (task.retryFrom || 0) < run.config.attempts ? 'pending' : 'blocked';
+        task.status = error.code !== 'ACCESS_DENIED' && task.model === 'local' && task.attempts - (task.retryFrom || 0) < run.config.attempts ? 'pending' : 'blocked';
       }
     } finally {
       if (cancelled()) task.status = 'paused';
@@ -286,7 +330,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     if (active.has(convId)) throw new Error('Приостановите проект перед редактированием');
     const run = get(convId);
     if (!run || run.status === 'cancelled') throw new Error('Нет плана для редактирования');
-    const plan = validatePlan(input, run.config, run.providers);
+    const plan = validatePlan(input, run.config, run.providers, run.root);
     for (const previous of run.tasks.filter(({ attempts }) => attempts > 0)) {
       const task = plan.tasks.find(({ id }) => id === previous.id);
       if (!task || Object.keys(task).some((key) => key !== 'priority' && JSON.stringify(task[key]) !== JSON.stringify(previous[key]))) {
@@ -333,4 +377,4 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   return { get, start, resume, edit, modify };
 }
 
-module.exports = { settings, defaults, settingsRanges, relative, validId, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson };
+module.exports = { settings, defaults, settingsRanges, relative, validId, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };

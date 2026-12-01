@@ -147,6 +147,10 @@
           <article class="card settings-card">
             <h2 id="orchestration-goal">Текущий план</h2>
             <p id="orchestration-progress" role="status"></p>
+            <details id="orchestration-diagnostics" hidden>
+              <summary>Ответы планировщика и ошибки проверки</summary>
+              <div id="orchestration-attempts"></div>
+            </details>
             <div class="button-row">
               <button type="button" id="orchestration-resume" hidden>Продолжить план</button>
               <button type="button" id="orchestration-pause" hidden>Приостановить проект</button>
