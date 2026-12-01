@@ -29,7 +29,8 @@ async function main() {
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
-    await page.addInitScript(() => {
+    const generation = require('../core/generation');
+    await page.addInitScript((generation) => {
       const listeners = {};
       const calls = window.ipcCalls = [];
       const history = Array.from({ length: 1800 }, (_, i) => ({
@@ -38,6 +39,9 @@ async function main() {
       }));
       let current = 1;
       let resolveTurn;
+      let settings = { profile: 'normal', custom: generation.defaults };
+      const generationResponse = () => ({ ok: true, settings, fields: generation.fields,
+        presets: generation.presets, actual: 131072, effective: { threshold: 104448, input: 122880, output: 8192 } });
       const items = [{ id: 1, title: 'Длинный диалог' }, { id: 2, title: 'Новый диалог' }];
       const empty = ['tasks:list', 'memory:list', 'workspace:logs'];
       const emit = window.emitIPC = (channel, data) => listeners[channel]?.forEach((listener) => listener(data));
@@ -45,6 +49,15 @@ async function main() {
       window.api = {
         async invoke(channel, payload) {
           calls.push([channel, payload]);
+          if (channel === 'generation:get') return generationResponse();
+          if (channel === 'generation:profile') {
+            settings = { ...settings, profile: payload };
+            return generationResponse();
+          }
+          if (channel === 'generation:save') {
+            settings = payload;
+            return generationResponse();
+          }
           if (empty.includes(channel)) return [];
           if (channel === 'app:ready') return { version: '0.1.0', convId: current, history };
           if (channel === 'conversations:list') return { current, items };
@@ -67,7 +80,7 @@ async function main() {
         },
         send(channel) { calls.push([channel]); },
       };
-    });
+    }, { defaults: generation.defaults, fields: generation.fields, presets: generation.presets });
     await page.goto('http://127.0.0.1:' + server.address().port + '/renderer/index.html');
     await page.getByRole('heading', { name: 'Длинный диалог' }).waitFor();
     await page.getByText('Сообщение 1799', { exact: false }).waitFor();
@@ -85,10 +98,21 @@ async function main() {
     const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j/lsAAAAASUVORK5CYII=', 'base64');
     await page.locator('#file-input').setInputFiles({ name: 'образец.png', mimeType: 'image/png', buffer: pixel });
     await page.getByRole('button', { name: 'Убрать образец.png' }).waitFor();
+    await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await page.getByRole('button', { name: 'Контекст и генерация', exact: true }).click();
+    await page.getByText('Измеренный слот: 131072', { exact: false }).waitFor();
+    await page.locator('#generation-fields [name="output"]').fill('6000');
+    await page.locator('#generation-fields [name="output"]').press('Tab');
+    await page.locator('#generation-form').getByRole('button', { name: 'Сохранить', exact: true }).click();
+    await page.getByText('Настройки сохранены', { exact: true }).waitFor();
+    assert.equal(await page.locator('#generation-profile').inputValue(), 'custom');
+    await page.getByRole('button', { name: 'Чаты', exact: true }).click();
+    await page.locator('#generation-chat-profile').selectOption('coding');
     await page.locator('#input').fill('Составь ответ');
     await page.locator('#btn-send').click();
     const payload = await page.evaluate(() => window.ipcCalls.find(([name]) => name === 'chat:send')[1]);
     assert.match(payload.messages.at(-1).content, /Данные файла/);
+    assert.equal(payload.profile, 'coding');
     assert.equal(payload.attachments[0].name, 'образец.png');
     await page.getByRole('img', { name: 'образец.png' }).waitFor();
     await page.evaluate(() => {
@@ -113,6 +137,14 @@ async function main() {
     await page.getByText('200 → 100 токенов (оценка)', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Модель', exact: true }).click();
     await page.getByText('39 ток/с', { exact: true }).waitFor();
+    await page.evaluate(() => emitIPC('workspace:draft', { convId: 2, content: 'Повторяющийся черновик' }));
+    await page.getByText('Повторяющийся черновик').waitFor();
+    await page.evaluate(() => {
+      emitIPC('workspace:draft', { convId: 2, discard: true });
+      emitIPC('workspace:event', { convId: 2, entry: { kind: 'retry', seq: 7, attempt: 1, error: 'Зацикливание генерации' } });
+    });
+    await page.getByText('Повторяющийся черновик').waitFor({ state: 'detached' });
+    await page.locator('#chat-meta').getByText('Зацикливание генерации · повтор 1').waitFor();
     await page.evaluate(() => emitIPC('chat:reasoning', { delta: 'Скрытая секция' }));
     await page.getByText('Скрытая секция').waitFor({ state: 'attached' });
     const finalReasoning = page.locator('.msg.assistant').last().locator('details.reasoning');

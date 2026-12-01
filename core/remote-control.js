@@ -133,7 +133,7 @@ function startHost(settings, generate = llm.chatStream, ready = llm.health) {
       });
       if (res.destroyed) return;
       if (signal.aborted || result.aborted) throw new Error('Generation cancelled');
-      frame({ choices: [], usage: result.usage, timings: result.serverTimings });
+      frame({ choices: result.finishReason ? [{ delta: {}, finish_reason: result.finishReason }] : [], usage: result.usage, timings: result.serverTimings });
       res.end('data: [DONE]\n\n');
     } catch {
       if (res.destroyed) return;

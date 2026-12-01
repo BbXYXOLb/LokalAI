@@ -123,9 +123,11 @@ window.WorkspaceTelemetry = (() => {
       }
       metrics($('#context-metrics'), [
         ['Занято в контексте', fmt(used)],
+        ['Токены последнего запроса', fmt(measured.requestTokens)],
         ['Размер слота', fmt(capacity)],
         ['Свободно в слоте', fmt(remaining)],
-        ['Лимит ответа', fmt(measured.reserve)],
+        ['Резерв генерации', fmt(measured.reserve)],
+        ['Лимит ответа', fmt(measured.outputLimit ?? measured.reserve)],
         ['Входные токены', fmt(measured.prompt)],
         ['Из prompt cache', fmt(measured.cached)],
       ]);
@@ -150,6 +152,7 @@ window.WorkspaceTelemetry = (() => {
       if (item.kind === 'tool') return item.name || 'Инструмент';
       if (item.kind === 'model') return item.summary ? 'Суммаризация' : 'Запрос к модели' + (item.step ? ' №' + item.step : '');
       if (item.kind === 'compression') return 'Сжатие контекста';
+      if (item.kind === 'retry') return 'Повтор запроса' + (number(item.attempt) ? ' ' + item.attempt : '');
       if (item.kind === 'limit') return 'Увеличен лимит шагов';
       if (item.kind === 'plan') return 'План выполнения';
       return 'Действие агента';

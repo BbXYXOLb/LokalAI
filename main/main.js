@@ -9,6 +9,8 @@ const config = require('../core/config');
 const engine = require('../core/engine');
 const sup = require('../core/supervisor');
 const llm = require('../core/llm');
+const generation = require('../core/generation');
+const { retrySampling, badToolBatch } = require('../core/generation-loop');
 const modelNetwork = require('../core/model-network');
 const remoteControl = require('../core/remote-control');
 const { createRegistry } = require('../core/tools/registry');
@@ -158,10 +160,14 @@ function autoTitleConversation(convId, userText) {
 }
 
 // Сжатие контекста выполняет главная модель текущего настольного диалога.
-function makeSummarizer(signal, activity, provider) {
+function makeSummarizer(signal, activity, provider, settings) {
   return async (prompt) => {
-    const invoke = (opts) => llm.chatComplete([{ role: 'user', content: prompt }], opts);
-    const opts = { maxTokens: 1024, temperature: 0, signal, provider };
+    const invoke = (opts) => (settings ? llm.chatStream : llm.chatComplete)([{ role: 'user', content: prompt }], opts);
+    const maxTokens = settings ? Math.min(settings.summary, settings.reserve) : 1024;
+    if (settings && compress.estimateTokens([{ content: prompt }]) + maxTokens > settings.budget) {
+      throw new Error('Вход сводки не помещается в рабочий бюджет');
+    }
+    const opts = { maxTokens, temperature: 0, signal, provider, cachePrompt: settings?.cache, detectRepetition: settings?.repeatedText };
     const r = activity ? await activity.modelCall(invoke, opts, { summary: true }) : await invoke(opts);
     return (r && r.content) || '';
   };
@@ -180,8 +186,10 @@ function resumeFile(convId) {
 function saveAgentResume(convId, state) {
   try {
     fs.mkdirSync(RESUME_DIR, { recursive: true });
-    fs.writeFileSync(resumeFile(convId), JSON.stringify(state), 'utf8');
-    console.log('[lokalai] состояние задачи сохранено (conv ' + convId + ', причина: ' + (state.reason || '?') + ')');
+    const file = resumeFile(convId);
+    fs.writeFileSync(file + '.tmp', JSON.stringify(state), { mode: 0o600 });
+    fs.renameSync(file + '.tmp', file);
+    if (state.reason !== 'checkpoint') console.log('[lokalai] состояние задачи сохранено (conv ' + convId + ', причина: ' + (state.reason || '?') + ')');
   } catch (e) {
     console.error('[lokalai] saveAgentResume:', e);
   }
@@ -213,19 +221,20 @@ function stepSummary(s) {
 
 // Причины остановки, при которых задачу можно продолжить.
 function isResumableReason(reason) {
-  return reason === 'max-steps' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
+  return reason === 'max-steps' || reason === 'output-limit' || reason === 'generation-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
 }
 
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
 // задачи + стриминг финального ответа. Возвращает объект результата
 // (та же форма, что и chat:send для агентного пути).
-async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = primaryProvider(remoteSafe), controller = new AbortController(), activity = workspace.turn(convId) }) {
+async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = primaryProvider(remoteSafe), controller = new AbortController(), activity = workspace.turn(convId), profile }) {
   currentAbort = controller;
   const t0 = Date.now();
   try {
     const cfg = config.getConfig();
     let compression = { did: false, before: 0, after: 0 };
-    activity.setLimit(cfg.limits?.maxAgentSteps || 40);
+    const gen = generation.resolve(cfg, profile, provider ? null : currentSlotContext, remoteSafe);
+    activity.setLimit(gen.steps);
     const delegate = remoteSafe ? null : modelNetwork.delegationTool(modelSettings, controller.signal);
     const registry = remoteSafe ? safeTools() : delegate
       ? createRegistry().addMany([...toolRegistry.list(), delegate]) : toolRegistry;
@@ -254,6 +263,12 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
             onDelta: (delta, full) => collect('content', delta, full),
             onReasoningDelta: (delta, full) => collect('reasoning', delta, full),
           });
+          if (!reply.aborted && (reply.finishReason === 'repetition' || badToolBatch(reply))) {
+            draft = {};
+            finalReply = {};
+            publish('workspace:draft', { convId, discard: true });
+            return reply;
+          }
           flush();
           finalReply = { content: reply.content, reasoning: reply.reasoning };
           if (!reply.aborted && reply.toolCalls?.length) {
@@ -262,6 +277,11 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
             publish('workspace:draft', { convId, stepComplete: true });
           }
           return reply;
+        } catch (error) {
+          draft = {};
+          finalReply = {};
+          publish('workspace:draft', { convId, discard: true });
+          throw error;
         } finally {
           flush();
         }
@@ -270,16 +290,20 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     const ag = agentMod.createAgent({
       llm: { chatComplete: callAgentModel },
       tools: activity.tools(registry, controller.signal),
-      autoRaiseBrowserLimit: !remoteSafe,
+      autoRaiseBrowserLimit: false,
       redactErrors: remoteSafe,
       safety: cfg.safety || {},
-      limits: cfg.limits || {},
+      limits: { ...cfg.limits, maxAgentSteps: gen.steps, maxToolResultChars: gen.toolChars },
+      generation: gen,
       signal: controller.signal,
       // Автоматическое сжатие контекста внутри цикла (ARCHITECTURE.md §4).
-      compression: {
-        budgetTokens: (cfg.limits && cfg.limits.defaultTokenBudget) || 24000,
-        summarizer: makeSummarizer(controller.signal, activity, provider),
-      },
+      compression: gen.compress ? {
+        budgetTokens: gen.threshold, keepRecent: gen.keep, summaryTokens: gen.summary,
+        summarizer: makeSummarizer(controller.signal, activity, provider, gen),
+      } : null,
+      onCheckpoint: gen.checkpoints && convId ? (messages) => {
+        saveAgentResume(convId, { prompt, remoteSafe, profile, history: messages, reason: 'checkpoint', limit: gen.steps, at: Date.now() });
+      } : undefined,
       onCompressed: (s) => {
         if (store && convId && s) {
           try {
@@ -309,16 +333,16 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       compression.before = Math.max(compression.before || 0, r.compression.before);
       compression.after = r.compression.after;
     }
-    const resumable = isResumableReason(r.reason);
-    if (resumable && Array.isArray(r.history) && r.history.length) {
-      saveAgentResume(convId, { prompt, remoteSafe, history: r.history, reason: r.reason, limit: r.limit, at: Date.now() });
+    const resumable = gen.checkpoints && (isResumableReason(r.reason) || (r.reason === 'llm-error' && !!loadAgentResume(convId, remoteSafe)));
+    if (resumable && Array.isArray(r.history) && r.history.length && gen.checkpoints) {
+      saveAgentResume(convId, { prompt, remoteSafe, profile, history: r.history, reason: r.reason, limit: r.limit, at: Date.now() });
     } else if (r.reason === 'done') {
       deleteAgentResume(convId);
     }
     const work = activity.snapshot();
     const agentInfo = {
       reason: r.reason,
-      llmCalls: r.llmCalls,
+      llmCalls: r.llmCalls, retries: r.retries, loopStops: r.loopStops, loopChannel: r.loopChannel,
       limit: r.limit,
       resumable,
       partial: !!r.partial,
@@ -377,7 +401,9 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       };
     } else {
       let stopText;
-      if (r.reason === 'max-steps') stopText = 'лимит шагов (' + (r.limit || '?') + ')';
+      if (r.reason === 'generation-loop') stopText = 'зацикливание генерации';
+      else if (r.reason === 'output-limit') stopText = 'достигнут лимит выходных токенов';
+      else if (r.reason === 'max-steps') stopText = 'лимит шагов (' + (r.limit || '?') + ')';
       else if (r.reason === 'agent-error') stopText = 'внутренняя ошибка агента: ' + (r.error || 'см. data/errors.log');
       else if (r.reason === 'llm-error') stopText = 'ошибка модели: ' + (r.error || 'неизвестно');
       else stopText = 'loop-guard: ' + r.reason;
@@ -395,7 +421,11 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       };
     }
     lastChatResult = result; // --agent-verify читает результат на main-стороне
-    return { ...result, reasoning: finalReasoning, workspace: work };
+    return { ...result, reasoning: finalReasoning, workspace: work, retries: r.retries,
+      loopStops: r.loopStops, loopChannel: r.loopChannel,
+      stopReason: r.reason === 'generation-loop' ? 'repetition' : null,
+      offerDelegation: !remoteSafe && r.reason === 'generation-loop' && r.loopStops > 1 };
+
   } catch (e) {
     if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
     try {
@@ -495,6 +525,46 @@ function registerIpc() {
   require('../telegram/ipc').register(ipcMain);
   workspace.register(ipcMain);
   const fromMainFrame = (evt) => win && evt.sender === win.webContents && evt.senderFrame === win.webContents.mainFrame;
+  function generationState() {
+    const cfg = config.getConfig();
+    const settings = generation.read(cfg);
+    return { ok: true, settings, fields: generation.fields, presets: generation.presets,
+      actual: currentSlotContext, configured: cfg.engine.contextSize, backend: cfg.engine.backend || 'llama.cpp',
+      effective: generation.resolve(cfg, settings.profile, currentSlotContext) };
+  }
+  ipcMain.handle('generation:get', (evt) => fromMainFrame(evt) ? generationState() : { ok: false });
+  ipcMain.handle('generation:save', (evt, input) => {
+    if (!fromMainFrame(evt) || !Object.hasOwn(generation.presets, input?.profile)) return { ok: false };
+    const cfg = config.getConfig();
+    const previous = cfg.generation;
+    try {
+      const custom = generation.validate(input.custom);
+      const capacity = currentSlotContext || cfg.engine.contextSize;
+      if (capacity && (custom.budget > capacity || (input.profile === 'custom' &&
+          (custom.reserve >= capacity || custom.threshold > (custom.budget || capacity) - custom.reserve)))) {
+        throw new Error('Рабочий бюджет, порог или резерв превышают доступный контекст');
+      }
+      cfg.generation = { profile: input.profile, custom };
+      config.saveConfig();
+      return generationState();
+    } catch (error) {
+      cfg.generation = previous;
+      return { ok: false, error: error.message };
+    }
+  });
+  ipcMain.handle('generation:profile', (evt, profile) => {
+    if (!fromMainFrame(evt) || !Object.hasOwn(generation.presets, profile)) return { ok: false };
+    const cfg = config.getConfig();
+    const previous = cfg.generation;
+    try {
+      cfg.generation = { ...generation.read(cfg), profile };
+      config.saveConfig();
+      return generationState();
+    } catch {
+      cfg.generation = previous;
+      return { ok: false };
+    }
+  });
   const remoteState = () => ({ ok: true, settings: remoteSettings, status: remoteHostStatus });
   ipcMain.handle('remote:settings', (evt) => fromMainFrame(evt) ? remoteState() : { ok: false });
   ipcMain.handle('remote:save', async (evt, input) => {
@@ -727,18 +797,21 @@ function registerIpc() {
       // Новый вопрос = новая задача: старое состояние для «Продолжить» не актуально.
       if (store && convId && userText) deleteAgentResume(convId);
       const cfg = config.getConfig();
+      const profile = payload.profile;
+      const gen = generation.resolve(cfg, profile, provider ? null : currentSlotContext, remoteSafe);
+      const agentEnabled = !!(!lan && toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText);
       // 2) Сжатие контекста до запроса (ARCHITECTURE.md §4).
       //    Ошибка сжатия не должна ломать чат — откат на полный список.
       let msgs = reqMsgs;
       let compression = { did: false, before: 0, after: 0 };
-      if (!lan) {
+      if (!lan && !agentEnabled && gen.compress) {
         try {
-          const budget = (cfg.limits && cfg.limits.defaultTokenBudget) || 24000;
+          const budget = gen.threshold;
           const existingSummary = store && convId ? store.getConversationSummary(convId) : null;
           const prepared = await compress.prepareMessages(reqMsgs, budget, {
-            keepRecent: 6,
+            keepRecent: gen.keep, summaryTokens: gen.summary, preserveOnFailure: true,
             existingSummary: existingSummary || null,
-            summarizer: makeSummarizer(controller.signal, activity, provider),
+            summarizer: makeSummarizer(controller.signal, activity, provider, gen),
           });
           msgs = prepared.messages;
           compression = { did: prepared.did, before: prepared.before, after: prepared.after };
@@ -754,7 +827,6 @@ function registerIpc() {
       // 3) Ответ.
       //    Агентный цикл (Phase 4, ARCHITECTURE.md §5), если собраны инструменты
       //    и включён config.agent.enabled; иначе обычный стриминг.
-      const agentEnabled = !!(!lan && toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText);
       if (agentEnabled) {
         // Агент сам добавляет текущий вопрос (prompt) — передаём историю без него.
         let splitAt = msgs.length;
@@ -766,7 +838,7 @@ function registerIpc() {
         }
         const prompt = splitAt < msgs.length ? String((msgs[splitAt] && msgs[splitAt].content) || userText) : userText;
         const history = msgs.slice(0, splitAt);
-        const r = await runAgentTurn({ convId, prompt, history, remoteSafe, provider, controller, activity });
+        const r = await runAgentTurn({ convId, prompt, history, remoteSafe, provider, controller, activity, profile });
         // Слияние: сжатие контекста ДО запроса (шаг 2) + сжатие внутри цикла.
         if (r && compression.did) {
           if (!r.compression) r.compression = { did: true, before: 0, after: 0 };
@@ -777,6 +849,7 @@ function registerIpc() {
         return r;
       }
       // Обычный стриминг (агент выключен или инструменты не собраны).
+      if (!lan && compress.estimateTokens(msgs) > gen.input) throw new Error('Входной бюджет исчерпан; сократите историю или увеличьте контекст');
       const pending = new Map();
       let timer;
       function flush() {
@@ -791,15 +864,26 @@ function registerIpc() {
         if (!timer) timer = setTimeout(flush, 50);
       }
       let result;
+      let retries = 0;
+      let loopStops = 0;
+      const sampling = lan ? { temperature: payload.temperature, maxTokens: payload.maxTokens } : generation.sampling(gen);
       try {
-        result = await activity.modelCall((opts) => llm.chatStream(msgs, { ...opts, provider }), {
-          temperature: payload.temperature,
-          maxTokens: payload.maxTokens,
-          timeoutMs: lan ? 190000 : undefined,
-          signal: controller.signal,
-          onDelta: (delta, content) => batch('chat:delta', delta, content),
-          onReasoningDelta: (delta, content) => batch('chat:reasoning', delta, content),
-        });
+        for (;;) {
+          result = await activity.modelCall((opts) => llm.chatStream(msgs, { ...opts, provider }), {
+            ...retrySampling(sampling, retries),
+            timeoutMs: lan ? 190000 : undefined,
+            signal: controller.signal,
+            onDelta: (delta, content) => batch('chat:delta', delta, content),
+            onReasoningDelta: (delta, content) => batch('chat:reasoning', delta, content),
+          });
+          if (result.finishReason !== 'repetition' || controller.signal.aborted) break;
+          loopStops++;
+          pending.clear();
+          publish('workspace:draft', { convId, discard: true });
+          if (retries >= gen.retries) break;
+          retries++;
+          activity.legacyStep({ kind: 'retry', step: retries + 1, attempt: retries, channel: result.loopChannel, error: 'Зацикливание генерации' });
+        }
       } finally {
         flush();
       }
@@ -816,7 +900,10 @@ function registerIpc() {
         store.touchConversation(convId);
       }
       return {
-        ok: true,
+        ok: result.finishReason !== 'repetition',
+        retries, loopStops, loopChannel: result.loopChannel,
+        offerDelegation: !remoteSafe && !lan && result.finishReason === 'repetition' && loopStops > 1,
+        stopReason: ['length', 'repetition'].includes(result.finishReason) ? result.finishReason : null,
         content: result.content,
         reasoning: result.reasoning,
         usage: result.usage,
@@ -952,7 +1039,7 @@ function registerIpc() {
           'Продолжи выполнение задания с места остановки (причина: ' +
           (state.reason || 'max-steps') +
           '). Не повторяй уже выполненные шаги; доделай задание и дай краткий итог.';
-        return runAgentTurn({ convId, prompt, history: state.history, remoteSafe, controller });
+        return runAgentTurn({ convId, prompt, history: state.history, remoteSafe, controller, profile: state.profile });
       }, { signal: controller.signal });
       lastChatResult = r;
       return r;

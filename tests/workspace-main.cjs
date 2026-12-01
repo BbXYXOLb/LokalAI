@@ -82,7 +82,8 @@ test('SSE принимает раздельные байты UTF-8, tool calls �
     await new Promise((resolve) => setTimeout(resolve, 20));
     res.write(content.subarray(split));
     res.write(pack({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'slot-1', function: { name: 'fs.read', arguments: '{"path":"demo.txt"}' } }] } }] }));
-    res.end(pack({ choices: [], usage: { prompt_tokens: 11, completion_tokens: 4 }, timings: { cache_n: 8, prompt_n: 3, predicted_n: 4, predicted_per_second: 32 } }));
+    res.write(pack({ choices: [], usage: { prompt_tokens: 11, completion_tokens: 4 }, timings: { cache_n: 8, prompt_n: 3, predicted_n: 4, predicted_per_second: 32 } }));
+    res.end('data: [DONE]\n\n');
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
