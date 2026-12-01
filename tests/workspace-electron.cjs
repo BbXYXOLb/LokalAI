@@ -111,6 +111,13 @@ async function main() {
     await page.getByLabel('Порт на 127.0.0.1').fill('9322');
     await page.getByRole('button', { name: 'Сохранить браузер' }).click();
     await page.getByText('Настройка браузера сохранена').waitFor();
+    const savedGeneration = await page.evaluate(async () => {
+      const current = await window.api.invoke('generation:get');
+      return window.api.invoke('generation:save', { profile: 'custom',
+        custom: { ...current.settings.custom, reserve: 1024, output: 768, topP: .82, cache: false } });
+    });
+    assert.equal(savedGeneration.ok, true);
+
     await page.getByRole('button', { name: 'Модели', exact: true }).click();
     const modelSettings = page.getByLabel('Настройки моделей (JSON)');
     await page.waitForFunction(() => document.querySelector('#model-settings-json').value.includes('"local"'));
@@ -132,11 +139,15 @@ async function main() {
       name: 'fixture.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4\nfixture'),
     });
     await page.getByRole('button', { name: 'Убрать fixture.pdf' }).waitFor();
+    await page.locator('#generation-chat-profile').selectOption('custom');
     await page.locator('#input').fill('Покажи список файлов');
     await page.locator('#btn-send').click();
     await page.getByRole('heading', { name: 'Готово', exact: true }).waitFor();
     assert.equal(requests.length, 2);
     assert.equal(requests[0].stream, true);
+    assert.equal(requests[0].max_tokens, 768);
+    assert.equal(requests[0].top_p, .82);
+    assert.equal(requests[0].cache_prompt, false);
     const attached = requests[0].messages.at(-1).content.match(/document-[0-9a-f-]+\.pdf/)[0];
     assert.equal(await fs.readFile(path.join(copy, 'data', 'projects', attached), 'utf8'), '%PDF-1.4\nfixture');
     assert.ok(requests[0].tools.some((tool) => tool.function.name === 'document.read'));
@@ -165,6 +176,9 @@ async function main() {
     await page.getByRole('heading', { name: 'Готово', exact: true }).waitFor();
     const browserSettings = await page.evaluate(() => window.api.invoke('browser:settings'));
     assert.deepEqual(browserSettings.settings, { mode: 'user', channel: 'port', port: 9322 });
+    const restoredGeneration = await page.evaluate(() => window.api.invoke('generation:get'));
+    assert.equal(restoredGeneration.settings.profile, 'custom');
+    assert.equal(restoredGeneration.settings.custom.output, 768);
     const restoredSettings = await page.evaluate(() => window.api.invoke('models:settings'));
     assert.deepEqual(restoredSettings.settings.workers, [{ id: 'summarizer', provider: 'deepseek', kinds: ['summarize'] }]);
     await page.getByText('Просматриваю песочницу.').waitFor();
