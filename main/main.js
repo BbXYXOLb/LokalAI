@@ -26,7 +26,14 @@ const { inputFormats, maxInput } = require('../core/tools/documents');
 const { randomUUID } = require('node:crypto');
 const agentMod = require('../core/agent');
 const { createWorkspacePermissions } = require('../core/workspace-permissions');
-const projectPermissions = createWorkspacePermissions(path.join(config.ROOT, 'data', 'workspace-permissions.json'));
+const diagnosticLog = require('./diagnostic-log');
+const { report: diagnosticReport } = require('../core/orchestrator-diagnostics');
+let projectPermissions;
+try { projectPermissions = createWorkspacePermissions(path.join(config.ROOT, 'data', 'workspace-permissions.json')); }
+catch (error) {
+  diagnosticLog.write('ERROR', diagnosticReport(error, 'workspace'));
+  projectPermissions = new Proxy({}, { get: () => () => { throw Object.assign(error, { phase: 'workspace' }); } });
+}
 const errorlog = require('../core/error-log');
 const telegramGate = require('../telegram/gate');
 const telegramSettings = require('../telegram/settings');
@@ -395,6 +402,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       },
     });
     const r = await ag.run({ prompt, history: history || [] });
+    if (r.reason !== 'done') diagnosticLog.write('INFO', { component: 'Agent', phase: 'generation', convId, reason: r.reason });
     // On a tool-step limit the agent may return the last intermediate text as a fallback.
     const { content: finalContent = '', reasoning: finalReasoning = null } = finalReply;
     // Сжатие ВНУТРИ цикла — в общий статус хода.
@@ -499,12 +507,8 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
 
   } catch (e) {
     if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
-    try {
-      errorlog.logError('chat-turn', e, { convId });
-    } catch (e2) {
-      /* журнал не должен ломать ход */
-    }
-    return { ok: false, error: String(e && e.message ? e.message : e), convId };
+    const diagnostic = diagnose(e, e.phase || 'submission', { convId });
+    return { ok: false, error: diagnostic.message, diagnostic, convId };
   } finally {
     if (currentAbort === controller) currentAbort = null;
   }
@@ -595,11 +599,30 @@ function emergencyStop() {
 
 // ---------- IPC ----------
 function registerIpc() {
+  const handle = (name, callback) => ipcMain.handle(name, async (evt, ...args) => {
+    try {
+      diagnosticLog.write('DEBUG', { component: 'IPC', phase: name });
+      const result = await callback(evt, ...args);
+      if (name === 'workspace:logs') {
+        return [...diagnosticLog.recent().reverse().map((entry) => ({
+          at: entry.time, source: [entry.level, entry.component, entry.phase, entry.message].join(' · '),
+        })), ...result];
+      }
+      if (result?.ok === false && result.error && !result.diagnostic && !result.aborted) {
+        const diagnostic = diagnose(new Error(result.error), name.startsWith('project:') ? 'recovery' : 'ipc', { level: 'WARN' });
+        return { ...result, diagnostic };
+      }
+      return result;
+    } catch (error) {
+      const diagnostic = diagnose(error, error?.phase || (name.startsWith('project:') ? 'recovery' : 'ipc'));
+      return { ok: false, error: diagnostic.message, diagnostic };
+    }
+  });
   const projectState = () => ({ ok: true, projects: projectPermissions.list().map((project) => ({
     ...project, activeTask: projectPermissions.chat(activeProjectTurn).active === project.id ? activeProjectTurn : null,
   })),
     active: projectPermissions.chat(currentConvId).active, remote: remoteConversation(currentConvId) });
-  ipcMain.handle('project:permissions', async (evt, input = {}) => {
+  handle('project:permissions', async (evt, input = {}) => {
     if (!fromMainFrame(evt)) return { ok: false };
     const convId = currentConvId;
     try {
@@ -637,12 +660,13 @@ function registerIpc() {
       }
       return projectState();
     } catch (error) {
-      return { ...projectState(), ok: false, error: error.message };
+      const diagnostic = diagnose(error, 'workspace', { convId });
+      return { ...projectState(), ok: false, error: diagnostic.message, diagnostic };
     }
   });
 
   require('../telegram/ipc').register(ipcMain);
-  workspace.register(ipcMain);
+  workspace.register({ handle });
   const fromMainFrame = (evt) => win && evt.sender === win.webContents && evt.senderFrame === win.webContents.mainFrame;
   function generationState() {
     const cfg = config.getConfig();
@@ -651,8 +675,8 @@ function registerIpc() {
       actual: currentSlotContext, configured: cfg.engine.contextSize, backend: cfg.engine.backend || 'llama.cpp',
       effective: generation.resolve(cfg, settings.profile, currentSlotContext) };
   }
-  ipcMain.handle('generation:get', (evt) => fromMainFrame(evt) ? generationState() : { ok: false });
-  ipcMain.handle('generation:save', (evt, input) => {
+  handle('generation:get', (evt) => fromMainFrame(evt) ? generationState() : { ok: false });
+  handle('generation:save', (evt, input) => {
     if (!fromMainFrame(evt) || !Object.hasOwn(generation.presets, input?.profile)) return { ok: false };
     const cfg = config.getConfig();
     const previous = cfg.generation;
@@ -671,7 +695,7 @@ function registerIpc() {
       return { ok: false, error: error.message };
     }
   });
-  ipcMain.handle('generation:profile', (evt, profile) => {
+  handle('generation:profile', (evt, profile) => {
     if (!fromMainFrame(evt) || !Object.hasOwn(generation.presets, profile)) return { ok: false };
     const cfg = config.getConfig();
     const previous = cfg.generation;
@@ -685,8 +709,8 @@ function registerIpc() {
     }
   });
   const remoteState = () => ({ ok: true, settings: remoteSettings, status: remoteHostStatus });
-  ipcMain.handle('remote:settings', (evt) => fromMainFrame(evt) ? remoteState() : { ok: false });
-  ipcMain.handle('remote:save', async (evt, input) => {
+  handle('remote:settings', (evt) => fromMainFrame(evt) ? remoteState() : { ok: false });
+  handle('remote:save', async (evt, input) => {
     if (!fromMainFrame(evt)) return { ok: false };
     if (currentAbort || remoteChanging) return { ok: false, error: 'Дождитесь завершения текущего действия' };
     let saved;
@@ -713,7 +737,7 @@ function registerIpc() {
       remoteChanging = false;
     }
   });
-  ipcMain.handle('remote:check', async (evt) => {
+  handle('remote:check', async (evt) => {
     if (!fromMainFrame(evt) || remoteSettings.mode !== 'client') return { ok: false, error: 'Сначала сохраните режим клиента' };
     try {
       const ready = await remoteControl.check(remoteSettings);
@@ -722,7 +746,7 @@ function registerIpc() {
       return { ok: false, error: 'Не удалось подключиться к хосту. ' + error.message };
     }
   });
-  ipcMain.handle('documents:attach', async (evt, payload) => {
+  handle('documents:attach', async (evt, payload) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame ||
         currentAbort || remoteSettings.mode === 'client' || remoteConversation(currentConvId)) return { ok: false, error: 'Вложения недоступны в текущем диалоге' };
     const { name, bytes } = payload || {};
@@ -744,11 +768,11 @@ function registerIpc() {
       return { ok: false, error: error.code === 'ACCESS_DENIED' ? error.message : 'Не удалось сохранить копию документа' };
     }
   });
-  ipcMain.handle('browser:settings', (evt) => {
+  handle('browser:settings', (evt) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
     return { ok: true, settings: browserSettings };
   });
-  ipcMain.handle('browser:save', async (evt, input) => {
+  handle('browser:save', async (evt, input) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
     if (currentAbort || browserChanging) return { ok: false, error: 'Дождитесь завершения текущего действия' };
     if (!validateBrowserSettings(input)) return { ok: false, error: 'Проверьте режим браузера и порт от 1024 до 65535' };
@@ -768,14 +792,14 @@ function registerIpc() {
       browserChanging = false;
     }
   });
-  ipcMain.handle('models:settings', (evt) => {
+  handle('models:settings', (evt) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
     return { ok: true, settings: modelSettings, status: modelWorkerStatus, ...providerState() };
   });
-  ipcMain.handle('models:state', (evt) => fromMainFrame(evt) ? providerState() : {});
-  ipcMain.handle('models:cancel', (evt, id) => ({ ok: !!(fromMainFrame(evt) && typeof id === 'string' && delegation?.cancel(id)) }));
-  ipcMain.handle('models:abort-test', (evt) => { if (fromMainFrame(evt)) providerTest?.abort(); });
-  ipcMain.handle('models:test', async (evt, input) => {
+  handle('models:state', (evt) => fromMainFrame(evt) ? providerState() : {});
+  handle('models:cancel', (evt, id) => ({ ok: !!(fromMainFrame(evt) && typeof id === 'string' && delegation?.cancel(id)) }));
+  handle('models:abort-test', (evt) => { if (fromMainFrame(evt)) providerTest?.abort(); });
+  handle('models:test', async (evt, input) => {
     if (!fromMainFrame(evt) || !delegation || providerTest || currentAbort) {
       return { ok: false, error: 'Проверка сейчас недоступна' };
     }
@@ -793,7 +817,7 @@ function registerIpc() {
       providerTest = null;
     }
   });
-  ipcMain.handle('models:save', (evt, input) => {
+  handle('models:save', (evt, input) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
     if (currentAbort || providerTest) return { ok: false, error: 'Дождитесь завершения текущего запроса' };
     let saved;
@@ -823,7 +847,7 @@ function registerIpc() {
       return { ok: false, error: 'Не удалось сохранить настройки' };
     }
   });
-  ipcMain.handle('app:ready', async () => {
+  handle('app:ready', async () => {
     const cfg = config.getConfig();
     let history = [];
     try {
@@ -843,10 +867,11 @@ function registerIpc() {
       remoteChatUrl: remoteSettings.mode === 'client' ? remoteSettings.url : '',
       history,
       delegationEvents: delegationHistory(currentConvId),
+      diagnostics: savedDiagnostics(currentConvId),
     };
   });
 
-  ipcMain.handle('engine:status', async () => {
+  handle('engine:status', async () => {
     const es = await engine.status();
     const ss = sup.readState();
     return {
@@ -860,7 +885,7 @@ function registerIpc() {
   });
 
   let modelDownload;
-  ipcMain.handle('engine:pull', async (evt, link) => {
+  handle('engine:pull', async (evt, link) => {
     if (!fromMainFrame(evt)) return { ok: false };
     const settings = config.getConfig().engine;
     if (settings.backend !== 'ollama' || modelDownload) return { ok: false, error: 'Загрузка модели уже идёт или Ollama недоступна' };
@@ -877,11 +902,11 @@ function registerIpc() {
       modelDownload = null;
     }
   });
-  ipcMain.handle('engine:cancel-pull', (evt) => {
+  handle('engine:cancel-pull', (evt) => {
     if (fromMainFrame(evt)) modelDownload?.abort();
   });
 
-  ipcMain.handle('engine:model', async (evt, name) => {
+  handle('engine:model', async (evt, name) => {
     if (!fromMainFrame(evt) || currentAbort || typeof name !== 'string') return { ok: false, error: 'Модель сейчас нельзя переключить' };
     const status = await engine.status();
     if (status.mode !== 'ollama' || !status.models.includes(name) || currentAbort) {
@@ -899,7 +924,7 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('engine:start', async () => {
+  handle('engine:start', async () => {
     try {
       await sup.desiredOn();
       return { ok: true };
@@ -908,7 +933,7 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('engine:stop', async () => {
+  handle('engine:stop', async () => {
     try {
       await sup.desiredOff();
       return { ok: true };
@@ -942,7 +967,7 @@ function registerIpc() {
       }
       if (store && convId) {
         const attachments = remoteSafe || lan ? [] : attachmentPreviews(payload.attachments);
-        store.addMessage(convId, { role: 'user', content: userText, meta: attachments.length ? { attachments } : undefined });
+        saveSubmission(convId, userText, payload.requestId, attachments);
         autoTitleConversation(convId, userText);
       }
       if (external) {
@@ -1102,18 +1127,37 @@ function registerIpc() {
       };
     } catch (e) {
       if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
-      try {
-        errorlog.logError('chat', e, { convId });
-      } catch (e2) {
-        /* журнал не должен ломать ход */
-      }
-      return { ok: false, error: String(e && e.message ? e.message : e), convId };
+      const diagnostic = diagnose(e, e.phase || 'submission', { convId });
+      return { ok: false, error: diagnostic.message, diagnostic, convId };
     } finally {
       if (currentAbort === controller) currentAbort = null;
     }
   };
 
-  ipcMain.handle('project:settings', (evt, input) => {
+  handle('diagnostics:settings', async (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const cfg = config.getConfig();
+    if (typeof input?.verbose === 'boolean') {
+      const previous = cfg.diagnostics;
+      cfg.diagnostics = { verbose: input.verbose };
+      try { config.saveConfig(); } catch (error) { cfg.diagnostics = previous; throw error; }
+    }
+    if (input?.open === true) {
+      const dir = diagnosticLog.directory();
+      fs.mkdirSync(dir, { recursive: true });
+      const error = await shell.openPath(dir);
+      if (error) throw new Error(error);
+    }
+    return { ok: true, verbose: cfg.diagnostics?.verbose === true };
+  });
+  handle('diagnostics:record', (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const error = new Error('Renderer rejected operation');
+    if (typeof input?.stack === 'string') error.stack = input.stack.slice(0, 8000);
+    return { ok: true, diagnostic: diagnose(error, 'ipc') };
+  });
+
+  handle('project:settings', (evt, input) => {
     if (!fromMainFrame(evt)) return { ok: false };
     const cfg = config.getConfig();
     try {
@@ -1122,13 +1166,16 @@ function registerIpc() {
         cfg.orchestration = orchestrationSettings({ ...previous, ...input });
         try { config.saveConfig(); } catch (error) { cfg.orchestration = previous; throw error; }
       }
-      return { ok: true, settings: readProjectSettings(), projects: localProjects(),
+      return { ok: true, settings: readProjectSettings(), projects: localProjects(), workspace: projectPermissions.get(projectPermissions.chat(currentConvId).active)?.root || null,
         providers: modelSettings.providers.map(({ id }) => id) };
-    } catch (error) { return { ok: false, error: error.message }; }
+    } catch (error) {
+      const diagnostic = diagnose(error, 'submission');
+      return { ok: false, error: diagnostic.message, diagnostic };
+    }
   });
-  ipcMain.handle('project:plan', (evt) => fromMainFrame(evt) && !remoteConversation(currentConvId) ?
+  handle('project:plan', (evt) => fromMainFrame(evt) && !remoteConversation(currentConvId) ?
     { ok: true, run: projectOrchestration?.get(currentConvId), active: runningProject?.convId === currentConvId } : { ok: false });
-  ipcMain.handle('project:control', async (evt, input) => {
+  handle('project:control', async (evt, input) => {
     const convId = currentConvId;
     if (!fromMainFrame(evt) || !projectOrchestration || !convId || remoteConversation(convId) || useRemoteChat(false)) return { ok: false };
     try {
@@ -1136,13 +1183,20 @@ function registerIpc() {
         if (input.action === 'cancel-project') runningProject.cancel = true;
         runningProject.controller.abort();
       } else if (input?.action === 'resume') {
+        const saved = projectOrchestration.get(convId);
+        if (saved) {
+          try { workspaceAccess(saved); }
+          catch (error) { throw Object.assign(error, { phase: 'workspace' }); }
+        }
         if (currentAbort) throw new Error('Локальный запрос уже выполняется');
         const controller = new AbortController();
         currentAbort = controller;
+        activeProjectTurn = convId;
         try {
           return await telegramGate.gate(() => projectRun(convId, controller,
             () => projectOrchestration.resume(convId, controller.signal)), { signal: controller.signal });
         } finally {
+          activeProjectTurn = null;
           if (currentAbort === controller) currentAbort = null;
         }
       } else if (input?.action === 'edit') {
@@ -1151,10 +1205,13 @@ function registerIpc() {
         projectOrchestration.modify(convId, input?.id, input?.action);
       }
       return { ok: true };
-    } catch (error) { return { ok: false, error: error.message }; }
+    } catch (error) {
+      const diagnostic = diagnose(error, error?.phase || 'recovery', { convId });
+      return { ok: false, error: diagnostic.message, diagnostic };
+    }
   });
 
-  ipcMain.handle('chat:send', async (evt, payload) => {
+  handle('chat:send', async (evt, payload) => {
     if (!fromMainFrame(evt)) return { ok: false, error: 'Недоступно' };
     if (browserChanging || remoteChanging) return { ok: false, error: 'Дождитесь применения настроек' };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется' };
@@ -1171,12 +1228,16 @@ function registerIpc() {
         return { ok: false, error: providerTest ? 'Дождитесь проверки провайдера' : 'Прямой запрос поддерживает только текст' };
       }
       const preferences = readProjectSettings();
-      if (projectOrchestration && !remoteSafe && !routed && !useRemoteChat(remoteSafe) &&
+      if (!payload?.projectFallback && !remoteSafe && !routed && !useRemoteChat(remoteSafe) &&
           typeof last?.content === 'string' && shouldPlan(preferences.mode, last.content)) {
+        const taskId = typeof payload.requestId === 'string' && /^[a-f0-9-]{36}$/i.test(payload.requestId)
+          ? payload.requestId : randomUUID();
         try {
-          return await telegramGate.gate(() => projectFromChat(convId, last, controller, preferences), { signal: controller.signal });
+          return await telegramGate.gate(() => projectFromChat(convId, last, controller, preferences, payload.requestId, taskId), { signal: controller.signal });
         } catch (error) {
-          return { ok: false, convId, error: error.message };
+          if (controller.signal.aborted) return { ok: false, aborted: true, convId };
+          const diagnostic = diagnose(error, error?.phase || 'submission', { convId, taskId });
+          return { ok: false, convId, error: diagnostic.message, diagnostic, canRetry: error?.phase !== 'started' };
         }
       }
       const handle = () => chatSendHandler(payload, controller, convId, remoteSafe, routed);
@@ -1184,7 +1245,9 @@ function registerIpc() {
       lastChatResult = r; // Phase 4: --agent-verify читает результат на main-стороне
       return r;
     } catch (e) {
-      return { ok: false, aborted: controller.signal.aborted, error: controller.signal.aborted ? 'остановлено' : 'Очередь или проверка безопасности недоступна' };
+      if (controller.signal.aborted) return { ok: false, aborted: true, convId };
+      const diagnostic = diagnose(e, 'submission', { convId });
+      return { ok: false, convId, error: diagnostic.message, diagnostic };
     } finally {
       activeProjectTurn = null;
       if (currentAbort === controller) currentAbort = null;
@@ -1196,10 +1259,10 @@ function registerIpc() {
   });
 
   // ---------- диалоги / память / задачи / loop-guard (SQLite) ----------
-  ipcMain.handle('conversations:list', () => {
+  handle('conversations:list', () => {
     return { current: currentConvId, items: ipcConversationsItems() };
   });
-  ipcMain.handle('conversations:open', (evt, id) => {
+  handle('conversations:open', (evt, id) => {
     if (!store) return { current: currentConvId, messages: [] };
     const conv = store.getConversation(id);
     if (!conv) return { current: currentConvId, messages: [] };
@@ -1207,20 +1270,20 @@ function registerIpc() {
     if (loopGuard) loopGuard.reset();
     const remote = !!remoteConversation(id);
     return { current: id, messages: safeHistory(store.listMessages(id)), remote, resumable: !!loadAgentResume(id, remote),
-      delegationEvents: delegationHistory(id) };
+      delegationEvents: delegationHistory(id), diagnostics: savedDiagnostics(id) };
   });
-  ipcMain.handle('conversations:new', () => {
+  handle('conversations:new', () => {
     if (!store) return { current: currentConvId, items: [] };
     currentConvId = store.createConversation();
     if (loopGuard) loopGuard.reset();
     return { current: currentConvId, items: ipcConversationsItems() };
   });
-  ipcMain.handle('conversations:title', (evt, p) => {
+  handle('conversations:title', (evt, p) => {
     if (!store || !p || !p.id) return { ok: false, items: [] };
     store.setConversationTitle(p.id, p.title || 'Новый диалог');
     return { ok: true, items: ipcConversationsItems() };
   });
-  ipcMain.handle('conversations:delete', (evt, id) => {
+  handle('conversations:delete', (evt, id) => {
     if (runningProject?.convId === id) return { ok: false, error: 'Сначала остановите проект' };
     if (!store) return { ok: false, current: currentConvId, items: [] };
     store.deleteConversation(id);
@@ -1230,39 +1293,39 @@ function registerIpc() {
     }
     return { ok: true, current: currentConvId, items: ipcConversationsItems() };
   });
-  ipcMain.handle('tasks:list', () => (store ? store.listTasks() : []));
-  ipcMain.handle('tasks:create', (evt, p) => (store ? store.createTask(p || {}) : null));
-  ipcMain.handle('tasks:update', (evt, p) => (store && p && p.id != null ? store.updateTask(p.id, p) : null));
-  ipcMain.handle('tasks:delete', (evt, id) => {
+  handle('tasks:list', () => (store ? store.listTasks() : []));
+  handle('tasks:create', (evt, p) => (store ? store.createTask(p || {}) : null));
+  handle('tasks:update', (evt, p) => (store && p && p.id != null ? store.updateTask(p.id, p) : null));
+  handle('tasks:delete', (evt, id) => {
     if (store) store.deleteTask(id);
     return { ok: true };
   });
-  ipcMain.handle('memory:list', (evt, p) => {
+  handle('memory:list', (evt, p) => {
     if (!store) return [];
     const query = p && p.query ? p.query : null;
     return query ? store.searchMemory(query, 10) : store.listMemory(10);
   });
-  ipcMain.handle('memory:add', (evt, p) => {
+  handle('memory:add', (evt, p) => {
     if (!store || !p || !p.text) return null;
     return store.addMemory(p.kind || 'fact', p.text, p.importance || 1);
   });
-  ipcMain.handle('memory:delete', (evt, id) => {
+  handle('memory:delete', (evt, id) => {
     if (store) store.deleteMemory(id);
     return { ok: true };
   });
   // Защита от зацикливания агентного цикла (использует Phase 4: инструменты).
-  ipcMain.handle('loop:check', (evt, p) => {
+  handle('loop:check', (evt, p) => {
     if (!loopGuard) return { ok: false, reason: 'no-guard', step: 0, total: 0 };
     return loopGuard.check(p && p.action, p ? p.result : undefined);
   });
-  ipcMain.handle('loop:reset', () => {
+  handle('loop:reset', () => {
     if (loopGuard) loopGuard.reset();
     return { ok: true };
   });
   // Продолжение агентной задачи после остановки по лимиту/loop-guard.
   // Считывает сохранённое состояние (data/agent-resume/<convId>.json) и
   // запускает агентный цикл с той же историей (новое окно лимита шагов).
-  ipcMain.handle('agent:continue', async () => {
+  handle('agent:continue', async () => {
     if (browserChanging || remoteChanging) return { ok: false, error: 'Дождитесь применения настроек' };
     const convId = currentConvId;
     if (useRemoteChat(remoteConversation(convId))) return { ok: false, error: 'Remote control поддерживает текстовый чат', convId };
@@ -1310,7 +1373,7 @@ function registerIpc() {
     }
   });
   // Лимит шагов агента: без payload — читать; { maxAgentSteps } — установить.
-  ipcMain.handle('agent:limits', (evt, p) => {
+  handle('agent:limits', (evt, p) => {
     const cfg = config.getConfig();
     const cur = (cfg.limits && cfg.limits.maxAgentSteps) || 100;
     if (p && p.maxAgentSteps != null) {
@@ -1329,19 +1392,19 @@ function registerIpc() {
     }
     return { ok: true, maxAgentSteps: AGENT_STEP_LIMITS.indexOf(cur) >= 0 ? cur : 100 };
   });
-  ipcMain.handle('compression:status', () => lastCompression);
+  handle('compression:status', () => lastCompression);
 
-  ipcMain.handle('emergency:stop', emergencyStop);
+  handle('emergency:stop', emergencyStop);
 
-  ipcMain.handle('app:quit', () => {
+  handle('app:quit', () => {
     quit();
     return { ok: true };
   });
-  ipcMain.handle('win:minimize', () => {
+  handle('win:minimize', () => {
     if (win) win.minimize();
     return { ok: true };
   });
-  ipcMain.handle('win:close', () => {
+  handle('win:close', () => {
     if (win) win.hide();
     return { ok: true };
   });
@@ -1459,6 +1522,39 @@ async function autoStartEngine() {
 }
 
 // ---------- SQLite: история диалогов, память, задачи ----------
+function diagnose(error, phase, { convId = currentConvId, taskId, level = 'ERROR' } = {}) {
+  const report = diagnosticReport(error, phase, { convId, taskId });
+  diagnosticLog.write(level, report);
+  if (convId && store) {
+    try { store.addMessage(convId, { role: 'system', content: '', meta: { kind: 'diagnostic', report } }); }
+    catch (failure) { diagnosticLog.write('ERROR', diagnosticReport(failure, 'database', { convId, taskId: report.taskId })); }
+  }
+  publish('diagnostics:recorded', report);
+  return report;
+}
+
+function savedDiagnostics(convId) {
+  try {
+    const persisted = store?.diagnostics(convId) || [];
+    const fallback = diagnosticLog.recent().filter((entry) => entry.convId === (convId ?? null));
+    return [...new Map([...fallback, ...persisted].map((entry) => [entry.id, entry])).values()]
+      .sort((a, b) => a.at - b.at).slice(-50);
+  } catch (error) { return [diagnose(error, 'database', { convId })]; }
+}
+
+function workspaceAccess(run) {
+  const active = projectPermissions.chat(run.convId).active;
+  if (run.workspaceId || active) {
+    const scope = run.workspaceId === active ? projectPermissions.scope(active) : null;
+    if (!scope) throw Object.assign(new Error('Привязка рабочего каталога изменилась'), { code: 'ACCESS_DENIED' });
+    scope.check('.', 'list');
+    return { root: scope.root, check: scope.check, scope };
+  }
+  const root = projectRoot(run.project);
+  projectPermissions.protect(root, 'list');
+  return { root, check: (target, kind) => projectPermissions.protect(path.resolve(root, target), kind === 'write' ? 'edit' : kind) };
+}
+
 function readProjectSettings() {
   try { return orchestrationSettings(config.getConfig().orchestration); }
   catch { return orchestrationSettings(); }
@@ -1492,33 +1588,47 @@ async function projectRun(convId, controller, execute) {
       run = projectOrchestration.get(convId);
     }
     const content = projectReport(run);
+    diagnosticLog.write('INFO', { component: 'Task Orchestrator', phase: 'completion', taskId: run.id, convId, reason: run.status });
+    const diagnostic = run.diagnostic || run.tasks.find((task) => task.status === 'blocked')?.diagnostic;
     store?.addMessage(convId, { role: 'assistant', content });
     store?.touchConversation(convId);
     return { ok: !['error', 'blocked'].includes(run.status), content, convId, projectPlan: true,
-      ...(run.status === 'error' ? { error: run.errors.at(-1) } : {}) };
+      ...(diagnostic ? { diagnostic, error: diagnostic.message, canRetry: !run.tasks.length } : {}) };
   } finally {
     if (runningProject === status) runningProject = null;
     publish('project:changed', { convId });
   }
 }
 
-async function projectFromChat(convId, last, controller, preferences) {
-  projectRoot(preferences.project);
-  if (!store || !convId) throw new Error('Создайте локальный диалог для проекта');
+function saveSubmission(convId, text, requestId, attachments = []) {
+  const id = typeof requestId === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(requestId) ? requestId : null;
+  if (!id || !store.hasSubmission(convId, id)) {
+    store.addMessage(convId, { role: 'user', content: text, meta: { requestId: id, attachments } });
+  }
+}
+
+async function projectFromChat(convId, last, controller, preferences, requestId, taskId) {
+  if (!store || !convId || !projectOrchestration) throw Object.assign(new Error('SQLite unavailable'), { phase: 'database' });
+  try { saveSubmission(convId, last.content, requestId); }
+  catch (error) { throw Object.assign(error, { phase: 'database' }); }
+  const workspaceId = projectPermissions.chat(convId).active || null;
+  const project = workspaceId ? path.basename(projectPermissions.get(workspaceId)?.root || '') : preferences.project;
+  try { workspaceAccess({ convId, workspaceId, project }); }
+  catch (error) { throw Object.assign(error, { phase: 'workspace' }); }
+  diagnosticLog.write('INFO', { component: 'Task Orchestrator', phase: 'submission', taskId, convId });
   const previous = projectOrchestration.get(convId);
   if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
     throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
   }
   const external = modelSettings.role === 'coordinator' && modelSettings.autoDelegate ? modelSettings.providers : [];
-  const options = { ...preferences, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
-  store.addMessage(convId, { role: 'user', content: last.content });
+  const options = { ...preferences, project, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
   autoTitleConversation(convId, last.content);
   deleteAgentResume(convId);
   return projectRun(convId, controller, async () => {
-    const run = await projectOrchestration.start({ convId, goal: last.content, constraints: preferences.constraints,
+    const run = await projectOrchestration.start({ convId, taskId, workspaceId, submissionId: requestId, goal: last.content, constraints: preferences.constraints,
       config: options, providers: external.map(({ id }) => id), signal: controller.signal });
     return run.tasks.length && options.autoContinue && !controller.signal.aborted
-      ? projectOrchestration.resume(convId, controller.signal) : run;
+      ? projectOrchestration.resume(convId, controller.signal).catch((error) => { throw Object.assign(error, { phase: 'started' }); }) : run;
   });
 }
 
@@ -1530,13 +1640,15 @@ function initDb() {
     projectOrchestration = createProjectOrchestration({
       store, providers: () => modelSettings, context: () => currentSlotContext,
       changed: (convId) => publish('project:changed', { convId }),
-      tools: (convId, registry, signal) => workspace.turn(convId).tools(registry, signal),
+      access: workspaceAccess, canShare: projectPermissions.canShare,
+      failure: (error, phase, run) => diagnose(error, phase, { convId: run.convId, taskId: run.id }),
+      tools: (convId, registry, signal, scope) => workspace.turn(convId).tools(registry, signal, scope, projectPermissions.hasProjects()),
       model: {
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),
         async external(convId, provider, text, signal, used) {
           const registry = createRegistry().addMany(delegationTools(convId, signal, used).tools);
           const result = await workspace.turn(convId).tools(registry, signal).call('delegate.ask', { provider, text });
-          if (!result.ok) throw new Error(result.error);
+          if (!result.ok) throw Object.assign(new Error(result.error), { code: result.code });
           return result.result;
         },
       },
@@ -1550,7 +1662,7 @@ function initDb() {
     }
     console.log('[lokalai] база: ' + file + ' (диалог #' + currentConvId + ')');
   } catch (e) {
-    console.error('[lokalai] db error:', e);
+    diagnose(e, 'database');
     store = null;
     currentConvId = null;
   }
@@ -2364,6 +2476,7 @@ if (!gotLock) {
       win.focus();
     }
   });
+  process.on('unhandledRejection', (error) => diagnose(error, 'ipc'));
   app.whenReady().then(async () => {
     browserSettings = loadBrowserSettings();
     await initModelNetwork();
@@ -2402,7 +2515,7 @@ if (!gotLock) {
       await toolsReady;
       await initTelegramAssistant();
     }
-  });
+  }).catch((error) => diagnose(error, 'submission'));
 }
 
 app.on('will-quit', () => {

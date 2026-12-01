@@ -86,7 +86,8 @@
             </div>
           </div>
           <div class="composer-footer">
-            <span id="chat-meta" role="status"></span><span class="key-tip">Enter — отправить · Shift+Enter — новая строка</span>
+            <span id="chat-meta" role="status"></span>
+            <button type="button" id="diagnostic-details" hidden>Подробнее</button><span class="key-tip">Enter — отправить · Shift+Enter — новая строка</span>
           </div>
         </div>
       </section>
@@ -127,7 +128,7 @@
           <form id="orchestration-settings" class="card settings-card">
             <h2>Планирование и оркестрация</h2>
             <label for="orchestration-mode">Режим выполнения проекта</label><select id="orchestration-mode" name="mode"><option value="agent">Обычный агент</option><option value="auto">Автоматический</option><option value="project">Проектный</option></select>
-            <label for="orchestration-project">Проект</label><select id="orchestration-project" name="project"></select>
+            <p id="orchestration-workspace" hidden></p><label for="orchestration-project">Проект</label><select id="orchestration-project" name="project"></select>
             <label for="orchestration-planner">Планировщик</label><select id="orchestration-planner" name="planner"></select>
             <label>Ограничения проекта <textarea name="constraints" rows="2" maxlength="4000"></textarea></label>
             <label>Команда для критерия «тест» <input name="testCommand" type="text" maxlength="300"></label>
@@ -242,6 +243,11 @@
       <section id="page-settings" class="page collection-page" hidden>
         <div class="section-heading"><h1>Настройки</h1><div class="button-row"><button data-page="generation">Контекст и генерация</button><button data-page="project-permissions">Рабочие директории</button></div></div>
         <div class="page-content">
+          <article class="card settings-card"><h2>Диагностика</h2>
+            <label><input id="diagnostic-verbose" type="checkbox"> Расширенное логирование</label>
+            <button type="button" id="diagnostic-open">Открыть папку журналов</button>
+            <p id="diagnostic-settings-status" role="status"></p>
+          </article>
           <article class="card settings-card"><h2>Управление моделью</h2><div class="button-row"><button id="btn-load">Загрузить</button><button id="btn-unload">Выгрузить</button></div><label id="ollama-model-label" hidden>Модель Ollama <select id="ollama-model"></select></label><button id="ollama-add" type="button" hidden>Добавить модель</button>
           <form id="ollama-pull" hidden>
             <label for="ollama-link">Ссылка на Hugging Face</label>
@@ -328,5 +334,16 @@
     <div class="button-row"><button value="cancel">Отмена</button><button class="primary" value="accept" id="action-accept">Подтвердить</button></div>
   </form></dialog>
   <div id="notification" role="status" hidden></div>
+  <dialog id="diagnostic-dialog" aria-labelledby="diagnostic-title">
+    <h2 id="diagnostic-title">Диагностика запроса</h2>
+    <pre id="diagnostic-report"></pre>
+    <div class="button-row">
+      <button type="button" id="diagnostic-copy">Копировать отчёт</button>
+      <button type="button" id="diagnostic-retry" hidden>Повторить запрос</button>
+      <button type="button" id="diagnostic-agent" hidden>Обычный агент</button>
+      <form method="dialog"><button>Закрыть</button></form>
+    </div>
+    <p id="diagnostic-status" role="status"></p>
+  </dialog>
 </body>
 </html>

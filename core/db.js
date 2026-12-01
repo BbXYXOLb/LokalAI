@@ -166,6 +166,15 @@ function createStore(file) {
       return !!db.prepare(`SELECT 1 FROM messages WHERE conv_id=? AND role='user' AND CASE WHEN json_valid(meta) THEN
         (json_extract(meta,'$.source')='telegram' AND coalesce(json_extract(meta,'$.root'),json_extract(meta,'$.job'))=?) ELSE 0 END LIMIT 1`).get(convId,root);
     },
+    hasSubmission(convId, requestId) {
+      return !!db.prepare(`SELECT 1 FROM messages WHERE conv_id = ? AND role = 'user' AND json_valid(meta)
+        AND json_extract(meta, '$.requestId') = ? LIMIT 1`).get(convId, requestId);
+    },
+    diagnostics(convId) {
+      return db.prepare(`SELECT meta FROM messages WHERE conv_id = ? AND role = 'system' AND json_valid(meta)
+        AND json_extract(meta, '$.kind') = 'diagnostic' ORDER BY id DESC LIMIT 50`)
+        .all(convId).reverse().map(({ meta }) => jsonCol(meta).report);
+    },
     addMessage(convId, { role, content, reasoning, usage, meta }) {
       const r = db
         .prepare('INSERT INTO messages (conv_id, role, content, reasoning, usage, ts, meta) VALUES (?, ?, ?, ?, ?, ?, ?)')

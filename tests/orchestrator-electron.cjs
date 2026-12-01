@@ -13,6 +13,7 @@ async function main() {
   const copy = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalai-orchestration-electron-'));
   const root = path.resolve(__dirname, '..');
   const sent = [];
+  let rejectPlan = false;
   const writes = [];
   const goal = 'Заверши разработку приложения для создания конспектов лекций';
   const tasks = ['ocr', 'export'].map((id, i) => ({
@@ -35,7 +36,7 @@ async function main() {
     let delta, finish;
     const user = msg.messages.findLast(({ role }) => role === 'user');
     if (!msg.tools && user.content.includes('Разбей исходную цель')) {
-      delta = { content: JSON.stringify({ tasks, decisions: ['Один формат файла'] }) };
+      delta = { content: rejectPlan ? '{"token":"DO_NOT_COPY_THIS_SECRET",' : JSON.stringify({ tasks, decisions: ['Один формат файла'] }) };
       finish = 'stop';
     } else {
       let input;
@@ -72,6 +73,7 @@ async function main() {
     });
     const page = await app.firstWindow();
     page.setDefaultTimeout(10000);
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
     await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
     await page.getByText('Чем помочь?').waitFor();
     await page.getByRole('button', { name: 'План проекта', exact: true }).click();
@@ -101,6 +103,76 @@ async function main() {
     await page.locator('#btn-send').click();
     await page.locator('.msg.assistant').getByText('Готово', { exact: true }).last().waitFor();
     assert.equal(sent.filter(({ messages }) => messages[0].content.includes('Разбей исходную цель')).length, planned);
+    // Actual Workspace Manager binding, with no legacy data/projects entry.
+    const managed = path.join(copy, 'managed', 'LectureNotes');
+    await fs.mkdir(managed, { recursive: true });
+    await page.locator('#btn-conv-new').click();
+    await page.getByText('Чем помочь?').waitFor();
+    const bound = await page.evaluate(async (root) => {
+      const result = await window.api.invoke('project:permissions', { action: 'add', root, activate: true });
+      if (!result.ok) return result;
+      await window.api.invoke('project:permissions', { action: 'save', id: result.active,
+        permissions: { list: true, read: true, create: true, edit: true } });
+      return window.api.invoke('project:settings', { mode: 'project', project: '', attempts: 1 });
+    }, managed);
+    assert.equal(bound.ok, true);
+    assert.equal(bound.workspace, managed);
+    rejectPlan = true;
+    const before = sent.length;
+    await page.locator('#input').fill(goal);
+    await page.locator('#btn-send').click();
+    await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.includes('План модели не прошёл проверку'));
+    assert.equal(sent.length, before + 1);
+    assert.equal(await page.locator('#input').inputValue(), goal);
+    await page.getByRole('button', { name: 'Подробнее', exact: true }).click();
+    const report = JSON.parse(await page.locator('#diagnostic-report').textContent());
+    assert.equal(report.phase, 'plan-validation');
+    assert.equal(report.exception, 'SyntaxError');
+    assert.ok(report.stack.includes('core/orchestrator.js'));
+    assert.doesNotMatch(JSON.stringify(report), /DO_NOT_COPY_THIS_SECRET/);
+    await page.getByRole('button', { name: 'Копировать отчёт', exact: true }).click();
+    await page.getByText('Отчёт скопирован', { exact: true }).waitFor();
+    assert.equal(JSON.parse(await page.evaluate(() => navigator.clipboard.readText())).id, report.id);
+    rejectPlan = false;
+    await page.getByRole('button', { name: 'Повторить запрос', exact: true }).click();
+    await page.getByText(/Завершён · 2 из 2 этапов/).waitFor();
+    assert.equal(await fs.readFile(path.join(managed, 'ocr.txt'), 'utf8'), 'Готов ocr');
+    const history = await page.evaluate(() => window.api.invoke('app:ready'));
+    assert.equal(history.history.filter(({ role, content }) => role === 'user' && content === goal).length, 1);
+    assert.ok(history.diagnostics.some((entry) => entry.id === report.id));
+    const log = await fs.readFile(path.join(copy, 'data', 'logs', 'lokalai.log'), 'utf8');
+    assert.match(log, /"phase":"plan-validation"/);
+    assert.doesNotMatch(log, /DO_NOT_COPY_THIS_SECRET/);
+
+    // Remove only the test fixture directory to force an error before any model request.
+    await page.getByRole('button', { name: 'Чаты', exact: true }).click();
+    await fs.rename(managed, managed + '-moved');
+    const beforeMissing = sent.length;
+    await page.locator('#input').fill('Новая задача для удалённой папки');
+    await page.locator('#btn-send').click();
+    await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.includes('Рабочая директория этого чата недоступна'));
+    assert.equal(sent.length, beforeMissing);
+    assert.equal(await page.locator('#input').inputValue(), 'Новая задача для удалённой папки');
+    assert.ok((await page.evaluate(() => window.api.invoke('app:ready'))).diagnostics.some(({ phase }) => phase === 'workspace'));
+
+    await page.getByRole('button', { name: 'Подробнее', exact: true }).click();
+    await page.getByRole('button', { name: 'Обычный агент', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.startsWith('Готово'));
+    assert.equal(sent.length, beforeMissing + 1);
+    assert.ok(sent.at(-1).tools);
+
+    // Break the bridge for one handler to verify that rejected invokes use a separate diagnostic channel.
+    await app.evaluate(({ ipcMain }) => ipcMain.removeHandler('chat:send'));
+    await page.locator('#input').fill('Запрос при сбое IPC');
+    await page.locator('#btn-send').click();
+    await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.includes('Не удалось обменяться данными'));
+    assert.equal(await page.locator('#input').inputValue(), 'Запрос при сбое IPC');
+    assert.ok((await page.evaluate(() => window.api.invoke('app:ready'))).diagnostics.some(({ phase }) => phase === 'ipc'));
+    const reportsBefore = (await page.evaluate(() => window.api.invoke('app:ready'))).diagnostics.length;
+    await page.evaluate(() => { void Promise.reject(new Error('DO_NOT_EXPORT_REJECTED_PROMISE')); });
+    await page.waitForFunction(async (count) => (await window.api.invoke('app:ready')).diagnostics.length > count, reportsBefore);
+    const latestLog = await fs.readFile(path.join(copy, 'data', 'logs', 'lokalai.log'), 'utf8');
+    assert.doesNotMatch(latestLog, /DO_NOT_EXPORT_REJECTED_PROMISE/);
     console.log('ORCHESTRATOR-ELECTRON PASS');
   } finally {
     if (app) {

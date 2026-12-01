@@ -149,6 +149,7 @@ window.WorkspaceTelemetry = (() => {
     }
 
     function eventTitle(item) {
+      if (item.kind === 'diagnostic') return 'Диагностика · ' + item.name;
       if (item.kind === 'tool') return [item.name || 'Инструмент', item.provider].filter(Boolean).join(' · ');
       if (item.kind === 'model') return item.summary ? 'Суммаризация' : 'Запрос к модели' + (item.step ? ' №' + item.step : '');
       if (item.kind === 'compression') return 'Сжатие контекста';
@@ -332,6 +333,11 @@ window.WorkspaceTelemetry = (() => {
       },
       ingest(entry) {
         ingest(entry, 'live-' + prefix, true);
+        schedule();
+      },
+      diagnostic(report) {
+        ingest({ kind: 'diagnostic', id: report.id || 'ipc', state: 'error', name: report.component, at: report.at,
+          error: report.message, result: JSON.stringify(report, null, 2) }, 'diagnostic', false);
         schedule();
       },
       delegation(entry) {
