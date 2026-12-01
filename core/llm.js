@@ -6,6 +6,7 @@ const { createHash } = require('node:crypto');
 const config = require('./config');
 const net = require('./net');
 const ollama = require('./ollama');
+const { repeated } = require('./generation');
 
 function eng() {
   return config.getConfig().engine;
@@ -83,6 +84,15 @@ function completionRequest(messages, opts, stream) {
     stream,
   };
   if (opts.temperature != null) body.temperature = opts.temperature;
+  for (const [option, wire] of Object.entries({ topP: 'top_p', frequencyPenalty: 'frequency_penalty', presencePenalty: 'presence_penalty', seed: 'seed' })) {
+    if (!target && opts[option] != null && !(option === 'seed' && opts[option] < 0)) body[wire] = opts[option];
+  }
+  if (!target && !useOllama) {
+    for (const [option, wire] of Object.entries({ topK: 'top_k', minP: 'min_p', repeatPenalty: 'repeat_penalty', cachePrompt: 'cache_prompt' })) {
+      if (opts[option] != null) body[wire] = opts[option];
+    }
+    if (['on', 'off'].includes(opts.thinking)) body.chat_template_kwargs = { enable_thinking: opts.thinking === 'on' };
+  }
   if (opts.maxTokens != null) body.max_tokens = opts.maxTokens;
   if (opts.stop) body.stop = opts.stop;
   if (opts.tools) body.tools = target || useOllama ? opts.tools.map(encodeTool) : opts.tools;
@@ -133,7 +143,7 @@ async function chatComplete(messages, opts = {}) {
       const content = typeof msg.content === 'string' ? msg.content : '';
       const reasoning = msg.reasoning_content || msg.reasoning || '';
       const usage = data.usage || null;
-      resolve({ content, reasoning, usage, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: normalizeToolCalls(msg.tool_calls)?.map((call) => ({ ...call, name: originalName(call.name) })) || null, raw: data });
+      resolve({ content, reasoning, usage, finishReason: opts.detectRepetition && (repeated(content) || repeated(reasoning) || (Array.isArray(msg.tool_calls) && msg.tool_calls.some((call) => repeated(call?.function?.arguments)))) ? 'repetition' : choice?.finish_reason, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: normalizeToolCalls(msg.tool_calls)?.map((call) => ({ ...call, name: originalName(call.name) })) || null, raw: data });
     };
     const req = transport.request(
       url,
@@ -190,7 +200,7 @@ async function chatComplete(messages, opts = {}) {
 function chatStream(messages, opts = {}) {
   return new Promise((resolve, reject) => {
     const { body, originalName, transport, url, headers } = completionRequest(messages, opts, true);
-    if (!opts.provider && !ollama.enabled(eng()) && opts.thinking != null) body.thinking = opts.thinking;
+    if (!opts.provider && !ollama.enabled(eng()) && typeof opts.thinking === 'boolean') body.thinking = opts.thinking;
     body.stream_options = { include_usage: true };
     if (!opts.provider && !ollama.enabled(eng()) && opts.onWorkspaceMetrics) body.timings_per_token = true;
     const payload = JSON.stringify(body);
@@ -200,6 +210,7 @@ function chatStream(messages, opts = {}) {
     let settled = false;
     let content = '';
     let reasoning = '';
+    let finishReason;
     let usage = null;
     let serverTimings = null;
     let firstTokenAt = null;
@@ -258,6 +269,7 @@ function chatStream(messages, opts = {}) {
               usage,
               serverTimings,
               toolCalls: finalizeToolCalls(),
+              finishReason,
               timing: { ms: Date.now() - t0, tokPerSec: computeTiming(usage, Date.now() - t0), ttft: firstTokenAt ? firstTokenAt - t0 : null },
             },
             extra || {}
@@ -305,7 +317,14 @@ function chatStream(messages, opts = {}) {
             if (dataStr === '[DONE]') continue;
             try {
               const evt = JSON.parse(dataStr);
+              if (evt.error) {
+                finish(new Error(!opts.provider && typeof evt.error.message === 'string'
+                  ? evt.error.message.slice(0, 500) : 'Ошибка API при потоковой генерации'));
+                res.destroy();
+                return;
+              }
               const ch = evt.choices && evt.choices[0];
+              if (ch?.finish_reason) finishReason = ch.finish_reason;
               const d = ch && ch.delta ? ch.delta : {};
               const rDelta = d.reasoning_content || d.reasoning || '';
               if (rDelta) {
@@ -319,6 +338,11 @@ function chatStream(messages, opts = {}) {
                 content += delta;
                 if (opts.onDelta) opts.onDelta(delta, content);
               }
+              if (opts.detectRepetition && ((delta && repeated(content)) || (rDelta && repeated(reasoning)))) {
+                finish(null, { finishReason: 'repetition' });
+                res.destroy();
+                return;
+              }
               // tool_calls по дельтам: index + фрагменты name/arguments.
               if (Array.isArray(d.tool_calls)) {
                 if (d.tool_calls.length && firstTokenAt == null) firstTokenAt = Date.now();
@@ -331,7 +355,14 @@ function chatStream(messages, opts = {}) {
                   if (t.id) slot.id = t.id;
                   if (t.function) {
                     if (t.function.name) slot.name += t.function.name;
-                    if (typeof t.function.arguments === 'string') slot.arguments += t.function.arguments;
+                    if (typeof t.function.arguments === 'string') {
+                      slot.arguments += t.function.arguments;
+                      if (opts.detectRepetition && repeated(slot.arguments)) {
+                        finish(null, { finishReason: 'repetition' });
+                        res.destroy();
+                        return;
+                      }
+                    }
                   }
                 }
               }

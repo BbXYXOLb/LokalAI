@@ -33,6 +33,7 @@
 // журнал data/errors.log (core/error-log.js, без секретов), ход
 // завершается reason='agent-error' (в r.error — текст ошибки).
 const loopguard = require('./loop-guard');
+const { sampling } = require('./generation');
 const compress = require('./compress');
 const errorlog = require('./error-log');
 
@@ -86,7 +87,7 @@ function createAgent(opts = {}) {
   // Потолок генерации на один LLM-вызов (limits.maxAgentTokens, по
   // умолчанию 4096): защита от «убежавшей» генерации. finish_reason=length
   // НЕ завершает ход — агент-цикл продолжает с тем же планом.
-  const maxAgentTokens = Math.min(Math.max(parseInt(limits.maxAgentTokens, 10) || 4096, 256), 32768);
+  const maxAgentTokens = opts.generation?.output ?? Math.min(Math.max(parseInt(limits.maxAgentTokens, 10) || 4096, 256), 32768);
   // Сжатие контекста внутри цикла (необязательно):
   // { budgetTokens, summarizer } — см. opts.compression.
   const compressionCfg = opts.compression || null;
@@ -94,6 +95,8 @@ function createAgent(opts = {}) {
   // loop-guard ведёт ТОЛЬКО детекцию зацикливания: его собственный
   // maxLoops выключен (0) — общий лимит шагов здесь maxAgentSteps.
   const guard = loopguard.createLoopGuard(Object.assign({}, safety, { maxLoops: 0 }));
+  const generation = opts.generation;
+  const maxRetries = generation?.retries || 0;
   let lastSteps = [];
 
   // Метаданные инструмента для параллельной партии (parallel-флаг,
@@ -108,18 +111,6 @@ function createAgent(opts = {}) {
       t = null;
     }
     return !!(t && t.parallel === true);
-  }
-
-  // Граница сжатия: keep начинается с сообщения, перед которым блок
-  // assistant tool_calls не разрезается (предыдущее сообщение БЕЗ
-  // tool_calls — конец блока/поворота). Вернёт n, если границы нет.
-  function safeKeepStart(messages) {
-    const n = messages.length;
-    for (let b = n - 1; b >= 2; b--) {
-      const prev = messages[b - 1];
-      if (messages[b]?.role !== 'tool' && (!prev || !Array.isArray(prev.tool_calls))) return b;
-    }
-    return 1; // no safe split: do not break a tool-call batch
   }
 
   function logAgentError(tag, error, ctx) {
@@ -157,10 +148,11 @@ function createAgent(opts = {}) {
     // (prepared.messages — новый массив). Это перебиндинг, а не мутирование,
     // и раньше из-за const здесь падало «Assignment to constant variable»
     // на длинных задачах, где сжатие реально срабатывало.
+    const taskMessage = { role: 'user', content: String(prompt) };
     let messages = [
       { role: 'system', content: systemContent },
       ...hist,
-      { role: 'user', content: String(prompt) },
+      taskMessage,
     ];
     const steps = [];
     lastSteps = steps;
@@ -168,6 +160,7 @@ function createAgent(opts = {}) {
     compression = { did: false, before: 0, after: 0 };
     let stepNo = 0;
     let llmCalls = 0;
+    let lastCompressionAttempt = -Infinity;
     let lastContent = ''; // последний текст модели (передаётся при max-steps)
 
     const finish = (content, reason, error) => {
@@ -175,6 +168,7 @@ function createAgent(opts = {}) {
       // лимитами/циклами (не с ошибкой LLM или отменой пользователем).
       const resumable =
         reason === 'max-steps' ||
+        reason === 'output-limit' ||
         reason === 'same-action-repeated' ||
         reason === 'action-cycle' ||
         reason === 'max-loops';
@@ -202,63 +196,84 @@ function createAgent(opts = {}) {
       // Автоматическое сжатие контекста ВНУТРИ цикла (ARCHITECTURE.md §4):
       // история растёт с каждым tool-результатом; при превышении бюджета
       // старые сообщения суммаризируются основной моделью.
-      if (compressionCfg && compressionCfg.budgetTokens > 0) {
-        const est = compress.estimateTokens(messages);
-        if (est > compressionCfg.budgetTokens) {
-          const b = safeKeepStart(messages);
-          const compressible = b - 1; // system-сообщение (позиция 0) не трогаем
-          if (compressible >= 2) {
-            const prepared = await compress.prepareMessages(messages, compressionCfg.budgetTokens, {
-              keepRecent: messages.length - b,
-              summarizer: compressionCfg.summarizer || null,
-            });
-            if (prepared.did) {
-              messages = prepared.messages;
-              compression = {
-                did: true,
-                before: Math.max(compression.before, prepared.before),
-                after: prepared.after,
-              };
-              sendStep({ kind: 'compression', before: prepared.before, after: prepared.after, step: stepNo });
-              try {
-                if (opts.onCompressed) opts.onCompressed(prepared.summary || '');
-              } catch (e) {
-                /* onCompressed не должен ронять цикл */
-              }
-            }
-          }
+      const schemas = tools.openai();
+      const schemaTokens = generation ? compress.estimateTokens([{ content: JSON.stringify(schemas) }]) : 0;
+      const threshold = Math.max(1, (compressionCfg?.budgetTokens || 0) - schemaTokens);
+      const estimated = compress.estimateTokens(messages);
+      if (compressionCfg?.budgetTokens > 0 && estimated > threshold &&
+          (!generation || estimated - lastCompressionAttempt >= 2048 || estimated + schemaTokens > generation.input)) {
+        lastCompressionAttempt = estimated;
+        const prepared = await compress.prepareMessages(messages, threshold, {
+          keepRecent: compressionCfg.keepRecent || 1,
+          summaryTokens: compressionCfg.summaryTokens,
+          protect: generation ? (m) => m === taskMessage : undefined,
+          preserveOnFailure: !!generation,
+          summarizer: compressionCfg.summarizer || null,
+        });
+        if (prepared.did) {
+          messages = prepared.messages;
+          lastCompressionAttempt = prepared.after;
+          compression = { did: true, before: Math.max(compression.before, prepared.before), after: prepared.after };
+          sendStep({ kind: 'compression', before: prepared.before, after: prepared.after, step: stepNo });
+          try { opts.onCompressed?.(prepared.summary || ''); } catch { /* telemetry only */ }
         }
+      }
+      if (generation && compress.estimateTokens(messages) + schemaTokens > generation.input) {
+        return finish(lastContent, 'llm-error', new Error('Входной бюджет исчерпан; сократите историю или увеличьте контекст'));
       }
       // Optional durable checkpoint for alternate interfaces (complete protocol messages only).
-      if (opts.onCheckpoint) opts.onCheckpoint(messages);
-      llmCalls++;
+      if (llmCalls === 0 && opts.onCheckpoint) opts.onCheckpoint(messages);
       let res;
-      try {
-        res = await llm.chatComplete(messages, {
-          tools: tools.openai(),
-          signal,
-          temperature: opts.temperature != null ? opts.temperature : 0.2,
-          // Потолок генерации на вызов (limits.maxAgentTokens, см. выше).
-          maxTokens: maxAgentTokens,
-        });
-      } catch (e) {
-        const info = { kind: 'llm-error', step: llmCalls, error: String((e && e.message) || e) };
-        steps.push(info);
-        sendStep(info);
+      let repair = false;
+      for (let attempt = 0; ; attempt++) {
+        if (signal?.aborted) return finish(lastContent, 'aborted');
+        if (llmCalls >= maxAgentSteps) return finish(lastContent, 'max-steps');
+        llmCalls++;
         try {
-          logAgentError('agent-llm', e, { step: llmCalls });
-        } catch (e2) {
-          /* журнал не должен ронять цикл */
+          const request = repair ? [...messages, { role: 'user', content: 'Предыдущая генерация прервалась. Продолжи исходную задачу без повторов. Если нужен инструмент, отправь один полный JSON-объект аргументов.' }] : messages;
+          res = await llm.chatComplete(request, {
+            ...(generation ? sampling(generation) : { temperature: opts.temperature ?? 0.2 }),
+            tools: schemas, signal, maxTokens: maxAgentTokens,
+          });
+          accumulateUsage(usage, res.usage);
+          if (res.aborted) break;
+          const badArguments = res.toolCalls?.some((t) => typeof t.arguments === 'string' || Array.isArray(t.arguments) ||
+            (t.arguments != null && typeof t.arguments !== 'object'));
+          if (badArguments || (res.toolCalls?.length && res.finishReason === 'length') || res.finishReason === 'repetition') {
+            if (attempt < maxRetries && (res.finishReason === 'repetition' || generation?.repairJson)) {
+              repair = true;
+              sendStep({ kind: 'retry', step: llmCalls, error: 'Неполная или повторяющаяся генерация' });
+              continue;
+            }
+            return finish(lastContent, 'llm-error', new Error('Генерация прервана: некорректные аргументы или повтор текста'));
+          }
+          break;
+        } catch (e) {
+          const message = String(e.message || e);
+          const invalidJson = /failed to parse tool call arguments as json/i.test(message);
+          if (attempt < maxRetries && (invalidJson ? generation?.repairJson : /HTTP (408|429|5\d\d)|timeout|ECONNRESET|stream error/i.test(message))) {
+            repair ||= invalidJson;
+            sendStep({ kind: 'retry', step: llmCalls, error: invalidJson ? 'Некорректный JSON вызова' : 'Временная ошибка API' });
+            await require('node:timers/promises').setTimeout(250 * (attempt + 1), undefined, { signal }).catch(() => {});
+            continue;
+          }
+          const info = { kind: 'llm-error', step: llmCalls, error: message };
+          steps.push(info);
+          sendStep(info);
+          try { logAgentError('agent-llm', e, { step: llmCalls }); } catch { /* preserve the original error */ }
+          return finish(null, signal?.aborted ? 'aborted' : 'llm-error', e);
         }
-        return finish(null, 'llm-error', e);
       }
-      accumulateUsage(usage, res.usage);
       // Отмена пользователем во время LLM-вызова — корректное завершение, не 'done'.
       if (res.aborted) return finish(res.content || '', 'aborted');
       if (res.content) lastContent = res.content;
       const toolCalls = Array.isArray(res.toolCalls) ? res.toolCalls : null;
 
       if (!toolCalls || toolCalls.length === 0) {
+        if (generation && res.finishReason === 'length') {
+          if (res.content) messages.push({ role: 'assistant', content: res.content });
+          return finish(res.content, 'output-limit');
+        }
         return finish(res.content || '', 'done');
       }
 
@@ -314,7 +329,7 @@ function createAgent(opts = {}) {
 
         // loop-guard: проверяем действие СО ВСЕМ РЕЗУЛЬТАТОМ (жесткие лимиты +
         // мягкий сигнал «результат не меняется»).
-        const v = guard.check({ tool: name, args }, call);
+        const v = generation?.repeatedActions === false ? { ok: true, reason: 'ok' } : guard.check({ tool: name, args }, call);
         if (v.reason === 'repeated-result') {
           content += '\n[loop-guard: результат не меняется — смените стратегию или завершите]';
         }
@@ -335,8 +350,7 @@ function createAgent(opts = {}) {
 
         // Tool-сообщение для модели (OpenAI-формат, tool_call_id — тот же,
         // что в tool_calls ассистента выше).
-        messages.push({ role: 'tool', tool_call_id: modelToolCalls[ti].id, content });
-        return v;
+        return { v, message: { role: 'tool', tool_call_id: modelToolCalls[ti].id, content } };
       }
 
       if (parallelBatch) {
@@ -345,15 +359,20 @@ function createAgent(opts = {}) {
         // шагов сохраняет порядок вызовов модели.
         const verdicts = await Promise.all(modelToolCalls.map((_, ti) => runTool(ti)));
         if (signal && signal.aborted) return finish(null, 'aborted');
+        messages.push(...verdicts.map((result) => result.message));
         if (opts.onCheckpoint) opts.onCheckpoint(messages);
-        const failed = verdicts.find((v) => !v.ok);
-        if (failed) return finish(lastContent || null, failed.reason); // частичный
+        const failed = verdicts.find(({ v }) => !v.ok);
+        if (failed) return finish(lastContent || null, failed.v.reason); // частичный
       } else {
         for (let ti = 0; ti < toolCalls.length; ti++) {
           if (signal && signal.aborted) return finish(null, 'aborted');
-          const v = await runTool(ti);
+          const { v, message } = await runTool(ti);
+          messages.push(message);
           if (ti === toolCalls.length - 1 && opts.onCheckpoint) opts.onCheckpoint(messages);
           if (!v.ok) {
+            for (const skipped of modelToolCalls.slice(ti + 1)) {
+              messages.push({ role: 'tool', tool_call_id: skipped.id, content: 'Вызов пропущен защитой от повторов.' });
+            }
             return finish(lastContent || null, v.reason); // частичный результат
           }
         }

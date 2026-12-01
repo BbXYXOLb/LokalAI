@@ -36,6 +36,7 @@ function estimateTokens(messages) {
   for (const m of messages || []) {
     n++;
     chars += textLen(m.content);
+    if (m.tool_calls) chars += JSON.stringify(m.tool_calls).length;
     if (m.reasoning) chars += textLen(m.reasoning);
   }
   return Math.ceil(chars / CHARS_PER_TOKEN) + n * MSG_OVERHEAD;
@@ -51,7 +52,7 @@ function isSystem(m) {
 // без него Jinja-шаблон модели бросит «No user query found in messages»),
 // keep — последние keepRecent сообщений (не сжимаются), compress —
 // всё среднее.
-function planSplit(messages, keepRecent) {
+function planSplit(messages, keepRecent, protect) {
   const keep = keepRecent || 6;
   const head = [];
   let i = 0;
@@ -65,7 +66,11 @@ function planSplit(messages, keepRecent) {
   if (body.length <= keep) {
     return { head, leadUser, compress: [], keep: body };
   }
-  return { head, leadUser, compress: body.slice(0, body.length - keep), keep: body.slice(body.length - keep) };
+  let start = body.length - keep;
+  while (start > 0 && body[start]?.role === 'tool') start--;
+  const old = body.slice(0, start);
+  const protectedMessages = protect ? old.filter(protect) : [];
+  return { head, leadUser: [...leadUser, ...protectedMessages], compress: protect ? old.filter((m) => !protect(m)) : old, keep: body.slice(start) };
 }
 
 // Нужно ли сжимать?
@@ -74,16 +79,16 @@ function needsCompression(messages, budgetTokens) {
 }
 
 // Промпт для суммаризации (на русском, модель — та же).
-function buildSummaryPrompt(oldMessages, existingSummary) {
+function buildSummaryPrompt(oldMessages, existingSummary, summaryTokens) {
   const lines = (oldMessages || [])
     .map((m) => {
       const who = m.role === 'user' ? 'Пользователь' : m.role === 'assistant' ? 'Ассистент' : m.role === 'tool' ? 'Результат инструмента' : m.role || 'system';
-      return `${who}: ${textLen(m.content) ? m.content : '(пусто)'}`;
+      return `${who}: ${textLen(m.content) ? m.content : m.tool_calls ? JSON.stringify(m.tool_calls) : '(пусто)'}`;
     })
     .join('\n');
   const prev = existingSummary ? `\nПредшествующая сводка (объедини с новой):\n${existingSummary}\n` : '';
   return (
-    'Сожми диалог ниже в краткую сводку (не более 1500 символов): ' +
+    'Сожми диалог ниже в краткую сводку (не более ' + (summaryTokens ? summaryTokens * CHARS_PER_TOKEN : 1500) + ' символов): ' +
     'ключевые факты, решения, открытые вопросы, имена/пути/числа. ' +
     'Ответ — только текст сводки, без комментариев.' +
     prev +
@@ -110,12 +115,12 @@ function applySummary(summary, keep, head, leadUser) {
   } else if (summary) {
     out.push({ role: 'system', content: summaryText });
   }
-  for (const m of leadUser || []) out.push({ ...m, content: m.content });
+  for (const m of leadUser || []) out.push(m);
   // Справа — последние keepRecent; сохраняем ВСЕ поля сообщения (у агента в
   // keep-части могут быть assistant tool_calls и tool-сообщения —
   // tool_calls/tool_call_id не должны теряться, иначе llama.cpp не свяжет
   // вызовы с результатами).
-  for (const m of keep || []) out.push({ ...m, content: m.content });
+  for (const m of keep || []) out.push(m);
   return out;
 }
 
@@ -137,24 +142,34 @@ async function prepareMessages(messages, budgetTokens, opts) {
   if (!needsCompression(messages, budgetTokens)) {
     return { messages, did: false, summary: existingSummary, before, after: before };
   }
-  const plan = planSplit(messages, keepRecent);
+  const plan = planSplit(messages, keepRecent, opts?.protect);
   // Суммаризировать нечего: keep-окно накрывает всё, что не защищено
   // (head + leadUser), а user-запрос трогать нельзя — список не меняем и
   // summarizer не вызываем.
   if (plan.compress.length === 0) {
     return { messages, did: false, summary: existingSummary, before, after: before };
   }
+  const marker = '\n\nСводка предыдущей части разговора:\n';
+  const trailingHead = plan.head.at(-1);
+  const markerIndex = opts?.preserveOnFailure ? trailingHead?.content?.indexOf(marker) : -1;
+  let previous = existingSummary;
+  if (markerIndex >= 0) {
+    previous = trailingHead.content.slice(markerIndex + marker.length);
+    plan.head[plan.head.length - 1] = { ...trailingHead, content: trailingHead.content.slice(0, markerIndex) };
+  }
   const oldPart = plan.head.concat(plan.leadUser || [], plan.compress);
   let summary = existingSummary || '';
   let usedSummary = false;
   if (summarizer && oldPart.length > 0) {
     try {
-      summary = (await summarizer(buildSummaryPrompt(plan.compress, existingSummary))) || '';
+      summary = (await summarizer(buildSummaryPrompt(plan.compress, previous, opts?.summaryTokens))) || '';
       usedSummary = !!summary;
     } catch (e) {
       usedSummary = false;
     }
   }
+  if (usedSummary && opts?.summaryTokens) summary = summary.slice(0, opts.summaryTokens * CHARS_PER_TOKEN);
+  if (!usedSummary && opts?.preserveOnFailure) return { messages, did: false, summary: existingSummary, before, after: before };
   let out;
   if (usedSummary) {
     out = applySummary(summary, plan.keep, plan.head, plan.leadUser);
