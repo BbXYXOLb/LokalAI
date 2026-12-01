@@ -195,6 +195,16 @@ function createAgent(opts = {}) {
       return r;
     };
 
+    const pendingUpdates = new Set();
+    function receiveUpdates() {
+      const updates = opts.takeUpdates?.().filter(({ task_id }) => !pendingUpdates.has(task_id));
+      if (!updates?.length) return false;
+      for (const { task_id } of updates) pendingUpdates.add(task_id);
+      messages.push({ role: 'user', content: 'Служебное уведомление LokalAI о фоновых задачах. Используй delegate.result, если нужен результат. ' +
+        JSON.stringify(updates) });
+      return true;
+    }
+
     try {
     while (true) {
       if (signal && signal.aborted) return finish(null, 'aborted');
@@ -202,6 +212,7 @@ function createAgent(opts = {}) {
       // Автоматическое сжатие контекста ВНУТРИ цикла (ARCHITECTURE.md §4):
       // история растёт с каждым tool-результатом; при превышении бюджета
       // старые сообщения суммаризируются основной моделью.
+      receiveUpdates();
       const schemas = tools.openai();
       const schemaTokens = generation ? compress.estimateTokens([{ content: JSON.stringify(schemas) }]) : 0;
       const threshold = Math.max(1, (compressionCfg?.budgetTokens || 0) - schemaTokens);
@@ -285,6 +296,10 @@ function createAgent(opts = {}) {
       }
       // Отмена пользователем во время LLM-вызова — корректное завершение, не 'done'.
       if (res.aborted) return finish(res.content || '', 'aborted');
+      if (pendingUpdates.size && opts.ackUpdates) {
+        opts.ackUpdates(pendingUpdates);
+        pendingUpdates.clear();
+      }
       if (res.content) lastContent = res.content;
       const toolCalls = Array.isArray(res.toolCalls) ? res.toolCalls : null;
 
@@ -292,6 +307,10 @@ function createAgent(opts = {}) {
         if (generation && res.finishReason === 'length') {
           if (res.content) messages.push({ role: 'assistant', content: res.content });
           return finish(res.content, 'output-limit');
+        }
+        if (llmCalls < maxAgentSteps && receiveUpdates()) {
+          opts.onUpdateIteration?.();
+          continue;
         }
         return finish(res.content || '', 'done');
       }

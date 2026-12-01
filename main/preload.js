@@ -15,6 +15,10 @@ const INVOKE_CHANNELS = [
   'browser:save',
   'models:settings',
   'models:save',
+  'models:state',
+  'models:test',
+  'models:abort-test',
+  'models:cancel',
   'workspace:projects',
   'workspace:tools',
   'workspace:automation',
@@ -56,7 +60,7 @@ const INVOKE_CHANNELS = [
   'telegram:autostart',
 ];
 const SEND_CHANNELS = ['chat:abort'];
-const ON_CHANNELS = ['engine:pull-progress', 'monitor:tick', 'chat:delta', 'chat:reasoning', 'chat:step', 'workspace:event', 'workspace:metrics', 'workspace:draft'];
+const ON_CHANNELS = ['engine:pull-progress', 'monitor:tick', 'chat:delta', 'chat:reasoning', 'chat:step', 'workspace:event', 'workspace:metrics', 'workspace:draft', 'workspace:delegation', 'models:changed'];
 
 contextBridge.exposeInMainWorld('api', {
   invoke(ch, payload) {

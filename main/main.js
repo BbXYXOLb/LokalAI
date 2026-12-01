@@ -12,6 +12,7 @@ const llm = require('../core/llm');
 const generation = require('../core/generation');
 const { retrySampling, badToolBatch } = require('../core/generation-loop');
 const modelNetwork = require('../core/model-network');
+const { createDelegation, route } = require('../core/provider-delegation');
 const remoteControl = require('../core/remote-control');
 const { createRegistry } = require('../core/tools/registry');
 const monitor = require('../core/monitor');
@@ -34,8 +35,8 @@ function publish(channel, payload) {
 let currentSlotContext = null;
 const workspace = createWorkspace({
   emit: publish, getRegistry: () => toolRegistry, getWindow: () => win,
-  getContext: () => currentSlotContext, dialog, shell,
-  getExtraTool: () => modelNetwork.delegationTool(modelSettings),
+  getContext: () => currentSlotContext, dialog, shell, redactSecrets: (text) => delegation?.redact(text) ?? text,
+  getExtraTools: () => [modelNetwork.delegationTool(modelSettings), ...delegationTools('settings').tools].filter(Boolean),
 });
 
 const browserSettingsFile = path.join(config.ROOT, 'data', 'browser-settings.json');
@@ -61,6 +62,50 @@ function loadBrowserSettings() {
 const modelSettingsFile = path.join(config.ROOT, 'data', 'model-network.json');
 let modelSettings = modelNetwork.defaultSettings;
 let modelWorker;
+let delegation;
+let providerTest;
+const delegationTools = (scope, signal, count) =>
+  delegation?.turn(String(scope), signal, count) || { tools: [], count: () => 0 };
+const providerState = () => ({ providers: delegation?.providers() || [], tasks: delegation?.list() || [] });
+function delegationEvent(task) {
+  return {
+    id: task.task_id, kind: 'tool', name: 'Фоновая задача', provider: task.provider, at: task.finishedAt,
+    state: task.status === 'done' ? 'done' : task.status === 'failed' ? 'error' : 'stopped',
+    ms: task.durationMs, result: task.error || 'Ответ получен' + (task.tokens == null ? '' : ' · Токенов ' + task.tokens),
+  };
+}
+function delegationHistory(convId) {
+  if (!delegation || !convId || remoteConversation(convId)) return [];
+  return delegation.list(String(convId)).filter((task) => task.finishedAt != null).reverse().map(delegationEvent);
+}
+
+
+async function confirmProvider({ provider, model, text, signal }) {
+  if (!win || win.isDestroyed() || !win.isVisible() || signal?.aborted) return false;
+  const result = await dialog.showMessageBox(win, {
+    type: 'warning', title: 'Передача данных внешней модели',
+    message: 'Отправить этот текст провайдеру ' + provider + ' (' + model + ')?',
+    detail: text,
+    buttons: ['Отклонить', 'Отправить один раз'], defaultId: 0, cancelId: 0, noLink: true, signal,
+  });
+  return result.response === 1 && !signal?.aborted;
+}
+
+function initDelegation() {
+  try {
+    fs.mkdirSync(path.dirname(modelSettingsFile), { recursive: true });
+    delegation = createDelegation({
+      file: path.join(path.dirname(modelSettingsFile), 'provider-tasks.sqlite'),
+      settings: () => modelSettings, authorize: confirmProvider,
+      changed(update) {
+        publish('models:changed');
+        if (update) publish('workspace:delegation', { convId: Number(update.scope), entry: delegationEvent(update.task) });
+      },
+    });
+  } catch (error) {
+    console.error('[lokalai] provider tasks:', error.code || error.name);
+  }
+}
 let modelWorkerStatus = 'Выключен';
 
 function closeModelWorker() {
@@ -227,7 +272,7 @@ function isResumableReason(reason) {
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
 // задачи + стриминг финального ответа. Возвращает объект результата
 // (та же форма, что и chat:send для агентного пути).
-async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = primaryProvider(remoteSafe), controller = new AbortController(), activity = workspace.turn(convId), profile }) {
+async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = primaryProvider(remoteSafe), controller = new AbortController(), activity = workspace.turn(convId), profile, delegationCount = 0, modelLabel = provider?.model || config.getConfig().engine.modelId }) {
   currentAbort = controller;
   const t0 = Date.now();
   try {
@@ -235,9 +280,13 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     let compression = { did: false, before: 0, after: 0 };
     const gen = generation.resolve(cfg, profile, provider ? null : currentSlotContext, remoteSafe);
     activity.setLimit(gen.steps);
-    const delegate = remoteSafe ? null : modelNetwork.delegationTool(modelSettings, controller.signal);
-    const registry = remoteSafe ? safeTools() : delegate
-      ? createRegistry().addMany([...toolRegistry.list(), delegate]) : toolRegistry;
+    const delegated = !remoteSafe && !provider ? delegationTools(convId, controller.signal, delegationCount) : { tools: [], count: () => 0 };
+    const legacySettings = delegated.sendWorker && modelSettings.autoDelegate ? modelSettings :
+      { ...modelSettings, workers: modelSettings.workers.filter((worker) => !worker.provider) };
+    const delegate = remoteSafe ? null : modelNetwork.delegationTool(legacySettings, controller.signal, delegated.sendWorker);
+    const extra = [delegate, ...delegated.tools].filter(Boolean);
+    const registry = remoteSafe ? safeTools() : extra.length
+      ? createRegistry().addMany([...toolRegistry.list(), ...extra]) : toolRegistry;
     const intermediateReplies = [];
     let finalReply = {};
     function callAgentModel(messages, opts) {
@@ -247,7 +296,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         const flush = () => {
           clearTimeout(timer);
           timer = null;
-          if (Object.keys(draft).length) publish('workspace:draft', { convId, ...draft });
+          if (Object.keys(draft).length) publish('workspace:draft', { convId, model: modelLabel, ...draft });
           draft = {};
         };
         finalReply = {};
@@ -290,6 +339,13 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     const ag = agentMod.createAgent({
       llm: { chatComplete: callAgentModel },
       tools: activity.tools(registry, controller.signal),
+      takeUpdates: delegated.takeUpdates,
+      ackUpdates: delegated.ackUpdates,
+      onUpdateIteration: () => {
+        if (finalReply.content || finalReply.reasoning) intermediateReplies.push(finalReply);
+        finalReply = {};
+        publish('workspace:draft', { convId, stepComplete: true, model: modelLabel });
+      },
       autoRaiseBrowserLimit: false,
       redactErrors: remoteSafe,
       safety: cfg.safety || {},
@@ -302,7 +358,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         summarizer: makeSummarizer(controller.signal, activity, provider, gen),
       } : null,
       onCheckpoint: gen.checkpoints && convId ? (messages) => {
-        saveAgentResume(convId, { prompt, remoteSafe, profile, history: messages, reason: 'checkpoint', limit: gen.steps, at: Date.now() });
+        saveAgentResume(convId, { prompt, remoteSafe, profile, history: messages, providerRequests: delegated.count(), reason: 'checkpoint', limit: gen.steps, at: Date.now() });
       } : undefined,
       onCompressed: (s) => {
         if (store && convId && s) {
@@ -317,7 +373,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         activity.legacyStep(s);
         publish('chat:step', {
           ...s,
-          args: s.args == null ? undefined : redactValue(s.args).data,
+          args: s.args == null || s.name?.startsWith('delegate.') ? undefined : redactValue(s.args).data,
           result: s.result == null ? undefined : redactValue(s.result).data,
           error: s.error == null ? undefined : inspect(s.error).text,
           guard: s.guard ? { ok: s.guard.ok, reason: s.guard.reason } : undefined,
@@ -334,8 +390,8 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       compression.after = r.compression.after;
     }
     const resumable = gen.checkpoints && (isResumableReason(r.reason) || (r.reason === 'llm-error' && !!loadAgentResume(convId, remoteSafe)));
-    if (resumable && Array.isArray(r.history) && r.history.length && gen.checkpoints) {
-      saveAgentResume(convId, { prompt, remoteSafe, profile, history: r.history, reason: r.reason, limit: r.limit, at: Date.now() });
+    if (resumable && Array.isArray(r.history) && r.history.length) {
+      saveAgentResume(convId, { prompt, remoteSafe, profile, history: r.history, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
     } else if (r.reason === 'done') {
       deleteAgentResume(convId);
     }
@@ -365,11 +421,11 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         content: finalContent,
         reasoning: finalReasoning,
         usage: r.usage && (r.usage.prompt_tokens != null || r.usage.total_tokens != null) ? r.usage : null,
-        meta: { kind: 'agent', timing: { ms: Date.now() - t0 }, aborted: r.reason === 'aborted', agent: agentInfo, workspace: work, intermediateReplies },
+        meta: { kind: 'agent', timing: { ms: Date.now() - t0 }, aborted: r.reason === 'aborted', agent: agentInfo, workspace: work, intermediateReplies, model: modelLabel },
       });
       store.touchConversation(convId);
     }
-    if (finalContent) publish('chat:delta', { delta: finalContent, content: finalContent });
+    if (finalContent) publish('chat:delta', { delta: finalContent, content: finalContent, model: modelLabel });
     let result;
     if (r.reason === 'aborted' || controller.signal.aborted) {
       result = {
@@ -421,7 +477,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       };
     }
     lastChatResult = result; // --agent-verify читает результат на main-стороне
-    return { ...result, reasoning: finalReasoning, workspace: work, retries: r.retries,
+    return { ...result, reasoning: finalReasoning, workspace: work, model: modelLabel, retries: r.retries,
       loopStops: r.loopStops, loopChannel: r.loopChannel,
       stopReason: r.reason === 'generation-loop' ? 'repetition' : null,
       offerDelegation: !remoteSafe && r.reason === 'generation-loop' && r.loopStops > 1 };
@@ -504,6 +560,8 @@ function makeSolidPng(size, rgba) {
 
 function emergencyStop() {
   currentAbort?.abort();
+  providerTest?.abort();
+  delegation?.cancelAll();
   if (remoteHost) {
     closeRemoteHost();
     remoteHostStatus = 'Хост остановлен. Чтобы запустить его снова, сохраните режим хоста.';
@@ -649,11 +707,32 @@ function registerIpc() {
   });
   ipcMain.handle('models:settings', (evt) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
-    return { ok: true, settings: modelSettings, status: modelWorkerStatus };
+    return { ok: true, settings: modelSettings, status: modelWorkerStatus, ...providerState() };
+  });
+  ipcMain.handle('models:state', (evt) => fromMainFrame(evt) ? providerState() : {});
+  ipcMain.handle('models:cancel', (evt, id) => ({ ok: !!(fromMainFrame(evt) && typeof id === 'string' && delegation?.cancel(id)) }));
+  ipcMain.handle('models:abort-test', (evt) => { if (fromMainFrame(evt)) providerTest?.abort(); });
+  ipcMain.handle('models:test', async (evt, input) => {
+    if (!fromMainFrame(evt) || !delegation || providerTest || currentAbort) {
+      return { ok: false, error: 'Проверка сейчас недоступна' };
+    }
+    const controller = new AbortController();
+    providerTest = controller;
+    try {
+      const check = input?.text === undefined;
+      const result = await delegation.direct(input?.provider, check ? 'Ответь одним словом: OK.' : input.text, {
+        signal: controller.signal, check,
+      });
+      return { ok: true, ...result };
+    } catch (error) {
+      return { ok: false, error: controller.signal.aborted ? 'Запрос отменён' : error.message };
+    } finally {
+      providerTest = null;
+    }
   });
   ipcMain.handle('models:save', (evt, input) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
-    if (currentAbort) return { ok: false, error: 'Дождитесь завершения текущего запроса' };
+    if (currentAbort || providerTest) return { ok: false, error: 'Дождитесь завершения текущего запроса' };
     let saved;
     try {
       saved = modelNetwork.validateSettings(input);
@@ -666,12 +745,17 @@ function registerIpc() {
       fs.renameSync(modelSettingsFile + '.tmp', modelSettingsFile);
       const workerChanged = JSON.stringify([modelSettings.listener, modelSettings.primary, modelSettings.providers]) !==
         JSON.stringify([saved.listener, saved.primary, saved.providers]);
+      if (JSON.stringify(modelSettings.providers) !== JSON.stringify(saved.providers)) {
+        delegation?.cancelAll();
+        delegation?.clearStats();
+      }
       modelSettings = saved;
+      delegation?.pump();
       if (workerChanged) {
         closeModelWorker();
         modelWorkerStatus = saved.listener ? 'Перезапустите LokalAI для запуска LAN-исполнителя' : 'Выключен';
       }
-      return { ok: true, settings: saved, status: modelWorkerStatus };
+      return { ok: true, settings: saved, status: modelWorkerStatus, ...providerState() };
     } catch {
       return { ok: false, error: 'Не удалось сохранить настройки' };
     }
@@ -695,6 +779,7 @@ function registerIpc() {
       remoteReadOnly: false,
       remoteChatUrl: remoteSettings.mode === 'client' ? remoteSettings.url : '',
       history,
+      delegationEvents: delegationHistory(currentConvId),
     };
   });
 
@@ -769,11 +854,12 @@ function registerIpc() {
     }
   });
 
-  const chatSendHandler = async (evt, payload, controller, convId, remoteSafe) => {
+  const chatSendHandler = async (payload, controller, convId, remoteSafe, routed) => {
     const activity = workspace.turn(convId);
     try {
-      const lan = useRemoteChat(remoteSafe);
-      const provider = lan ? remoteControl.clientProvider(remoteSettings) : primaryProvider(remoteSafe);
+      const lan = !routed && useRemoteChat(remoteSafe);
+      const external = routed && routed.id !== 'local';
+      const provider = lan ? remoteControl.clientProvider(remoteSettings) : routed ? undefined : primaryProvider(remoteSafe);
       let reqMsgs = lan ? remoteControl.textMessages(payload.messages) : payload.messages || [];
       // 1) Сохраняем сообщение пользователя в историю (SQLite).
       let userText = '';
@@ -794,12 +880,47 @@ function registerIpc() {
         store.addMessage(convId, { role: 'user', content: userText, meta: attachments.length ? { attachments } : undefined });
         autoTitleConversation(convId, userText);
       }
+      if (external) {
+        if (!delegation) throw new Error('Внешние провайдеры недоступны');
+        const started = Date.now();
+        const event = activity.event('tool', { name: 'delegate.direct', provider: routed.id, state: 'running' });
+        const model = modelSettings.providers.find(({ id }) => id === routed.id)?.model;
+        const label = model ? routed.id + ' · ' + model : routed.id;
+        let answer;
+        try {
+          answer = await delegation.direct(routed.id, routed.text, {
+            signal: controller.signal, stream: true,
+            onDelta: (delta, content) => publish('chat:delta', { delta, content, model: label }),
+            onReasoningDelta: (delta, content) => publish('chat:reasoning', { delta, content, model: label }),
+          });
+          activity.event('tool', { id: event.seq, name: 'delegate.direct', provider: routed.id, state: 'done', ms: answer.timing.ms,
+            result: 'Ответ получен' });
+        } catch (error) {
+          activity.event('tool', { id: event.seq, name: 'delegate.direct', provider: routed.id, state: controller.signal.aborted ? 'stopped' : 'error',
+            ms: Date.now() - started, result: error.message });
+          return { ok: false, error: error.message, aborted: controller.signal.aborted, convId, workspace: activity.snapshot() };
+        }
+        const work = activity.snapshot();
+        if (store && convId) {
+          store.addMessage(convId, { role: 'assistant', content: answer.content, reasoning: answer.reasoning, usage: answer.usage,
+            meta: { kind: 'answer', model: label, timing: answer.timing, workspace: work } });
+          store.touchConversation(convId);
+        }
+        return { ok: true, ...answer, model: label, convId, workspace: work };
+      }
+      if (routed) {
+        const last = reqMsgs.findLastIndex((message) => message?.role === 'user');
+        reqMsgs = reqMsgs.map((message, index) => index === last ? { ...message, content: routed.text } : message);
+        userText = routed.text;
+      }
       // Новый вопрос = новая задача: старое состояние для «Продолжить» не актуально.
       if (store && convId && userText) deleteAgentResume(convId);
       const cfg = config.getConfig();
       const profile = payload.profile;
       const gen = generation.resolve(cfg, profile, provider ? null : currentSlotContext, remoteSafe);
       const agentEnabled = !!(!lan && toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText);
+
+      const modelLabel = provider?.model || cfg.engine.modelId;
       // 2) Сжатие контекста до запроса (ARCHITECTURE.md §4).
       //    Ошибка сжатия не должна ломать чат — откат на полный список.
       let msgs = reqMsgs;
@@ -838,7 +959,7 @@ function registerIpc() {
         }
         const prompt = splitAt < msgs.length ? String((msgs[splitAt] && msgs[splitAt].content) || userText) : userText;
         const history = msgs.slice(0, splitAt);
-        const r = await runAgentTurn({ convId, prompt, history, remoteSafe, provider, controller, activity, profile });
+        const r = await runAgentTurn({ convId, prompt, history, remoteSafe, provider, controller, activity, profile, modelLabel });
         // Слияние: сжатие контекста ДО запроса (шаг 2) + сжатие внутри цикла.
         if (r && compression.did) {
           if (!r.compression) r.compression = { did: true, before: 0, after: 0 };
@@ -860,7 +981,7 @@ function registerIpc() {
       }
       function batch(channel, delta, content) {
         const previous = pending.get(channel);
-        pending.set(channel, { delta: (previous?.delta || '') + delta, content });
+        pending.set(channel, { delta: (previous?.delta || '') + delta, content, model: modelLabel });
         if (!timer) timer = setTimeout(flush, 50);
       }
       let result;
@@ -895,7 +1016,7 @@ function registerIpc() {
           content: result.content,
           reasoning: result.reasoning || null,
           usage: result.usage || null,
-          meta: { kind: 'answer', timing: result.timing || null, aborted: !!result.aborted, workspace: work },
+          meta: { kind: 'answer', model: modelLabel, timing: result.timing || null, aborted: !!result.aborted, workspace: work },
         });
         store.touchConversation(convId);
       }
@@ -908,6 +1029,7 @@ function registerIpc() {
         reasoning: result.reasoning,
         usage: result.usage,
         timing: result.timing,
+        model: modelLabel,
         convId,
         compression,
         aborted: !!result.aborted,
@@ -927,6 +1049,7 @@ function registerIpc() {
   };
 
   ipcMain.handle('chat:send', async (evt, payload) => {
+    if (!fromMainFrame(evt)) return { ok: false, error: 'Недоступно' };
     if (browserChanging || remoteChanging) return { ok: false, error: 'Дождитесь применения настроек' };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется' };
     const controller = new AbortController();
@@ -934,8 +1057,14 @@ function registerIpc() {
     currentAbort = controller;
     try {
       const remoteSafe = remoteConversation(convId);
-      const handle = () => chatSendHandler(evt, payload, controller, convId, remoteSafe);
-      const r = useRemoteChat(remoteSafe) ? await handle() : await telegramGate.gate(handle, { signal: controller.signal });
+      const last = Array.isArray(payload?.messages) ? payload.messages.findLast((message) => message?.role === 'user') : null;
+      const routed = !remoteSafe && typeof last?.content === 'string' ? route(last.content) : null;
+      if (routed && !routed.text.trim()) return { ok: false, error: 'Введите текст после @' + routed.id };
+      if (routed && routed.id !== 'local' && (providerTest || payload.attachments?.length)) {
+        return { ok: false, error: providerTest ? 'Дождитесь проверки провайдера' : 'Прямой запрос поддерживает только текст' };
+      }
+      const handle = () => chatSendHandler(payload, controller, convId, remoteSafe, routed);
+      const r = (routed ? routed.id !== 'local' : useRemoteChat(remoteSafe)) ? await handle() : await telegramGate.gate(handle, { signal: controller.signal });
       lastChatResult = r; // Phase 4: --agent-verify читает результат на main-стороне
       return r;
     } catch (e) {
@@ -960,7 +1089,8 @@ function registerIpc() {
     currentConvId = id;
     if (loopGuard) loopGuard.reset();
     const remote = !!remoteConversation(id);
-    return { current: id, messages: safeHistory(store.listMessages(id)), remote, resumable: !!loadAgentResume(id, remote) };
+    return { current: id, messages: safeHistory(store.listMessages(id)), remote, resumable: !!loadAgentResume(id, remote),
+      delegationEvents: delegationHistory(id) };
   });
   ipcMain.handle('conversations:new', () => {
     if (!store) return { current: currentConvId, items: [] };
@@ -1039,7 +1169,7 @@ function registerIpc() {
           'Продолжи выполнение задания с места остановки (причина: ' +
           (state.reason || 'max-steps') +
           '). Не повторяй уже выполненные шаги; доделай задание и дай краткий итог.';
-        return runAgentTurn({ convId, prompt, history: state.history, remoteSafe, controller, profile: state.profile });
+        return runAgentTurn({ convId, prompt, history: state.history, remoteSafe, controller, profile: state.profile, delegationCount: state.providerRequests || 0 });
       }, { signal: controller.signal });
       lastChatResult = r;
       return r;
@@ -2037,6 +2167,7 @@ if (!gotLock) {
   app.whenReady().then(async () => {
     browserSettings = loadBrowserSettings();
     await initModelNetwork();
+    initDelegation();
     await initRemoteControl();
     registerIpc();
     initDb();
@@ -2075,6 +2206,8 @@ if (!gotLock) {
 }
 
 app.on('will-quit', () => {
+  providerTest?.abort();
+  delegation?.stop();
   closeRemoteHost();
   closeModelWorker();
   if (store) {

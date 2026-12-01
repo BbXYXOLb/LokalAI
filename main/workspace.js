@@ -12,6 +12,8 @@ const net = require('../core/net');
 // read-only инструменты авто-одобряются (mode «allow»), если пользователь не
 // выбрал для них другой режим вручную (data/workspace-tool-policy.json).
 const READ_ONLY = new Set(['fs.read', 'fs.list', 'project.list', 'web.search', 'web.read', 'weather', 'document.read', 'document.ocr']);
+const DEFAULT_ALLOW = new Set([...READ_ONLY, 'delegate.list', 'delegate.list_tasks', 'delegate.status', 'delegate.result',
+  'delegate.cancel', 'delegate.ask', 'delegate.review', 'delegate.submit']);
 const AUTOMATION_KEY = '$automatic';
 const PRIVATE = /(?:token|secret|password|passwd|authorization|cookie|credential|api.?key|private.?key)/i;
 const MAX_IMAGE = 1024 * 1024;
@@ -112,7 +114,7 @@ function attachmentPreviews(value) {
   });
 }
 
-function createWorkspace({ emit, getRegistry, getExtraTool = () => null, getWindow, getContext = () => null, dialog, shell }) {
+function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindow, getContext = () => null, redactSecrets = (text) => text, dialog, shell }) {
   const policyPath = path.join(config.ROOT, 'data', 'workspace-tool-policy.json');
   let policy;
   let writes = Promise.resolve();
@@ -123,7 +125,7 @@ function createWorkspace({ emit, getRegistry, getExtraTool = () => null, getWind
   function individualMode(saved, name) {
     const selected = saved[name];
     if (selected === 'deny' || selected === 'confirm' || selected === 'allow') return selected;
-    return READ_ONLY.has(name) ? 'allow' : 'confirm';
+    return DEFAULT_ALLOW.has(name) ? 'allow' : 'confirm';
   }
   async function mode(name) {
     const saved = await readPolicy();
@@ -131,9 +133,8 @@ function createWorkspace({ emit, getRegistry, getExtraTool = () => null, getWind
     return selected === 'confirm' && saved[AUTOMATION_KEY] === true ? 'allow' : selected;
   }
   function setPolicy(name, selected) {
-    const extraTool = getExtraTool();
     if (typeof name !== 'string' || name === AUTOMATION_KEY ||
-        (!getRegistry()?.get(name) && extraTool?.name !== name) ||
+        (!getRegistry()?.get(name) && !getExtraTools().some((tool) => tool.name === name)) ||
         !['deny', 'confirm', 'allow'].includes(selected)) return { ok: false, error: 'Недопустимое разрешение' };
     return savePolicy(name, selected);
   }
@@ -243,9 +244,11 @@ function createWorkspace({ emit, getRegistry, getExtraTool = () => null, getWind
         async call(name, args) {
           const tool = registry.get(name);
           const description = redactText(tool?.description).slice(0, 1200);
-          const argsPreview = inspect(args);
+          const delegation = name.startsWith('delegate.');
+          const argsPreview = inspect(delegation ? { provider: args?.provider, worker: args?.worker, task_id: args?.task_id } : args);
           const id = seq + 1;
-          event('tool', { id, state: 'running', name, description, args: argsPreview.text, step: calls, limit });
+          const provider = name.startsWith('delegate.') && typeof args?.provider === 'string' ? redactText(args.provider) : undefined;
+          event('tool', { id, state: 'running', name, provider, description, args: redactSecrets(argsPreview.text), step: calls, limit });
           const start = performance.now();
           const selected = await mode(name);
           let response;
@@ -290,7 +293,7 @@ function createWorkspace({ emit, getRegistry, getExtraTool = () => null, getWind
             image = await previewScreenshot(response.result?.path);
             if (image) previews++;
           }
-          event('tool', { id, state, name, step: calls, limit, ms, result: inspect(response.ok ? response.result : response.error).text, image });
+          event('tool', { id, state, name, provider: provider || response.result?.provider, step: calls, limit, ms, result: redactSecrets(inspect(response.ok ? response.result : response.error).text), image });
           return response;
         },
       };
@@ -318,8 +321,7 @@ function createWorkspace({ emit, getRegistry, getExtraTool = () => null, getWind
     handle('tools', async () => {
       const saved = await readPolicy();
       const tools = getRegistry()?.list() || [];
-      const extraTool = getExtraTool();
-      if (extraTool) tools.push(extraTool);
+      tools.push(...getExtraTools());
       return tools.map((item) => ({
         name: item.name, description: redactText(item.description), mode: individualMode(saved, item.name),
         parallel: item.parallel === true,

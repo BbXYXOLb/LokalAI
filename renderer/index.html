@@ -128,11 +128,34 @@
           <form id="model-settings" class="card settings-card">
             <h2>Главная модель и исполнители</h2>
             <p class="muted">Укажите провайдеров и LAN-исполнителей в JSON. Для ключей указывайте имена переменных окружения. Если главная модель внешняя, ей передаётся история настольного чата.</p>
+            <label><input type="checkbox" id="model-auto-delegate"> Разрешить агенту предлагать делегирование</label>
+            <label for="model-request-limit">Внешних запросов на задачу</label>
+            <input type="number" id="model-request-limit" min="1" max="20" required>
+            <label for="model-concurrency">Одновременных фоновых запросов</label>
+            <input type="number" id="model-concurrency" min="1" max="8" required>
             <label for="model-settings-json">Настройки моделей (JSON)</label>
             <textarea id="model-settings-json" rows="16" spellcheck="false" required></textarea>
             <div class="button-row"><button type="submit">Сохранить</button><button type="button" id="model-example">Пример DeepSeek</button></div>
             <p id="model-settings-status" role="status"></p>
           </form>
+          <article class="card settings-card">
+            <h2>Внешние провайдеры</h2>
+            <div id="provider-stats"></div>
+            <label for="provider-test-id">Провайдер для проверки</label>
+            <select id="provider-test-id"></select>
+            <label for="provider-test-text">Тестовый запрос</label>
+            <textarea id="provider-test-text" rows="3" maxlength="8000"></textarea>
+            <div class="button-row">
+              <button type="button" id="provider-check">Проверить подключение</button>
+              <button type="button" id="provider-test">Отправить тестовый запрос</button>
+              <button type="button" id="provider-test-abort" hidden>Отменить запрос</button>
+            </div>
+            <p id="provider-test-result" role="status"></p>
+          </article>
+          <article class="card settings-card">
+            <h2>Фоновые задачи</h2>
+            <div id="provider-tasks"></div>
+          </article>
         </div>
       </section>
       <section id="page-logs" class="page collection-page" hidden>

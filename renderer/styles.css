@@ -191,3 +191,8 @@ dialog .button-row { justify-content: flex-end; margin: 10px 0 0; }
 .generation-grid input[type="checkbox"] { justify-self: start; }
 #generation-fields { margin-top: 12px; }
 #generation-chat-profile { max-width: 13rem; }
+
+.provider-entry + .provider-entry { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+.provider-entry code { overflow-wrap: anywhere; margin-right: 12px; }
+#provider-test-text { display: block; width: 100%; margin-bottom: 8px; }
+#provider-test-result { white-space: pre-wrap; overflow-wrap: anywhere; }

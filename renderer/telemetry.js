@@ -149,7 +149,7 @@ window.WorkspaceTelemetry = (() => {
     }
 
     function eventTitle(item) {
-      if (item.kind === 'tool') return item.name || 'Инструмент';
+      if (item.kind === 'tool') return [item.name || 'Инструмент', item.provider].filter(Boolean).join(' · ');
       if (item.kind === 'model') return item.summary ? 'Суммаризация' : 'Запрос к модели' + (item.step ? ' №' + item.step : '');
       if (item.kind === 'compression') return 'Сжатие контекста';
       if (item.kind === 'retry') return 'Повтор запроса' + (number(item.attempt) ? ' ' + item.attempt : '');
@@ -286,7 +286,7 @@ window.WorkspaceTelemetry = (() => {
         }
         schedule();
       },
-      load(messages) {
+      load(messages, delegationEvents = []) {
         journal = [];
         journalIndex = new Map();
         selectedRows = new Map();
@@ -316,6 +316,7 @@ window.WorkspaceTelemetry = (() => {
             }
           }
         });
+        for (const entry of delegationEvents) ingest(entry, 'delegation', false);
         schedule();
       },
       begin() {
@@ -331,6 +332,10 @@ window.WorkspaceTelemetry = (() => {
       },
       ingest(entry) {
         ingest(entry, 'live-' + prefix, true);
+        schedule();
+      },
+      delegation(entry) {
+        ingest(entry, 'delegation', false);
         schedule();
       },
       metrics(id, sample) {
