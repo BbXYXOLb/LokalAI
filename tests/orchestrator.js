@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
+const { report } = require('../core/orchestrator-diagnostics');
 const { createStore } = require('../core/db');
 const { createOrchestrator, settings, shouldPlan, validatePlan, relative } = require('../core/orchestrator');
 const config = require('../core/config');
@@ -170,8 +171,14 @@ test('LectureNotes на макете: локальный резервный пл
   const executed = [];
   const goal = 'Заверши разработку приложения для создания конспектов лекций';
   const constraints = 'Личные данные остаются локально.';
+  const reports = [];
   const service = createProjectOrchestration({
     store, context: () => 16384, tools: (_, registry) => registry,
+    failure(error, stage, run) {
+      const diagnostic = report(error, stage, { convId: run.convId, taskId: run.id });
+      reports.push(diagnostic);
+      return diagnostic;
+    },
     providers: () => ({ role: 'coordinator', autoDelegate: true, maxProviderRequests: 1, providers: [{ id: 'deepseek' }] }),
     model: {
       async external() { externalAttempts++; throw new Error('HTTP 503'); },
@@ -219,11 +226,14 @@ test('LectureNotes на макете: локальный резервный пл
     assert.equal(run.plannerUsed, 'local');
     assert.equal(planAttempts, 2);
     assert.equal(externalAttempts, 1);
+    assert.ok(reports.some(({ phase, httpStatus }) => phase === 'external-planner' && httpStatus === 503));
+    assert.ok(reports.some(({ phase, httpStatus }) => phase === 'local-planner' && httpStatus === 500));
     const all = await service.resume(convId);
     assert.equal(all.status, 'done');
     assert.deepEqual(executed, ids);
     assert.equal(all.tasks.find(({ id }) => id === 'ocr').attempts, 2);
     assert.equal(all.tasks.find(({ id }) => id === 'ffmpeg').attempts, 2);
+    assert.ok(reports.some(({ phase }) => phase === 'stage-verification'));
     assert.ok(all.tasks.find(({ id }) => id === 'tests').result.checks.some(({ type }) => type === 'test'));
     assert.equal(fs.existsSync(path.join(dir, 'escape.txt')), false);
     await service.resume(convId);

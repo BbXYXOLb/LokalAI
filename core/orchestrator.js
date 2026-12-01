@@ -184,7 +184,7 @@ function taskInput(run, task) {
   };
 }
 
-function createOrchestrator({ store, plan, execute, verify, baseline, revalidate, changed = () => {} }) {
+function createOrchestrator({ store, plan, execute, verify, baseline, revalidate, failure = (error) => ({ message: String(error.message) }), changed = () => {} }) {
   const active = new Map();
   const save = (run) => { store.saveOrchestration(run); changed(run.convId); };
 
@@ -205,17 +205,23 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     return run;
   }
 
-  async function start({ convId, goal, constraints = '', config, providers, signal, workspaceId, root }) {
+  async function start({ convId, taskId, workspaceId, submissionId, goal, constraints = '', config, providers, signal, root }) {
     if (active.has(convId)) throw new Error('Проект уже выполняется');
     const previous = get(convId);
     if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
       throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
     }
-    const run = { id: randomUUID(), convId, goal: requiredText(goal, 12000, 'цель'),
-      constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project, workspaceId, root,
-      config, providers, status: 'planning', tasks: [], decisions: [], errors: [], providerRequests: 0 };
+    const run = { id: taskId || randomUUID(), convId, workspaceId, root, goal: requiredText(goal, 12000, 'цель'),
+      constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project,
+      config, providers, status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
+      providerRequests: submissionId && previous?.submissionId === submissionId ? previous.providerRequests : 0 };
     active.set(convId, new Map());
-    save(run);
+    try {
+      save(run);
+    } catch (error) {
+      active.delete(convId);
+      throw error;
+    }
     try {
       const response = await plan(run, signal, () => save(run));
       signal?.throwIfAborted();
@@ -225,7 +231,10 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       run.status = 'paused';
     } catch (error) {
       run.status = signal?.aborted ? 'paused' : 'error';
-      run.errors.push(String(error.message).slice(0, 400));
+      if (!signal?.aborted) {
+        run.diagnostic = failure(error, error?.phase || 'local-planner', run);
+        run.errors.push(run.diagnostic.message);
+      }
     } finally {
       active.delete(convId);
       save(run);
@@ -239,28 +248,33 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     task.attempts++;
     save(run);
     const cancelled = () => signal.aborted;
+    let phase = 'stage-start';
     try {
       task.baseline ??= await baseline(run, task);
       save(run);
+      phase = 'stage-execution';
       const response = await execute(run, task, taskInput(run, task), signal, () => save(run));
       if (cancelled()) return;
       task.tokens += response.tokens || 0;
       task.status = 'verifying';
       save(run);
+      phase = 'stage-verification';
       const result = await verify(run, task, response, signal);
       if (cancelled()) return;
       task.result = result;
       task.error = null;
+      delete task.diagnostic;
       task.status = 'done';
       task.completedAt = Date.now();
     } catch (error) {
-      const detail = error.checkpoint;
+      const detail = error?.checkpoint;
       if (detail) {
         if (detail.observations) task.checkpoint = detail.observations;
         if (detail.tokens) task.tokens += detail.tokens;
       }
       if (!cancelled()) {
-        task.error = String(error.message).slice(0, 400);
+        task.diagnostic = failure(error, phase, run);
+        task.error = task.diagnostic.message;
         run.errors.push({ task: task.id, error: task.error, at: Date.now() });
         if (run.errors.length > 100) run.errors.shift();
         task.status = error.code !== 'ACCESS_DENIED' && task.model === 'local' && task.attempts - (task.retryFrom || 0) < run.config.attempts ? 'pending' : 'blocked';
@@ -283,7 +297,8 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         try { await revalidate(run, task); }
         catch (error) {
           task.status = 'blocked';
-          task.error = 'Контрольная точка изменилась: ' + String(error.message).slice(0, 300);
+          task.diagnostic = failure(error, 'recovery', run);
+          task.error = task.diagnostic.message;
         }
       }
       for (const task of run.tasks.filter((item) => item.status === 'paused' && item.model === 'local' && item.baseline && item.checkpoint?.length &&
@@ -294,7 +309,10 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           task.status = 'done';
           task.completedAt = Date.now();
           task.error = null;
-        } catch { /* Пользователь решает, повторять ли прерванный этап. */ }
+        } catch (error) {
+          task.diagnostic = failure(error, 'stage-verification', run);
+          task.error = task.diagnostic.message;
+        }
       }
       run.status = 'running';
       save(run);

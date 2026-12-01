@@ -95,6 +95,8 @@ function displayHistory(data) {
   attachments = [];
   showAttachmentList();
   $('#input').value = '';
+  failedSubmission = null;
+  try { $('#input').value = localStorage.getItem(draftKey(conversation)) || ''; } catch { /* Optional draft storage. */ }
   const chatHistory = history.filter((m) => m.role === 'user' || m.role === 'assistant');
   rows = chatHistory.flatMap((m) => {
     const intermediate = m.role === 'assistant' && Array.isArray(m.meta?.intermediateReplies)
@@ -108,6 +110,8 @@ function displayHistory(data) {
   messages = chatHistory.filter((m) => m.content).map(({ role, content }) => ({ role, content }));
   chat.replace(rows);
   telemetry.load(history, data.delegationEvents);
+  for (const report of data.diagnostics || []) telemetry.diagnostic(report);
+  showDiagnostic(data.diagnostics?.at(-1));
   status(remote && remoteReadOnly ? 'Режим просмотра' : '');
   renderConversations();
   run(refreshProjectPermissions);
@@ -212,12 +216,57 @@ subscribe('monitor:tick', (snap) => {
   telemetry.host(snap);
 });
 
-async function send(continuation = false) {
+let currentDiagnostic;
+let failedSubmission;
+const draftKey = (id) => 'lokalai.failed-draft.' + (id ?? 'startup');
+
+function showDiagnostic(report, retry) {
+  currentDiagnostic = report || null;
+  $('#diagnostic-details').hidden = !report;
+  $('#diagnostic-retry').hidden = $('#diagnostic-agent').hidden = !retry;
+}
+
+async function rendererFailure(error) {
+  try {
+    const result = await invoke('diagnostics:record', { stack: String(error?.stack || '').slice(0, 8000) });
+    if (result?.diagnostic) return result.diagnostic;
+  } catch { /* The IPC bridge may itself be unavailable. */ }
+  return { component: 'Electron IPC', phase: 'ipc', at: Date.now(),
+    message: 'Не удалось получить ответ от приложения. Текст запроса сохранён в поле ввода.' };
+}
+
+subscribe('diagnostics:recorded', (report) => {
+  if (report.convId === conversation || (report.convId == null && conversation == null)) telemetry.diagnostic(report);
+});
+window.addEventListener('unhandledrejection', (event) => {
+  event.preventDefault();
+  void rendererFailure(event.reason).then((report) => { showDiagnostic(report); notify(report.message); });
+});
+
+$('#diagnostic-details').onclick = () => {
+  $('#diagnostic-report').textContent = JSON.stringify(currentDiagnostic, null, 2);
+  $('#diagnostic-status').textContent = '';
+  $('#diagnostic-dialog').showModal();
+};
+$('#diagnostic-copy').onclick = () => run(async () => {
+  await navigator.clipboard.writeText($('#diagnostic-report').textContent);
+  $('#diagnostic-status').textContent = 'Отчёт скопирован';
+});
+function retrySubmission(fallback) {
+  const request = failedSubmission;
+  if (!request || request.convId !== conversation) return;
+  $('#diagnostic-dialog').close();
+  void send(false, { request, fallback });
+}
+$('#diagnostic-retry').onclick = () => retrySubmission(false);
+$('#diagnostic-agent').onclick = () => retrySubmission(true);
+
+async function send(continuation = false, retry) {
   if (activeTurn || switching || readingFiles || (remote && remoteReadOnly)) return;
   const input = $('#input');
   const draft = input.value.trim();
   const files = attachments;
-  if (continuation ? !resumable : !draft && !files.length) return;
+  if (!retry && (continuation ? !resumable : !draft && !files.length)) return;
   const text = continuation ? '⟳ Продолжить выполнение' : [
     draft,
     ...files.map((file) => file.src ? 'Приложено изображение для просмотра: ' + file.name :
@@ -235,16 +284,42 @@ async function send(continuation = false) {
     attachments = [];
     showAttachmentList();
   }
-  appendMessage(row('user', text, { attachments: continuation ? [] : previews }));
-  messages.push({ role: 'user', content: text });
-  chat.jump(true);
+  if (!retry) {
+    appendMessage(row('user', text, { attachments: continuation ? [] : previews }));
+    messages.push({ role: 'user', content: text });
+    chat.jump(true);
+  }
+  showDiagnostic(null);
+  const request = retry?.request || { convId: conversation, draft, files, payload: {
+    messages: messages.slice(), profile: $('#generation-chat-profile').value, attachments: previews,
+    requestId: globalThis.crypto.randomUUID(),
+  } };
+  failedSubmission = null;
   let result;
   try {
     result = await (continuation ? invoke('agent:continue') : invoke('chat:send', {
-      messages, profile: $('#generation-chat-profile').value, attachments: previews,
+      ...request.payload, projectFallback: retry?.fallback === true,
     }));
-  } catch {
-    result = { ok: false };
+    if (!result || typeof result.ok !== 'boolean') throw new Error('Invalid IPC response');
+  } catch (error) {
+    const diagnostic = await rendererFailure(error);
+    result = { ok: false, error: diagnostic.message, diagnostic, canRetry: !continuation };
+  }
+  if (!result.ok && !result.aborted && !result.diagnostic && !result.resumable) {
+    result.diagnostic = await rendererFailure(new Error('Unreported request failure'));
+  }
+  if (!continuation && !result.ok && !result.aborted && (result.canRetry || !result.projectPlan)) {
+    failedSubmission = request;
+    input.value = request.draft;
+    attachments = request.files;
+    showAttachmentList();
+    try { localStorage.setItem(draftKey(conversation), request.draft); } catch { /* The text remains in the composer. */ }
+  } else if (!continuation) {
+    try { localStorage.removeItem(draftKey(conversation)); } catch { /* Optional draft storage. */ }
+  }
+  if (result.diagnostic) {
+    telemetry.diagnostic(result.diagnostic);
+    showDiagnostic(result.diagnostic, !!failedSubmission && !!result.canRetry);
   }
   if (!started.message && (result.content || result.reasoning)) {
     started.message = row('assistant', result.content, { reasoning: result.reasoning, model: result.model });
@@ -267,13 +342,13 @@ async function send(continuation = false) {
   const retryNote = result.retries ? ' · повторов: ' + result.retries : '';
   status(result.aborted ? 'Остановлено' : result.stopReason === 'repetition' ?
     'Зацикливание генерации' + (loopSource ? ': ' + loopSource : '') + ' · повторов: ' + (result.retries ?? 0) : result.stopReason === 'workspace-permission' ? (result.error || 'Доступ к рабочей директории отклонён') : result.stopReason === 'length' ? 'Достигнут лимит выходных токенов' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' + retryNote :
-    (result.projectPlanError || result.code === 'ACCESS_DENIED' || remoteChatUrl && !remote) && result.error ? result.error : 'Запрос завершился с ошибкой. Откройте хронологию для подробностей.');
+    result.error || result.diagnostic?.message || 'Запрос завершился с ошибкой.');
   if (result.projectFallback) notify('План не прошёл проверку. Выполнен переход к обычному агенту. Подробности в панели «План проекта».');
   if (result.offerDelegation) {
     notify('Модель снова зациклилась. В разделе «Модели» можно выбрать внешнюю главную модель и продолжить задачу.');
   }
   run(refreshConversations);
-  if (result.projectPlan && !result.projectFallback) show('project-plan');
+  if (result.projectPlan && result.ok && !result.projectFallback) show('project-plan');
 }
 
 function stop() {
@@ -606,6 +681,9 @@ let shownPlan;
 let planRefreshPending = false;
 function showProjectSettings(result) {
   const form = $('#orchestration-settings');
+  const bound = $('#orchestration-workspace');
+  bound.hidden = !result.workspace;
+  bound.textContent = result.workspace ? 'Рабочая директория чата · ' + result.workspace : '';
   form.elements.project.replaceChildren(new Option('Выберите проект', ''), ...(result.projects || []).map((id) => new Option(id, id)));
   form.elements.planner.replaceChildren(new Option('Локальная модель', 'local'), ...(result.providers || []).map((id) => new Option(id, id)));
   for (const [field, value] of Object.entries(result.settings)) {
@@ -837,7 +915,10 @@ const loaders = {
     renderList('#logs-list', items.map((entry) => tableRow(entry.source, new Date(entry.at).toLocaleString('ru'))), 'Недавних ошибок нет.');
   },
   async settings() {
-    const [result, remoteResult] = await Promise.all([invoke('browser:settings'), invoke('remote:settings')]);
+    const [result, remoteResult, logging] = await Promise.all([
+      invoke('browser:settings'), invoke('remote:settings'), invoke('diagnostics:settings'),
+    ]);
+    if (logging?.ok) $('#diagnostic-verbose').checked = logging.verbose === true;
     if (remoteResult.ok) showRemoteSettings(remoteResult);
     await loadOllamaModels();
     if (!result.ok) throw new Error();
@@ -859,8 +940,20 @@ const loaders = {
 };
 
 function run(callback) {
-  return Promise.resolve().then(callback).catch(() => notify('Не удалось выполнить действие'));
+  return Promise.resolve().then(callback).catch(async (error) => {
+    const report = await rendererFailure(error);
+    showDiagnostic(report);
+    notify(report.message);
+  });
 }
+
+async function diagnosticSetting(input) {
+  const result = await invoke('diagnostics:settings', input);
+  $('#diagnostic-settings-status').textContent = result.error || '';
+  if (result.ok) $('#diagnostic-verbose').checked = result.verbose;
+}
+$('#diagnostic-verbose').onchange = (event) => run(() => diagnosticSetting({ verbose: event.target.checked }));
+$('#diagnostic-open').onclick = () => run(() => diagnosticSetting({ open: true }));
 
 document.addEventListener('click', (e) => {
   const button = e.target.closest('button');

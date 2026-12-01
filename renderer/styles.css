@@ -201,3 +201,6 @@ dialog .button-row { justify-content: flex-end; margin: 10px 0 0; }
 #orchestration-settings details label, #orchestration-edit-form label { display: block; margin-top: 8px; }
 #orchestration-json, #orchestration-settings textarea { display: block; width: 100%; }
 #orchestration-goal { overflow-wrap: anywhere; }
+
+#diagnostic-dialog { max-width: min(760px, 90vw); color: var(--text); background: var(--panel); }
+#diagnostic-report { max-height: 48vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
