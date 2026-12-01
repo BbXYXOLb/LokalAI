@@ -8,6 +8,10 @@ const { fit, validHistory } = require('./performance');
 const { createAgent, AGENT_SYSTEM_PROMPT } = require('../core/agent');
 const compress = require('../core/compress');
 const os = require('node:os');
+const path = require('node:path');
+const { ROOT } = require('../core/config');
+const { isProjectConversation } = require('../core/workspace-permissions');
+const workspaceFile = path.join(ROOT, 'data', 'workspace-permissions.json');
 const { randomUUID, createHash } = require('node:crypto');
 const errorlog = require('../core/error-log');
 const clean = (x, max=200) => String(x??'').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/gu,'').slice(0,max);
@@ -29,13 +33,13 @@ function service({ api,state,store,owner,bot,llm,monitor,enabled=()=>true,signal
   const safeSend=(...args)=>send(...args).catch(()=>{if(!closed)state.audit('send_failed');});
   const idNumber=x=>/^\d+$/.test(String(x))&&Number.isSafeInteger(Number(x))&&Number(x)>0?Number(x):null;
   function owned(id,expected) {
-    if(!idNumber(id)||!store.getConversation(id))return false;
+    if(!idNumber(id)||!store.getConversation(id)||isProjectConversation(workspaceFile,id))return false;
     const c=db.prepare('SELECT marker FROM convs WHERE owner=? AND id=?').get(owner,id);
     if(!c||expected&&expected!==c.marker||c.marker.startsWith('shared:')&&!sharedHistory)return false;
     const markers=store.remoteBoundaries(id);
     return markers.length===1&&markers[0]?.owner===owner&&markers[0]?.marker===c.marker&&markers[0]?.kind===(c.marker.startsWith('shared:')?'telegram-shared-boundary':'telegram-boundary');
   }
-  function eligible(id) {return sharedHistory&&!!store.getConversation(id)&&!db.prepare('SELECT 1 FROM convs WHERE id=?').get(id)&&!store.hasRemoteMessages(id);}
+  function eligible(id) {return sharedHistory&&!isProjectConversation(workspaceFile,id)&&!!store.getConversation(id)&&!db.prepare('SELECT 1 FROM convs WHERE id=?').get(id)&&!store.hasRemoteMessages(id);}
   function fingerprint(id){const c=store.getConversation(id);if(!c)return '';const first=store.listMessages(id,1)[0];return digest(JSON.stringify([c.id,c.created,c.updated,c.title,store.countMessages(id),first?.id,first?.ts,first?.content]));}
   function conversation(fresh=false){let id=db.prepare('SELECT conv FROM prefs WHERE owner=?').get(owner)?.conv;if(fresh||!id||!owned(id)){id=store.createConversation('Telegram');const marker=randomUUID();store.addMessage(id,{role:'system',content:'',meta:{kind:'telegram-boundary',owner,marker}});db.prepare('INSERT INTO convs VALUES(?,?,?)').run(owner,id,marker);db.prepare('INSERT OR REPLACE INTO prefs VALUES(?,?)').run(owner,id);}return id;}
   const set=(id,status,answer=null)=>db.prepare('UPDATE jobs SET state=?,answer=coalesce(?,answer) WHERE id=? AND owner=?').run(status,answer,id,owner);

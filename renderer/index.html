@@ -69,6 +69,11 @@
         </div>
         <div class="composer-wrap">
           <div class="composer">
+            <div class="button-row" id="project-chat-controls">
+              <button id="project-pick-chat" type="button">Открыть проект</button>
+              <select id="project-chat-select" aria-label="Рабочая директория чата"><option value="">Песочница</option></select>
+              <small id="project-chat-path"></small>
+            </div>
             <div id="attachments" hidden></div>
             <textarea id="input" rows="3" aria-label="Сообщение" placeholder="Напишите сообщение…"></textarea>
             <div class="composer-actions">
@@ -221,8 +226,21 @@
           </form>
         </div>
       </section>
+      <section id="page-project-permissions" class="page collection-page" hidden>
+        <div class="section-heading"><h1>Рабочие директории</h1><button data-page="settings">Назад</button></div>
+        <div class="page-content">
+          <form id="project-path-form" class="button-row">
+            <label>Абсолютный путь <input id="project-add-path" required></label>
+            <button type="submit">Добавить</button>
+            <button id="project-pick-settings" type="button">Выбрать папку</button>
+            <button id="project-refresh" type="button">Проверить доступность</button>
+          </form>
+          <p id="project-status" role="status"></p>
+          <div id="project-permission-list"></div>
+        </div>
+      </section>
       <section id="page-settings" class="page collection-page" hidden>
-        <div class="section-heading"><h1>Настройки</h1><button data-page="generation">Контекст и генерация</button></div>
+        <div class="section-heading"><h1>Настройки</h1><div class="button-row"><button data-page="generation">Контекст и генерация</button><button data-page="project-permissions">Рабочие директории</button></div></div>
         <div class="page-content">
           <article class="card settings-card"><h2>Управление моделью</h2><div class="button-row"><button id="btn-load">Загрузить</button><button id="btn-unload">Выгрузить</button></div><label id="ollama-model-label" hidden>Модель Ollama <select id="ollama-model"></select></label><button id="ollama-add" type="button" hidden>Добавить модель</button>
           <form id="ollama-pull" hidden>

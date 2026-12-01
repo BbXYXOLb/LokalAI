@@ -1,5 +1,7 @@
 'use strict';
 
+const { readCheckedFile } = require('../workspace-permissions');
+
 const fs = require('node:fs/promises');
 const { constants } = require('node:fs');
 const os = require('node:os');
@@ -90,13 +92,15 @@ function isWithin(root, candidate) {
   return relative === '' || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative));
 }
 
-function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWritePaths = [] }) {
+function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWritePaths = [], check, protect }) {
   const readable = [...allowedReadPaths, sandboxRoot];
   const writable = [...allowedWritePaths, sandboxRoot];
 
   async function verifyPath(file, write = false) {
     if (typeof file !== 'string' || !file.trim() || file.includes('\x00')) throw new Error('Укажите путь к файлу');
+    if (check) return check(file, write ? 'create' : 'read');
     const target = path.resolve(sandboxRoot, file);
+    protect?.(target, write ? 'create' : 'read');
     const roots = write ? writable : readable;
     if (!roots.some((root) => isWithin(path.resolve(root), target))) throw new Error('Путь вне разрешённых каталогов');
     // Do not follow symlinks outside an approved root. Destinations must have a pre-existing parent.
@@ -109,7 +113,8 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
   async function openInput(dir, input) {
     const { format, source } = await inputInfo(input);
     const copy = path.join(dir, 'source.' + format);
-    await fs.copyFile(source, copy);
+    if (check) await fs.writeFile(copy, readCheckedFile(check, source, maxInput), { flag: 'wx' });
+    else await fs.copyFile(source, copy);
     return { format, kind: familyOf(format), copy };
   }
 
@@ -126,6 +131,8 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
   async function saveOutput(result, output) {
     const destination = await verifyPath(output, true);
     if ((await fs.stat(result)).size > maxFlat) throw new Error('Выходной файл превышает 40 МиБ');
+    check?.(destination, 'create');
+    protect?.(destination, 'create');
     await fs.copyFile(result, destination, constants.COPYFILE_EXCL);
     return { path: destination, bytes: (await fs.stat(destination)).size };
   }

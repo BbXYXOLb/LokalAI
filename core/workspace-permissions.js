@@ -1,0 +1,218 @@
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+
+const kinds = ['read', 'list', 'create', 'edit', 'delete', 'terminal', 'git', 'share'];
+
+function within(root, target) {
+  const relative = path.relative(root, target);
+  return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+}
+
+function denied(target, operation, grantable = false) {
+  return Object.assign(new Error('ACCESS_DENIED: ' + operation + ' · ' + target), {
+    code: 'ACCESS_DENIED', path: target, operation, grantable,
+  });
+}
+
+function probe(target, operation) {
+  const base = path.parse(target).root;
+  let current = base;
+  let stat;
+  for (const component of path.relative(base, target).split(path.sep).filter(Boolean)) {
+    current = path.join(current, component);
+    try {
+      stat = fs.lstatSync(current);
+      if (stat.isSymbolicLink() || (stat.isFile() && stat.nlink > 1) ||
+          path.relative(current, fs.realpathSync.native(current)) !== '') throw denied(target, operation);
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+  return stat;
+}
+
+function createWorkspacePermissions(file) {
+  let data;
+  try { data = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    data = { projects: {}, chats: {} };
+  }
+  const session = new Map();
+  function save() {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const temp = file + '.' + randomUUID() + '.tmp';
+    try {
+      fs.writeFileSync(temp, JSON.stringify(data, null, 2), { mode: 0o600, flag: 'wx' });
+      fs.renameSync(temp, file);
+    }
+    finally { fs.rmSync(temp, { force: true }); }
+  }
+  function update(change) {
+    const previous = structuredClone(data);
+    try {
+      change();
+      save();
+    } catch (error) {
+      data = previous;
+      throw error;
+    }
+  }
+  const get = (id) => typeof id === 'string' && Object.hasOwn(data.projects, id) ? data.projects[id] : null;
+  const chat = (id) => data.chats[String(id)] || { active: null, used: [] };
+  function add(raw) {
+    if (typeof raw !== 'string' || !path.isAbsolute(raw) || /[\0]/.test(raw)) throw new Error('Укажите абсолютный путь');
+    const root = path.resolve(raw);
+    const identity = probe(root, 'list');
+    if (root === path.parse(root).root || within(root, os.homedir()) || !identity?.isDirectory()) {
+      throw new Error('Выберите существующую папку проекта внутри диска');
+    }
+    const existing = Object.values(data.projects).find((project) => path.relative(project.root, root) === '');
+    if (existing) return existing.id;
+    if (Object.values(data.projects).some((project) => within(project.root, root) || within(root, project.root))) {
+      throw new Error('Вложенные рабочие директории должны использовать один набор разрешений');
+    }
+    const id = randomUUID();
+    update(() => { data.projects[id] = { id, root, device: identity.dev, inode: identity.ino, permissions: { read: true, list: true } }; });
+    return id;
+  }
+  function bind(convId, id) {
+    if (id !== null && !get(id)) throw new Error('Рабочая директория недоступна');
+    const state = chat(convId);
+    update(() => { data.chats[String(convId)] = { active: id, used: [...new Set([...state.used, ...(id ? [id] : [])])] }; });
+  }
+  function set(id, permissions) {
+    const project = get(id);
+    if (!project) throw new Error('Рабочая директория недоступна');
+    update(() => { project.permissions = Object.fromEntries(kinds.map((kind) => [kind, permissions?.[kind] === true])); });
+    session.delete(id);
+  }
+  function remove(id) {
+    if (!get(id)) return;
+    update(() => {
+      data.retiredRoots = [...new Set([...(data.retiredRoots || []), get(id).root])];
+      delete data.projects[id];
+      for (const state of Object.values(data.chats)) if (state.active === id) state.active = null;
+    });
+    session.delete(id);
+  }
+  function scope(id, ceiling = kinds) {
+    const root = get(id)?.root;
+    if (!root) return null;
+    const single = new Set();
+    const rejected = new Set();
+    const available = (kind) => ceiling.includes(kind) && !!get(id) &&
+      (get(id).permissions[kind] === true || session.get(id)?.has(kind));
+    function check(raw, requested) {
+      if (typeof raw !== 'string' || !raw || /[\0]/.test(raw) ||
+          raw.split(/[\\/]/).includes('..') ||
+          (process.platform === 'win32' && (raw.replace(/^[a-z]:/i, '').includes(':') || /^\\\\[?.]\\/.test(raw) ||
+            raw.split(/[\\/]/).some((part) => part !== '.' && /[ .]$/.test(part))))) throw denied(String(raw), requested);
+      const target = path.resolve(root, raw);
+      const project = get(id);
+      if (!project || !within(root, target)) throw denied(target, requested);
+      const identity = probe(root, requested);
+      if (!identity?.isDirectory() || identity.dev !== project.device || identity.ino !== project.inode) throw denied(target, requested);
+      const stat = probe(target, requested);
+      const operation = requested === 'write' ? stat ? 'edit' : 'create' : requested;
+      if ((operation === 'delete' && target === root) || !ceiling.includes(operation)) throw denied(target, operation);
+      if (!available(operation) && !single.has(operation + '\0' + target)) throw denied(target, operation, true);
+      return target;
+    }
+    return {
+      id, root, check,
+      permissions: () => kinds.filter(available),
+      inherit: () => scope(id, kinds.filter(available)),
+      async run(call, ask) {
+        const refused = new Set();
+        try {
+          for (;;) {
+            const result = await call();
+            if (result.code !== 'ACCESS_DENIED' || !result.grantable || !get(id)) return result;
+            const key = result.operation + '\0' + result.path;
+            if (refused.has(key) || rejected.has(result.operation)) return result;
+            refused.add(key);
+            const choice = await ask(result);
+            if (!get(id) || !choice) {
+              rejected.add(result.operation);
+              return result;
+            }
+            if (choice === 'once') single.add(key);
+            if (choice === 'session') {
+              if (!session.has(id)) session.set(id, new Set());
+              session.get(id).add(result.operation);
+            }
+            if (choice === 'always') {
+              update(() => { get(id).permissions[result.operation] = true; });
+            }
+          }
+        } finally { single.clear(); }
+      },
+    };
+  }
+  return {
+    add, bind, set, remove, get, chat, scope,
+    chatsFor: (id) => Object.entries(data.chats).filter(([, state]) => state.used.includes(id)).map(([chatId]) => chatId),
+    hasProjects: () => Object.keys(data.projects).length > 0 || !!data.retiredRoots?.length,
+    protect(target, operation) {
+      const roots = [...Object.values(data.projects).map(({ root }) => root), ...(data.retiredRoots || [])];
+      if (!roots.length) return target;
+      // Resolve the closest existing ancestor to catch aliases through junctions and links.
+      let ancestor = target;
+      let info;
+      for (;;) {
+        try {
+          info = fs.lstatSync(ancestor);
+          break;
+        } catch (error) {
+          if (error.code !== 'ENOENT' || ancestor === path.dirname(ancestor)) throw error;
+          ancestor = path.dirname(ancestor);
+        }
+      }
+      if (info.isFile() && info.nlink > 1) throw denied(target, operation);
+      let canonical;
+      try { canonical = path.join(fs.realpathSync.native(ancestor), path.relative(ancestor, target)); }
+      catch { throw denied(target, operation); }
+      if (roots.some((root) => within(root, target) || within(root, canonical) ||
+          (['delete', 'edit'].includes(operation) && (within(target, root) || within(canonical, root))))) throw denied(target, operation);
+      return target;
+    },
+    canShare: (convId) => chat(convId).used.every((id) => get(id)?.permissions.share === true),
+    list: () => Object.values(data.projects).map((project) => ({
+      ...project,
+      sessionPermissions: [...(session.get(project.id) || [])],
+      available: (() => { try { const identity = probe(project.root, 'list'); return !!identity?.isDirectory() && identity.dev === project.device && identity.ino === project.inode; } catch { return false; } })(),
+      chats: Object.entries(data.chats).filter(([, state]) => state.active === project.id).map(([id]) => id),
+    })),
+  };
+}
+
+function isProjectConversation(file, id) {
+  try { return !!JSON.parse(fs.readFileSync(file, 'utf8')).chats[String(id)]?.used?.length; }
+  catch (error) { return error.code !== 'ENOENT'; }
+}
+
+function readCheckedFile(check, target, maxBytes = Infinity) {
+  const fd = fs.openSync(check(target, 'read'), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+  try {
+    const stat = fs.fstatSync(fd);
+    const current = fs.lstatSync(check(target, 'read'));
+    if (!stat.isFile() || stat.nlink !== 1 || stat.ino !== current.ino || stat.dev !== current.dev) throw denied(target, 'read');
+    if (stat.size > maxBytes) throw new Error('Файл превышает лимит размера');
+    const data = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < data.length) {
+      const count = fs.readSync(fd, data, offset, data.length - offset, offset);
+      if (!count) break;
+      offset += count;
+    }
+    return data.subarray(0, offset);
+  } finally { fs.closeSync(fd); }
+}
+
+module.exports = { createWorkspacePermissions, isProjectConversation, readCheckedFile };

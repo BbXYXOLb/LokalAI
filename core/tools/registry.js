@@ -111,7 +111,9 @@ function createRegistry() {
         const result = await t.run(args || {}, {});
         return { ok: true, result };
       } catch (e) {
-        return { ok: false, error: String((e && e.message) || e) };
+        const result = { ok: false, error: String((e && e.message) || e) };
+        if (e?.code === 'ACCESS_DENIED') Object.assign(result, { code: e.code, path: e.path, operation: e.operation, grantable: e.grantable });
+        return result;
       }
     },
     close() {

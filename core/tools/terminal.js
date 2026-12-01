@@ -29,7 +29,9 @@ function createTerminalTools(opts = {}) {
   const runCmd = (args) =>
     new Promise((resolve) => {
       const cmd = String((args && args.cmd) || '').trim();
-      const cwd = args && args.cwd ? path.resolve(args.cwd) : path.resolve(sandboxRoot);
+      const cwd = opts.check ? opts.check(args?.cwd || '.', 'terminal') : args && args.cwd ? path.resolve(args.cwd) : path.resolve(sandboxRoot);
+      if (opts.check) opts.check(cwd, 'git');
+      opts.protect?.(cwd, 'terminal');
       const t0 = Date.now();
       exec(
         cmd,

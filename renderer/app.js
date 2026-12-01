@@ -43,7 +43,9 @@ function status(text) {
   $('#chat-meta').textContent = text || '';
 }
 
+let directoryState;
 function syncControls() {
+  projectControls();
   const busy = !!activeTurn || switching;
   const locked = remote && remoteReadOnly;
   const lanChat = !!remoteChatUrl && !remote;
@@ -108,6 +110,7 @@ function displayHistory(data) {
   telemetry.load(history, data.delegationEvents);
   status(remote && remoteReadOnly ? 'Режим просмотра' : '');
   renderConversations();
+  run(refreshProjectPermissions);
 }
 
 function renderConversations() {
@@ -263,8 +266,8 @@ async function send(continuation = false) {
   const loopSource = result.loopChannel?.startsWith('tool:') ? 'аргументы инструмента' : loopSources[result.loopChannel];
   const retryNote = result.retries ? ' · повторов: ' + result.retries : '';
   status(result.aborted ? 'Остановлено' : result.stopReason === 'repetition' ?
-    'Зацикливание генерации' + (loopSource ? ': ' + loopSource : '') + ' · повторов: ' + (result.retries ?? 0) : result.stopReason === 'length' ? 'Достигнут лимит выходных токенов' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' + retryNote :
-    remoteChatUrl && !remote && result.error ? result.error : 'Запрос завершился с ошибкой. Откройте хронологию для подробностей.');
+    'Зацикливание генерации' + (loopSource ? ': ' + loopSource : '') + ' · повторов: ' + (result.retries ?? 0) : result.stopReason === 'workspace-permission' ? (result.error || 'Доступ к рабочей директории отклонён') : result.stopReason === 'length' ? 'Достигнут лимит выходных токенов' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' + retryNote :
+    (result.code === 'ACCESS_DENIED' || remoteChatUrl && !remote) && result.error ? result.error : 'Запрос завершился с ошибкой. Откройте хронологию для подробностей.');
   if (result.offerDelegation) {
     notify('Модель снова зациклилась. В разделе «Модели» можно выбрать внешнюю главную модель и продолжить задачу.');
   }
@@ -692,7 +695,78 @@ $('#orchestration-edit-form').onsubmit = (event) => {
   });
 };
 
+const directoryPermissions = {
+  read: 'Чтение файлов', list: 'Список файлов', create: 'Создание файлов',
+  edit: 'Редактирование', delete: 'Удаление', terminal: 'Терминал',
+  git: 'Git', share: 'Передача внешним моделям',
+};
+
+function projectControls() {
+  const disabled = !directoryState?.ok || !!activeTurn || switching || remote || !!remoteChatUrl;
+  $('#project-pick-chat').disabled = disabled;
+  $('#project-chat-select').disabled = disabled;
+}
+let projectRequest = 0;
+async function refreshProjectPermissions(input) {
+  const request = ++projectRequest;
+  const id = conversation;
+  const result = await invoke('project:permissions', input);
+  if (!result?.projects || id !== conversation || request !== projectRequest) return;
+  directoryState = { ...result, ok: true };
+  const displayName = (dir) => dir.root.split(/[\\/]/).at(-1);
+  const select = $('#project-chat-select');
+  select.replaceChildren(new Option('Песочница', ''), ...result.projects.map((dir) =>
+    new Option(displayName(dir) + (dir.available ? '' : ' · недоступен'), dir.id)));
+  select.value = result.active || '';
+  $('#project-chat-path').textContent = result.projects.find((dir) => dir.id === result.active)?.root || '';
+  $('#project-status').textContent = result.error || '';
+  if (result.error && $('#page-project-permissions').hidden) notify(result.error);
+  const root = $('#project-permission-list');
+  root.replaceChildren(...result.projects.map((dir) => {
+    const card = element('form', 'card settings-card');
+    card.append(element('h2', '', displayName(dir)), element('p', '', dir.root),
+      element('p', 'muted', (dir.available ? 'Доступна' : 'Недоступна') + ' · связанные чаты: ' + (dir.chats.join(', ') || '—')));
+    if (dir.activeTask) card.append(element('p', 'muted', 'Активная задача в чате ' + dir.activeTask));
+    if (dir.sessionPermissions?.length) card.append(element('p', 'muted', 'На сессию: ' + dir.sessionPermissions.map((key) => directoryPermissions[key]).join(', ')));
+    const fields = element('div', 'generation-grid');
+    const inputs = {};
+    for (const [key, caption] of Object.entries(directoryPermissions)) {
+      const field = element('label', '', caption);
+      const checkbox = element('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = dir.permissions[key] === true;
+      inputs[key] = checkbox;
+      field.append(checkbox);
+      fields.append(field);
+    }
+    const save = element('button', '', 'Сохранить права');
+    const open = element('button', '', 'Открыть в проводнике');
+    const remove = element('button', '', 'Исключить из списка');
+    open.type = remove.type = 'button';
+    open.disabled = !dir.available;
+    open.onclick = () => run(() => refreshProjectPermissions({ action: 'open', id: dir.id }));
+    remove.onclick = () => run(() => refreshProjectPermissions({ action: 'remove', id: dir.id }));
+    card.onsubmit = (event) => {
+      event.preventDefault();
+      run(() => refreshProjectPermissions({ action: 'save', id: dir.id,
+        permissions: Object.fromEntries(Object.entries(inputs).map(([key, checkbox]) => [key, checkbox.checked])) }));
+    };
+    card.append(fields, save, open, remove);
+    return card;
+  }));
+  projectControls();
+}
+$('#project-pick-chat').onclick = () => run(() => refreshProjectPermissions({ action: 'pick', activate: true }));
+$('#project-pick-settings').onclick = () => run(() => refreshProjectPermissions({ action: 'pick' }));
+$('#project-refresh').onclick = () => run(refreshProjectPermissions);
+$('#project-chat-select').onchange = (event) => run(() => refreshProjectPermissions({ action: 'bind', id: event.target.value || null }));
+$('#project-path-form').onsubmit = (event) => {
+  event.preventDefault();
+  run(() => refreshProjectPermissions({ action: 'add', root: $('#project-add-path').value }));
+};
+
 const loaders = {
+  'project-permissions': refreshProjectPermissions,
   async 'project-plan'() {
     const result = await invoke('project:settings');
     if (result.ok) showProjectSettings(result);
