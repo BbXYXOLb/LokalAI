@@ -44,6 +44,7 @@ function createFsTools(opts = {}) {
   return [
     {
       name: 'fs.read',
+      parallel: true, // read-only: можно исполнять параллельно (ARCHITECTURE.md §8)
       description: 'Прочитать текстовый файл. Путь относительный (к песочнице) или абсолютный (в разрешённых корнях).',
       inputSchema: {
         type: 'object',
@@ -66,6 +67,7 @@ function createFsTools(opts = {}) {
     },
     {
       name: 'fs.list',
+      parallel: true, // read-only: можно исполнять параллельно (ARCHITECTURE.md §8)
       description: 'Список файлов и каталогов в директории.',
       inputSchema: {
         type: 'object',

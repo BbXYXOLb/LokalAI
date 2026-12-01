@@ -9,7 +9,9 @@ const { scrub, errorsFile } = require('../core/error-log');
 const config = require('../core/config');
 const net = require('../core/net');
 
-const READ_ONLY = new Set(['fs.read', 'fs.list', 'project.list', 'web.search', 'web.read']);
+// read-only инструменты авто-одобряются (mode «allow»), если пользователь не
+// выбрал для них другой режим вручную (data/workspace-tool-policy.json).
+const READ_ONLY = new Set(['fs.read', 'fs.list', 'project.list', 'web.search', 'web.read', 'weather', 'document.read', 'document.ocr']);
 const AUTOMATION_KEY = '$automatic';
 const PRIVATE = /(?:token|secret|password|passwd|authorization|cookie|credential|api.?key|private.?key)/i;
 const MAX_IMAGE = 1024 * 1024;
@@ -229,6 +231,13 @@ function createWorkspace({ emit, getRegistry, getExtraTool = () => null, getWind
     function tools(registry, signal) {
       return {
         openai: () => registry.openai(),
+        // Метаданные инструмента для агента (ARCHITECTURE.md §8): parallel —
+        // read-only инструменты можно исполнять параллельными партиями.
+        meta(name) {
+          const tool = registry.get(name);
+          if (!tool) return null;
+          return { name, description: redactText(tool.description).slice(0, 1200), parallel: tool.parallel === true };
+        },
         async call(name, args) {
           const tool = registry.get(name);
           const description = redactText(tool?.description).slice(0, 1200);
@@ -311,6 +320,7 @@ function createWorkspace({ emit, getRegistry, getExtraTool = () => null, getWind
       if (extraTool) tools.push(extraTool);
       return tools.map((item) => ({
         name: item.name, description: redactText(item.description), mode: individualMode(saved, item.name),
+        parallel: item.parallel === true,
       }));
     });
     handle('automation', async (payload) => {

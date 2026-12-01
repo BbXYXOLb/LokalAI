@@ -73,6 +73,17 @@ function createRegistry() {
     list() {
       return registry.names().map((n) => map[n]);
     },
+    // Метаданные инструмента для агента (ARCHITECTURE.md §8): parallel: true
+    // — инструмент можно выполнять параллельно в партии read-only вызовов.
+    meta(name) {
+      const t = map[name];
+      if (!t) return null;
+      return {
+        name: t.name,
+        description: t.description || '',
+        parallel: t.parallel === true,
+      };
+    },
     // Формат OpenAI /v1 (function calling).
     openai() {
       return registry

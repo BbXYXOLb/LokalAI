@@ -41,7 +41,7 @@ async function createPlaywrightAdapter({ profileDir, session }) {
   return {
     isOpen: () => !page.isClosed() && (!browser || browser.isConnected()),
     async goto(url) {
-      const resp = await page.goto(String(url), { waitUntil: 'load', timeout: 30000 });
+      const resp = await page.goto(String(url), { waitUntil: 'load', timeout: 120000 });
       return { url: page.url(), status: resp ? resp.status() : null, title: await page.title() };
     },
     async screenshot(args) {

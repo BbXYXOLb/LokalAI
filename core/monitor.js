@@ -55,7 +55,16 @@ function gpuAsync() {
   });
 }
 
-async function snapshot() {
+let lastSnap = null;
+let lastSnapAt = 0;
+
+// minIntervalMs: если последний снапшот моложе порога, вернуть кэшированную
+// копию (loop в main.js во время активных модельных ходов; force — без кэша).
+async function snapshot({ minIntervalMs = 0, force = false } = {}) {
+  const now = Date.now();
+  if (!force && minIntervalMs > 0 && lastSnap && now - lastSnapAt < minIntervalMs) {
+    return { ...lastSnap, cached: true };
+  }
   const [gpuInfo, engineStatus] = await Promise.all([
     gpuAsync(),
     (async () => {
@@ -67,7 +76,10 @@ async function snapshot() {
       }
     })(),
   ]);
-  return { ts: Date.now(), gpu: gpuInfo, engine: engineStatus };
+  const snap = { ts: Date.now(), gpu: gpuInfo, engine: engineStatus };
+  lastSnap = snap;
+  lastSnapAt = Date.now();
+  return snap;
 }
 
 module.exports = { gpu, gpuAsync, snapshot };

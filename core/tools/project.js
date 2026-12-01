@@ -55,6 +55,7 @@ function createProjectTools(opts = {}) {
   return [
     {
       name: 'project.list',
+      parallel: true, // read-only: можно исполнять параллельно (ARCHITECTURE.md §8)
       description: 'Список проектов в песочнице (data/projects).',
       inputSchema: { type: 'object', properties: {} },
       run() {

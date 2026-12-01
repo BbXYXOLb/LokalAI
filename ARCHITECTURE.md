@@ -71,6 +71,11 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
 - Контекст/скорость — llama.cpp `/metrics` (скрипт запускает с `--metrics`) +
   замер по стриму (токены/с, elapsed, TTFT).
 - Тик ~1 с; результаты в памяти + push в GUI (IPC).
+- `snapshot({ minIntervalMs, force })` — кэш снимка: внутри
+  `minIntervalMs` возвращается записанный снимок с `cached: true`,
+  `force: true` — принудительный сбор. main.js во время активного хода
+  (`currentAbort`) снижает частоту: `minIntervalMs: 3000`, иначе 1200 —
+  nvidia-smi/`/metrics` не отнимают CPU/GPU у генерации.
 
 ## 4. Память (core/{conversation,memory,tasks}.js) — SQLite `data/lokalai.sqlite`
 - `conversations(id,title,created,updated)` / `messages(id,conv_id,role,content,ts,meta)`.
@@ -112,6 +117,21 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
 - При `max-steps` возвращается последний текст модели (частичный результат).
 - Повторяющийся результат (loop-guard «repeated-result») — мягкая аннотация
   в tool-сообщении, цикл продолжается.
+- **Параллельные партии инструментов** (`limits.maxConcurrentTools`,
+  дефолт 1, clamp 1..8; в config.json — 4): если ВСЕ tool-вызовы ответа
+  модели — read-only (`parallel: true` в метаданных — `tools.meta()`
+  обёртки workspace, fallback `registry.get()`) и их число ≤
+  `maxConcurrentTools` — исполняются одновременно (`Promise.all`),
+  иначе — последовательно, как раньше. Мутационные инструменты
+  (browser.*, fs.write, terminal, project и т.п.) в параллельную
+  партию никогда не попадают. Шаги партии несут `parallel: true`
+  в `onStep`; `stepNo++` при map() синхронный, но номер шага
+  фиксируется после await — все шаги партии несут финальный номер.
+  Регрессии: `tests/agent-mock.js` №16–19, №21 (meta-обёртка).
+- **`maxAgentTokens`** — потолок генерации одного LLM-вызова
+  (`limits.maxAgentTokens`, дефолт 4096, clamp 256..32768);
+  передаётся каждому `chatComplete` хода.
+  Регрессия: `tests/agent-mock.js` №20.
 - Сжатие ВНУТРИ цикла при превышении `limits.defaultTokenBudget`:
   `messages` — `let` (при сжатии массив ЦЕЛИКОМ заменяется на сжатый;
   раньше `const` ронял «Assignment to constant variable» на длинных
@@ -165,14 +185,31 @@ OpenAI-совместимый заглушка llama-server: `/health`, `/v1/mod
 - `project.js` — create/run/test проекта (npm/python), запуск в песочнице
   `data/projects`; create — строгий safe-name, run/test — только проверка,
   что каталог существует и внутри песочницы.
-- `web.js` — web.search (DuckDuckGo html-версия, при 202 — warmup+повтор;
-  fallback Bing: `b_algo`, иначе внешние `h2>a`; дедупликация, `maxResults`
-  1–20) и web.read (HTML→текст: вырезается script/style/head/nav/footer,
-  title, обрезка до `maxChars`, обёртка `<<<DATA ... DATA>>>`);
+- `web.js` — web.search (DDG и Bing стартуют ПАРАЛЛЕЛЬНО; Bing
+  используется только если у DDG нет полезных результатов —
+  fallback по результатам, а не по таймауту; при 202 — warmup+повтор;
+  `b_algo`, иначе внешние `h2>a`; дедупликация, `maxResults`
+  1–20), web.read (HTML→текст: вырезается script/style/head/nav/footer,
+  title, обрезка до `maxChars`, обёртка `<<<DATA ... DATA>>>`)
+  и weather (погода через `wttr.in?format=j1&lang=ru`; запрос
+  web.search на город коротко замыкает в weather);
   конфиг `web: { enabled, timeoutMs, maxResults }`, выключение —
-  `web.enabled=false`; зависимости injectable (тесты — локальный HTTP mock).
-- Формат инструмента: `{ name, description, inputSchema, run() }`.
+  `web.enabled=false`; зависимости injectable (тесты — локальный
+  HTTP mock; `tests/web-mock.js` — вкл. параллельный старт DDG/Bing
+  и weather).
+- `documents.js` — document.read (текст из DOCX/PPTX/XLSX/PDF,
+  offset/limit) и document.ocr — read-only.
+- Формат инструмента: `{ name, description, inputSchema, run() }`
+  (+ флаг `parallel: true` — read-only, см. §5).
 - `registry.call()` никогда не бросает: `{ ok, result } | { ok: false, error }`.
+- **Параллельные метаданные** (§5): `parallel: true` имеют ровно
+  fs.read, fs.list, project.list, web.search, web.read, weather,
+  document.read, document.ocr. `registry.meta(name)` отдаёт
+  `{ name, description, parallel }`; обёртка `main/workspace.js`
+  — `tools.meta(name)` для агента. Авто-одобрение (workspace,
+  `data/workspace-tool-policy.json`) по умолчанию даёт ровно этому
+  набору режим «allow», остальное — «confirm» (диалог); `$automatic`
+  — явный глобальный режим пользователя.
 - Lifecycle: `main.js` `initTools()` при `whenReady` (buildTools + addMcpTools),
   `closeTools()` при `will-quit` (MCP-клиенты + registry.close() закрывает
   браузер). Ошибка initTools → registry=null → чат на обычном стриминге.

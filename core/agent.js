@@ -79,6 +79,14 @@ function createAgent(opts = {}) {
   // до BROWSER_MIN_STEPS автоматически (никогда не понижают).
   let maxAgentSteps = limits.maxAgentSteps || 40;
   const maxToolResultChars = limits.maxToolResultChars || 20000;
+  // Параллельное выполнение партий инструментов: только read-only
+  // инструменты с parallel: true в метаданных (см. ARCHITECTURE.md §8).
+  // 1 — последовательно (легенда), по умолчанию 4.
+  const maxConcurrentTools = Math.min(Math.max(parseInt(limits.maxConcurrentTools, 10) || 1, 1), 8);
+  // Потолок генерации на один LLM-вызов (limits.maxAgentTokens, по
+  // умолчанию 4096): защита от «убежавшей» генерации. finish_reason=length
+  // НЕ завершает ход — агент-цикл продолжает с тем же планом.
+  const maxAgentTokens = Math.min(Math.max(parseInt(limits.maxAgentTokens, 10) || 4096, 256), 32768);
   // Сжатие контекста внутри цикла (необязательно):
   // { budgetTokens, summarizer } — см. opts.compression.
   const compressionCfg = opts.compression || null;
@@ -87,6 +95,20 @@ function createAgent(opts = {}) {
   // maxLoops выключен (0) — общий лимит шагов здесь maxAgentSteps.
   const guard = loopguard.createLoopGuard(Object.assign({}, safety, { maxLoops: 0 }));
   let lastSteps = [];
+
+  // Метаданные инструмента для параллельной партии (parallel-флаг,
+  // ARCHITECTURE.md §8): обёртка main/workspace.js отдаёт .meta(),
+  // реестр — .get(). Инструменты без метаданных — последовательно.
+  function isParallelTool(name) {
+    let t = null;
+    try {
+      if (typeof tools.meta === 'function') t = tools.meta(name);
+      if (!t && typeof tools.get === 'function') t = tools.get(name);
+    } catch (e) {
+      t = null;
+    }
+    return !!(t && t.parallel === true);
+  }
 
   // Граница сжатия: keep начинается с сообщения, перед которым блок
   // assistant tool_calls не разрезается (предыдущее сообщение БЕЗ
@@ -216,6 +238,8 @@ function createAgent(opts = {}) {
           tools: tools.openai(),
           signal,
           temperature: opts.temperature != null ? opts.temperature : 0.2,
+          // Потолок генерации на вызов (limits.maxAgentTokens, см. выше).
+          maxTokens: maxAgentTokens,
         });
       } catch (e) {
         const info = { kind: 'llm-error', step: llmCalls, error: String((e && e.message) || e) };
@@ -253,9 +277,21 @@ function createAgent(opts = {}) {
       }));
       messages.push({ role: 'assistant', content: res.content || '', tool_calls: modelToolCalls });
 
-      for (let ti = 0; ti < toolCalls.length; ti++) {
+      // Партия инструментов: если ВСЕ вызовы — read-only (parallel: true,
+      // ARCHITECTURE.md §8) и параллелизм разрешён — исполняем их
+      // одновременно (Promise.all); иначе — последовательно, как раньше.
+      // Мутационные инструменты (browser.*, fs.write, project.build и т.п.)
+      // в параллельную партию никогда не попадают.
+      const parallelBatch =
+        toolCalls.length > 1 &&
+        maxConcurrentTools > 1 &&
+        toolCalls.length <= maxConcurrentTools &&
+        toolCalls.every((t) => isParallelTool(String(t.name || '')));
+
+      // Один вызов инструмента: шаг, вызов, loop-guard, step-событие,
+      // tool-сообщение для модели. Возвращает вердикт loop-guard.
+      async function runTool(ti) {
         const tc = toolCalls[ti];
-        if (signal && signal.aborted) return finish(null, 'aborted');
         stepNo++;
         const name = String(tc.name || '');
         const args = tc.arguments || {};
@@ -292,6 +328,7 @@ function createAgent(opts = {}) {
           guard: v,
           ms: Date.now() - started,
           limit: maxAgentSteps,
+          parallel: parallelBatch,
         };
         steps.push(info);
         sendStep(info);
@@ -299,10 +336,26 @@ function createAgent(opts = {}) {
         // Tool-сообщение для модели (OpenAI-формат, tool_call_id — тот же,
         // что в tool_calls ассистента выше).
         messages.push({ role: 'tool', tool_call_id: modelToolCalls[ti].id, content });
-        if (ti === toolCalls.length - 1 && opts.onCheckpoint) opts.onCheckpoint(messages);
+        return v;
+      }
 
-        if (!v.ok) {
-          return finish(lastContent || null, v.reason); // частичный результат
+      if (parallelBatch) {
+        // Все вызовы независимы (read-only): ждём партию целиком.
+        // stepNo++ в runTool выполняется синхронно при map() — нумерация
+        // шагов сохраняет порядок вызовов модели.
+        const verdicts = await Promise.all(modelToolCalls.map((_, ti) => runTool(ti)));
+        if (signal && signal.aborted) return finish(null, 'aborted');
+        if (opts.onCheckpoint) opts.onCheckpoint(messages);
+        const failed = verdicts.find((v) => !v.ok);
+        if (failed) return finish(lastContent || null, failed.reason); // частичный
+      } else {
+        for (let ti = 0; ti < toolCalls.length; ti++) {
+          if (signal && signal.aborted) return finish(null, 'aborted');
+          const v = await runTool(ti);
+          if (ti === toolCalls.length - 1 && opts.onCheckpoint) opts.onCheckpoint(messages);
+          if (!v.ok) {
+            return finish(lastContent || null, v.reason); // частичный результат
+          }
         }
       }
     }

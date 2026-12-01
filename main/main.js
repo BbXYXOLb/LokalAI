@@ -1081,7 +1081,9 @@ function startMonitorLoop() {
     busy = true;
     try {
       const host = sampleHost();
-      const snap = await monitor.snapshot();
+      // Во время активных модельных ходов/агента снижаем частоту дорогих
+      // проверок: engine.status() — 1–2 HTTP-запроса, nvidia-smi — spawn.
+      const snap = await monitor.snapshot({ minIntervalMs: currentAbort ? 3000 : 1200 });
       snap.host = host;
       currentSlotContext = snap.engine ? slotContext(snap.engine) : null;
       if (snap.engine) snap.engine.slotContext = currentSlotContext;

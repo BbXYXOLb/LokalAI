@@ -36,6 +36,19 @@ const BING_HTML = [
   '</ol></body></html>',
 ].join('\n');
 
+// wttr.in format=j1 (подмножество для теста).
+const WTTR_JSON = JSON.stringify({
+  current_condition: [
+    { temp_C: '12', FeelsLikeC: '10', humidity: '70', windspeedKmph: '5', weatherDesc: [{ value: 'Облачно' }] },
+  ],
+  nearest_area: [{ areaName: [{ value: 'Moscow' }] }],
+  weather: [
+    { date: '2026-01-12', maxtempC: '15', mintempC: '5', hourly: [{ time: '1200', weatherDesc: [{ value: 'Облачно' }] }] },
+    { date: '2026-01-13', maxtempC: '14', mintempC: '4', hourly: [{ time: '1200', weatherDesc: [{ value: 'Дождь' }] }] },
+    { date: '2026-01-14', maxtempC: '16', mintempC: '6', hourly: [{ time: '1200', weatherDesc: [{ value: 'Ясно' }] }] },
+  ],
+});
+
 // Страница для web.read: сущности, script, style, nav, footer.
 const PAGE_HTML = [
   '<!DOCTYPE html><html><head><title>Test Page — Header</title><script>head-script</script></head><body>',
@@ -51,11 +64,14 @@ const PAGE_HTML = [
 
 // Маршруты:
 //   /            — warmup (200)
-//   /html?q=     — DDG: q=none|fallback → пусто, q=err500 → 500, q=202 → сначала 202, потом 200
+//   /html?q=     — DDG: q=none|fallback → пусто, q=err500 → 500, q=202 → сначала 202, потом 200,
+//                  q=slowddg → DDG_HTML после 300 мс (тест конкурентного старта)
 //   /bing?q=     — Bing: q=none → пусто, q=err500 → 500, иначе BING_HTML
+//   /weather/<city> — mock wttr.in: city=err → 500, city=nowhere → 404, иначе 200 WTTR_JSON
 //   /page        — 200 PAGE_HTML
 //   /page404     — 404
 //   /slow        — 400 мс задержка
+const reqLog = []; // { p, q, t } — журнал запросов (тест параллельного старта)
 function startServer() {
   let count202 = 0;
   const server = http.createServer((req, res) => {
@@ -74,6 +90,11 @@ function startServer() {
       return;
     }
     if (u.pathname === '/html') {
+      reqLog.push({ p: u.pathname, q, t: Date.now() });
+      if (q === 'slowddg') {
+        setTimeout(() => html200(DDG_HTML), 300);
+        return;
+      }
       if (q === 'none' || q === 'fallback') {
         html200('<html><body>no results</body></html>');
         return;
@@ -95,6 +116,7 @@ function startServer() {
       return;
     }
     if (u.pathname === '/bing') {
+      reqLog.push({ p: u.pathname, q, t: Date.now() });
       if (q === 'none') {
         html200('<html><body>no results</body></html>');
         return;
@@ -104,6 +126,21 @@ function startServer() {
         return;
       }
       html200(BING_HTML);
+      return;
+    }
+    if (u.pathname.indexOf('/weather/') === 0) {
+      reqLog.push({ p: u.pathname, q: '', t: Date.now() });
+      const city = decodeURIComponent(u.pathname.slice('/weather/'.length));
+      if (city === 'err') {
+        plain(500, 'upstream error');
+        return;
+      }
+      if (city === 'nowhere') {
+        plain(404, 'not found: ' + city);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(WTTR_JSON);
       return;
     }
     if (u.pathname === '/page') {
@@ -177,10 +214,11 @@ async function main() {
       ddgWarmupUrl: base + '/',
       ddgSearchUrl: base + '/html',
       bingSearchUrl: base + '/bing',
+      weatherBase: base + '/weather/',
     })
   );
-  assert.deepStrictEqual(reg.names(), ['web.read', 'web.search'], 'web: имена');
-  assert.strictEqual(reg.openai().length, 2, 'web: openai()');
+  assert.deepStrictEqual(reg.names(), ['weather', 'web.read', 'web.search'], 'web: имена');
+  assert.strictEqual(reg.openai().length, 3, 'web: openai()');
 
   let r = await reg.call('web.search', { query: 'example' });
   assert.ok(r.ok, 'web.search: ok — ' + (r.ok ? '' : r.error));
@@ -292,11 +330,91 @@ async function main() {
     web: { enabled: true, timeoutMs: 1000, maxResults: 5 },
   });
   const names = regAll.names();
-  assert.ok(names.includes('web.search') && names.includes('web.read'), 'buildTools: web-инструменты');
+  assert.ok(names.includes('web.search') && names.includes('web.read') && names.includes('weather'), 'buildTools: web-инструменты');
   assert.ok(names.includes('fs.read') && names.includes('terminal.run') && names.includes('browser.goto'), 'buildTools: остальные');
   const regOff = toolsIndex.buildTools({ limits: {}, safety: {}, paths: {}, web: { enabled: false } });
   assert.ok(!regOff.names().includes('web.search'), 'buildTools: web.enabled=false');
   console.log('ok   - buildTools');
+
+  // ---------- weather (mock wttr.in) ----------
+  let w = await reg.call('weather', { city: 'moscow' });
+  assert.ok(w.ok, 'weather: ok — ' + (w.ok ? '' : w.error));
+  assert.strictEqual(w.result.source, 'wttr.in', 'weather: source');
+  assert.strictEqual(w.result.location, 'Moscow', 'weather: location');
+  assert.strictEqual(w.result.tempC, 12, 'weather: tempC');
+  assert.strictEqual(w.result.feelsLikeC, 10, 'weather: feelsLikeC');
+  assert.strictEqual(w.result.humidityPct, 70, 'weather: humidityPct');
+  assert.strictEqual(w.result.windKmph, 5, 'weather: windKmph');
+  assert.strictEqual(w.result.desc, 'Облачно', 'weather: desc');
+  assert.strictEqual(w.result.forecast.length, 3, 'weather: прогноз 3 дня');
+  assert.strictEqual(w.result.forecast[0].date, '2026-01-12', 'weather: forecast date');
+  assert.strictEqual(w.result.forecast[0].tempMaxC, 15, 'weather: forecast max');
+
+  w = await reg.call('weather', {});
+  assert.ok(!w.ok && /city/.test(w.error), 'weather: schema city required');
+
+  w = await reg.call('weather', { city: '   ' });
+  assert.ok(!w.ok && /пустой/.test(w.error), 'weather: пустой город');
+
+  w = await reg.call('weather', { city: 'err' });
+  assert.ok(!w.ok && /HTTP 500/.test(w.error), 'weather: HTTP 500');
+
+  w = await reg.call('weather', { city: 'nowhere' });
+  assert.ok(!w.ok && /HTTP 404/.test(w.error), 'weather: HTTP 404');
+  console.log('ok   - weather');
+
+  // ---------- extractWeatherCity ----------
+  const c = webMod.extractWeatherCity;
+  assert.strictEqual(c('погода в Москве'), 'москве', 'city: склонение');
+  assert.strictEqual(c('какая погода будет в Москве сегодня'), 'москве', 'city: длинный вопрос');
+  assert.strictEqual(c('погода'), null, 'city: без города');
+  assert.strictEqual(c('сколько кг в 5 бананах'), null, 'city: цифры — не погода');
+  assert.strictEqual(c('http://example.com'), null, 'city: URL — не погода');
+  assert.strictEqual(c('what is the weather in Paris today'), 'paris', 'city: EN');
+  assert.strictEqual(c('а'.repeat(90)), null, 'city: слишком длинно');
+  assert.strictEqual(c('погода в санкт-петербурге'), 'санкт-петербурге', 'city: длинное название');
+  console.log('ok   - extractWeatherCity');
+
+  // ---------- web.search: погодный short-circuit ----------
+  const searchReqCount = () => reqLog.filter((x) => x.p === '/html' || x.p === '/bing').length;
+  let before = searchReqCount();
+  r = await reg.call('web.search', { query: 'погода в москве' });
+  assert.ok(r.ok, 'weather-shortcut: ok — ' + (r.ok ? '' : r.error));
+  assert.deepStrictEqual(r.result.engines, ['wttr.in'], 'weather-shortcut: движок wttr.in');
+  assert.strictEqual(r.result.count, 1, 'weather-shortcut: 1 результат');
+  assert.ok(r.result.results[0].title.includes('Погода:'), 'weather-shortcut: заголовок');
+  assert.strictEqual(r.result.weather.tempC, 12, 'weather-shortcut: поле weather');
+  assert.strictEqual(searchReqCount(), before, 'weather-shortcut: DDG/Bing не запрошены');
+
+  // wttr.in недоступен (500) → обычный поиск.
+  r = await reg.call('web.search', { query: 'погода в err' });
+  assert.ok(r.ok, 'weather-fallback: ok');
+  assert.deepStrictEqual(r.result.engines, ['ddg'], 'weather-fallback: упал в DDG');
+  assert.strictEqual(r.result.count, 3, 'weather-fallback: результаты поиска');
+  assert.ok(!r.result.weather, 'weather-fallback: без поля weather');
+  console.log('ok   - web.search: погодный short-circuit');
+
+  // ---------- web.search: DDG и Bing стартуют параллельно ----------
+  const reqBefore = reqLog.length;
+  r = await reg.call('web.search', { query: 'slowddg' });
+  assert.ok(r.ok, 'parallel-search: ok');
+  assert.deepStrictEqual(r.result.engines, ['ddg'], 'parallel-search: приоритет DDG');
+  assert.strictEqual(r.result.results.length, 3, 'parallel-search: результаты DDG');
+  const htmlReqs = reqLog.slice(reqBefore).filter((x) => x.p === '/html');
+  const bingReqs = reqLog.slice(reqBefore).filter((x) => x.p === '/bing');
+  assert.strictEqual(htmlReqs.length, 1, 'parallel-search: DDG запрошен');
+  assert.strictEqual(bingReqs.length, 1, 'parallel-search: Bing запрошен параллельно');
+  assert.ok(Math.abs(htmlReqs[0].t - bingReqs[0].t) < 250, 'parallel-search: старты почти одновременно');
+  console.log('ok   - web.search: DDG ∥ Bing (конкурентный старт)');
+
+  // ---------- registry.meta() ----------
+  const meta = reg.meta('web.search');
+  assert.ok(meta && meta.parallel === true, 'meta: web.search parallel');
+  assert.strictEqual(typeof meta.description, 'string', 'meta: description');
+  assert.strictEqual(reg.meta('weather').parallel, true, 'meta: weather parallel');
+  assert.strictEqual(reg.meta('web.read').parallel, true, 'meta: web.read parallel');
+  assert.strictEqual(reg.meta('nope'), null, 'meta: unknown → null');
+  console.log('ok   - registry.meta()');
 
   if (server.closeAllConnections) server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

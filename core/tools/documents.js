@@ -136,9 +136,11 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
     return format;
   }
 
-  const tool = (name, description, properties, required, run) => ({
+  const tool = (name, description, properties, required, run, parallel) => ({
     name: 'document.' + name, description,
     inputSchema: { type: 'object', properties, required }, run,
+    // read-only инструменты (read/ocr) — можно исполнять параллельно (§8).
+    parallel: parallel === true,
   });
   const str = { type: 'string' };
   const num = { type: 'number' };
@@ -163,7 +165,7 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
       const content = text.slice(offset, offset + limit);
       return { content, next: offset + limit < text.length ? offset + limit : null,
         note: format === 'pdf' && !text.trim() ? 'Текстовый слой отсутствует. Для сканов используйте document.ocr.' : undefined };
-    })),
+    }), true),
     tool('ocr', 'Распознать одну страницу PDF-скана или изображение PNG/JPEG/TIFF локально. lang — например eng или rus+eng.', {
       input: str, page: num, lang: str,
     }, ['input'], ({ input, page = 1, lang = 'eng' }) => withTemporaryFiles(async (dir) => {
@@ -192,7 +194,7 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
       const languageFiles = tessdata ? ['--tessdata-dir', config.resolvePath(tessdata)] : [];
       const text = await command('tesseract', [image, 'stdout', ...languageFiles, '-l', lang]);
       return { page, content: text.slice(0, 20000), truncated: text.length > 20000 };
-    })),
+    }), true),
     tool('convert', 'Экспортировать документ, таблицу или презентацию в совместимый формат или PDF. Pages импортируется в форматы Writer. Исходник сохраняется.', {
       input: str, output: str,
     }, ['input', 'output'], ({ input, output }) => withTemporaryFiles(async (dir) => {

@@ -31,7 +31,8 @@
     "maxToolResultChars": 20000,
     "historyMaxMessages": 1000,
     "defaultTokenBudget": 24000,
-    "maxConcurrentTools": 1
+    "maxConcurrentTools": 4,
+    "maxAgentTokens": 4096
   },
   "web": {
     "enabled": true,

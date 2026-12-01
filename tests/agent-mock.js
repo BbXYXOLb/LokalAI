@@ -461,6 +461,215 @@ async function main() {
     assert.strictEqual(lastMsgs[1].role, 'user', 'jinja-reg: user сразу после system');
     console.log('ok   - agent: сжатие не теряет user-запрос (Jinja regression)');
   }
+
+  // 16) Параллельная партия: все инструменты партии read-only
+  //     (parallel: true, limits.maxConcurrentTools=4) → выполняются
+  //     одновременно (Promise.all); нумерация шагов и привязка
+  //     tool_call_id сохраняются (ARCHITECTURE.md §5, §8).
+  {
+    const { reg } = makeTools();
+    let running = 0;
+    let maxRunning = 0;
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    for (const n of ['ro1', 'ro2', 'ro3']) {
+      reg.register({
+        name: n,
+        description: n,
+        parallel: true,
+        inputSchema: { type: 'object', properties: {} },
+        run: async () => {
+          running += 1;
+          maxRunning = Math.max(maxRunning, running);
+          await sleep(50);
+          running -= 1;
+          return { tool: n };
+        },
+      });
+    }
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'ro1', {}), tc('2', 'ro2', {}), tc('3', 'ro3', {})] },
+      { content: 'готово' },
+    ]);
+    const agent = createAgent({ llm, tools: reg, limits: { maxAgentSteps: 10, maxConcurrentTools: 4 } });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(r.ok, 'parallel: ok');
+    assert.strictEqual(r.reason, 'done', 'parallel: done');
+    assert.strictEqual(maxRunning, 3, 'parallel: 3 инструмента одновременно');
+    assert.strictEqual(r.steps.length, 3, 'parallel: 3 шага');
+    assert.ok(r.steps.every((s) => s.parallel === true), 'parallel: флаг parallel в шагах');
+    // Номер шага фиксируется ПОСЛЕ await в runTool: все шаги партии
+    // получают финальный номер партии (stepNo++ в map() синхронный).
+    assert.ok(r.steps.every((s) => s.step === 3), 'parallel: финальный номер партии');
+    assert.deepStrictEqual(r.steps.map((s) => s.name).sort(), ['ro1', 'ro2', 'ro3'], 'parallel: все три отработали');
+    // tool-сообщения в истории привязаны к нужным tool_call_id.
+    const byId = {};
+    for (const m of llm.calls[1].messages) {
+      if (m.role === 'tool') byId[m.tool_call_id] = m.content;
+    }
+    assert.strictEqual(Object.keys(byId).length, 3, 'parallel: 3 tool-сообщения');
+    assert.ok(byId['1'].includes('ro1'), 'parallel: id 1 → ro1');
+    assert.ok(byId['2'].includes('ro2'), 'parallel: id 2 → ro2');
+    assert.ok(byId['3'].includes('ro3'), 'parallel: id 3 → ro3');
+    console.log('ok   - agent: параллельная партия read-only инструментов');
+  }
+
+  // 17) Смешанная партия (ro + fs.write — мутация) → последовательное
+  //     выполнение: мутационные инструменты в параллель не попадают.
+  {
+    const { reg } = makeTools();
+    let running = 0;
+    let maxRunning = 0;
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    reg.register({
+      name: 'mix-ro',
+      description: 'mix-ro',
+      parallel: true,
+      inputSchema: { type: 'object', properties: {} },
+      run: async () => {
+        running += 1;
+        maxRunning = Math.max(maxRunning, running);
+        await sleep(40);
+        running -= 1;
+        return { tool: 'mix-ro' };
+      },
+    });
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'mix-ro', {}), tc('2', 'fs.write', { path: 'mixed.txt', content: 'x' })] },
+      { content: 'готово' },
+    ]);
+    const agent = createAgent({ llm, tools: reg, limits: { maxAgentSteps: 10, maxConcurrentTools: 4 } });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(r.ok, 'mixed: ok');
+    assert.strictEqual(maxRunning, 1, 'mixed: максимум одновременных = 1');
+    assert.ok(r.steps.every((s) => s.parallel === false), 'mixed: parallel=false');
+    assert.deepStrictEqual(r.steps.map((s) => s.name), ['mix-ro', 'fs.write'], 'mixed: порядок');
+    console.log('ok   - agent: мутация в партии → последовательный режим');
+  }
+
+  // 18) maxConcurrentTools не задан → 1 (legacy-поведение: последовательно).
+  {
+    const { reg } = makeTools();
+    let running = 0;
+    let maxRunning = 0;
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    for (const n of ['def1', 'def2']) {
+      reg.register({
+        name: n,
+        description: n,
+        parallel: true,
+        inputSchema: { type: 'object', properties: {} },
+        run: async () => {
+          running += 1;
+          maxRunning = Math.max(maxRunning, running);
+          await sleep(30);
+          running -= 1;
+          return { tool: n };
+        },
+      });
+    }
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'def1', {}), tc('2', 'def2', {})] },
+      { content: 'готово' },
+    ]);
+    const agent = createAgent({ llm, tools: reg, limits: { maxAgentSteps: 10 } });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(r.ok, 'default: ok');
+    assert.strictEqual(maxRunning, 1, 'default: maxConcurrentTools=1 → последовательно');
+    console.log('ok   - agent: maxConcurrentTools по умолчанию = 1 (последовательно)');
+  }
+
+  // 19) Партия больше maxConcurrentTools → последовательное выполнение.
+  {
+    const { reg } = makeTools();
+    let running = 0;
+    let maxRunning = 0;
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    for (const n of ['cap1', 'cap2', 'cap3']) {
+      reg.register({
+        name: n,
+        description: n,
+        parallel: true,
+        inputSchema: { type: 'object', properties: {} },
+        run: async () => {
+          running += 1;
+          maxRunning = Math.max(maxRunning, running);
+          await sleep(20);
+          running -= 1;
+          return { tool: n };
+        },
+      });
+    }
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'cap1', {}), tc('2', 'cap2', {}), tc('3', 'cap3', {})] },
+      { content: 'готово' },
+    ]);
+    const agent = createAgent({ llm, tools: reg, limits: { maxAgentSteps: 10, maxConcurrentTools: 2 } });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(r.ok, 'cap: ok');
+    assert.strictEqual(maxRunning, 1, 'cap: 3 > maxConcurrentTools=2 → последовательно');
+    assert.ok(r.steps.every((s) => s.parallel === false), 'cap: parallel=false');
+    console.log('ok   - agent: партия больше maxConcurrentTools → последовательно');
+  }
+
+  // 20) maxAgentTokens: по умолчанию 4096, явное значение, clamp 256..32768
+  //     (потолок генерации передаётся каждому LLM-вызову хода).
+  {
+    const { reg } = makeTools();
+    async function firstMaxTokens(limits) {
+      const llm = scriptedLlm([{ content: 'ок' }]);
+      const agent = createAgent({ llm, tools: reg, limits });
+      const r = await agent.run({ prompt: 't' });
+      assert.ok(r.ok, 'maxTokens: ok');
+      return llm.calls[0].opts.maxTokens;
+    }
+    assert.strictEqual(await firstMaxTokens({ maxAgentSteps: 5 }), 4096, 'maxTokens: default 4096');
+    assert.strictEqual(await firstMaxTokens({ maxAgentSteps: 5, maxAgentTokens: 2048 }), 2048, 'maxTokens: явное');
+    assert.strictEqual(await firstMaxTokens({ maxAgentSteps: 5, maxAgentTokens: 100 }), 256, 'maxTokens: clamp вниз 256');
+    assert.strictEqual(await firstMaxTokens({ maxAgentSteps: 5, maxAgentTokens: 100000 }), 32768, 'maxTokens: clamp вверх 32768');
+    console.log('ok   - agent: maxAgentTokens (default 4096, clamp 256..32768)');
+  }
+
+  // 21) Параллельные метаданные через обёртку tools.meta() (путь
+  //     main/workspace.js): у самого инструмента НЕТ parallel-флага —
+  //     meta() говорит parallel: true → параллельная партия.
+  {
+    const { reg } = makeTools();
+    let running = 0;
+    let maxRunning = 0;
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    for (const n of ['meta1', 'meta2']) {
+      reg.register({
+        name: n,
+        description: n,
+        inputSchema: { type: 'object', properties: {} },
+        run: async () => {
+          running += 1;
+          maxRunning = Math.max(maxRunning, running);
+          await sleep(30);
+          running -= 1;
+          return { tool: n };
+        },
+      });
+    }
+    const wrapper = {
+      call: (n, a) => reg.call(n, a),
+      openai: () => reg.openai(),
+      meta: (n) => {
+        const t = reg.get(n);
+        return t ? { name: t.name, description: t.description, parallel: true } : null;
+      },
+    };
+    const llm = scriptedLlm([
+      { toolCalls: [tc('1', 'meta1', {}), tc('2', 'meta2', {})] },
+      { content: 'готово' },
+    ]);
+    const agent = createAgent({ llm, tools: wrapper, limits: { maxAgentSteps: 10, maxConcurrentTools: 4 } });
+    const r = await agent.run({ prompt: 't' });
+    assert.ok(r.ok, 'meta: ok');
+    assert.strictEqual(maxRunning, 2, 'meta: параллельная партия через tools.meta()');
+    assert.ok(r.steps.every((s) => s.parallel === true), 'meta: parallel=true в шагах');
+    console.log('ok   - agent: параллельные метаданные через tools.meta()');
+  }
 }
 
 main().then(
