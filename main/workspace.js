@@ -88,6 +88,7 @@ function modelMetrics(result, reserve) {
     cached: asNumber(usage.prompt_tokens_details?.cached_tokens) ?? asNumber(timings.cache_n),
     context: asNumber(timings.n_ctx),
     occupied: processed !== null && reused !== null && generated !== null ? processed + reused + generated : null,
+    requestTokens: prompt !== null && (completion ?? generated) !== null ? prompt + (completion ?? generated) : null,
     promptRate: asNumber(timings.prompt_per_second),
     generationRate: asNumber(timings.predicted_per_second),
     generated,
@@ -194,6 +195,7 @@ function createWorkspace({ emit, getRegistry, getExtraTool = () => null, getWind
         });
       }
       if (step.kind === 'limit-raised') limit = step.to;
+      if (step.kind === 'retry') event('retry', { step: step.step, error: step.error });
       if (step.kind === 'compression') event('compression', { before: step.before, after: step.after });
       if (step.kind === 'limit-raised') event('limit', { from: step.from, limit });
     }
@@ -201,11 +203,11 @@ function createWorkspace({ emit, getRegistry, getExtraTool = () => null, getWind
       if (!summary) calls++;
       const id = seq + 1;
       const t0 = performance.now();
-      const reserve = asNumber(opts.maxTokens);
+      const reserve = asNumber(opts.reserveTokens ?? opts.maxTokens);
       const capacity = getContext();
       function withContext(result) {
         const metrics = modelMetrics(result, reserve);
-        return { ...metrics, context: metrics.context ?? capacity };
+        return { ...metrics, context: metrics.context ?? capacity, outputLimit: asNumber(opts.maxTokens) };
       }
       event('model', { id, state: 'running', summary, step: calls, limit, metrics: { reserve } });
       try {

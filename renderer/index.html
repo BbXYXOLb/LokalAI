@@ -73,7 +73,7 @@
             <div class="composer-actions">
               <input id="file-input" type="file" accept=".txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.ini,.py,.js,.css,.html,.png,.jpg,.jpeg,.docx,.doc,.odt,.rtf,.pptx,.ppt,.odp,.pdf,.pages,.xlsx,.xls,.ods,.odg" multiple hidden>
               <button id="attach" class="text-button" type="button" data-icon="clip">Прикрепить</button>
-              <span class="composer-spacer"></span>
+              <span class="composer-spacer"></span><select id="generation-chat-profile" aria-label="Профиль генерации" hidden></select>
               <button id="btn-continue" hidden data-icon="play">Продолжить</button>
               <button id="btn-abort" hidden data-icon="stop">Стоп</button>
               <button id="btn-send" class="primary" type="button" data-icon="send">Отправить</button>
@@ -139,8 +139,23 @@
         <div class="section-heading"><h1>Журналы</h1><button data-refresh="logs" data-icon="refresh">Обновить</button></div>
         <div class="page-content"><p class="muted">Время и источник недавних ошибок.</p><div id="logs-list" class="collection"></div></div>
       </section>
+      <section id="page-generation" class="page collection-page" hidden>
+        <div class="section-heading"><h1>Контекст и генерация</h1><button data-page="settings">Назад</button></div>
+        <div class="page-content">
+          <p id="generation-capacity"></p>
+          <p class="muted">Размер слота задаётся при запуске llama-server. Для его изменения требуется перезапуск двигателя вне LokalAI. Остальные настройки применяются к следующему запросу.</p>
+          <form id="generation-form">
+            <label for="generation-profile">Активный профиль</label>
+            <select id="generation-profile"></select>
+            <p class="muted">Изменения полей сохраняются в пользовательский профиль.</p>
+            <div id="generation-fields"></div>
+            <div class="button-row"><button type="submit">Сохранить</button><button type="button" id="generation-reset">Сбросить настройки</button></div>
+            <p id="generation-status" role="status"></p>
+          </form>
+        </div>
+      </section>
       <section id="page-settings" class="page collection-page" hidden>
-        <div class="section-heading"><h1>Настройки</h1></div>
+        <div class="section-heading"><h1>Настройки</h1><button data-page="generation">Контекст и генерация</button></div>
         <div class="page-content">
           <article class="card settings-card"><h2>Управление моделью</h2><div class="button-row"><button id="btn-load">Загрузить</button><button id="btn-unload">Выгрузить</button></div><label id="ollama-model-label" hidden>Модель Ollama <select id="ollama-model"></select></label><button id="ollama-add" type="button" hidden>Добавить модель</button>
           <form id="ollama-pull" hidden>
