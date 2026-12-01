@@ -10,7 +10,8 @@ const { buildTools } = require('../core/tools');
 const { createAgent } = require('../core/agent');
 
 function fixture(t) {
-  const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'lokalai-permissions-'));
+  const tempRoot = (fs.realpathSync.native || fs.realpathSync)(os.tmpdir());
+  const temp = fs.mkdtempSync(path.join(tempRoot, 'lokalai-permissions-'));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 }));
   const root = path.join(temp, 'Рабочий проект');
   const other = path.join(temp, 'Другой проект');

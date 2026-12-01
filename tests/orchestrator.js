@@ -195,7 +195,7 @@ test('LectureNotes на макете: локальный резервный пл
   });
   try {
     const run = await service.start({ convId, goal, constraints, config: settings({
-      project, planner: 'deepseek', attempts: 2, testCommand: 'node --version',
+      project, planner: 'deepseek', attempts: 2, testCommand: 'echo ok',
     }), providers: ['deepseek'] });
     assert.equal(run.status, 'paused');
     assert.equal(run.plannerUsed, 'local');

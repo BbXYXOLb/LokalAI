@@ -4,6 +4,8 @@ const assert = require('node:assert/strict');
 const { once } = require('node:events');
 const { createServer } = require('node:http');
 const { test } = require('node:test');
+const fs = require('node:fs');
+const path = require('node:path');
 const { createWorkspace, inspect, modelMetrics, attachmentPreviews, safeHistory } = require('../main/workspace');
 const config = require('../core/config');
 const llm = require('../core/llm');
@@ -34,7 +36,16 @@ test('маскирование параметров, результатов и �
   assert.deepEqual(attachmentPreviews([{ src: 'data:image/svg+xml;base64,AAAA' }, { src: 'data:image/png;base64,AAAA' }]), []);
 });
 
-test('локальные действия требуют подтверждения и отменяются перед вызовом', async () => {
+test('локальные действия требуют подтверждения и отменяются перед вызовом', async (t) => {
+  // Тест ожидает режим «подтверждение» по умолчанию: на время прогона
+  // отключаем пользовательскую политику инструментов и восстанавливаем её.
+  const policyPath = path.join(config.ROOT, 'data', 'workspace-tool-policy.json');
+  const previousPolicy = fs.existsSync(policyPath) ? fs.readFileSync(policyPath, 'utf8') : null;
+  t.after(() => {
+    if (previousPolicy === null) { try { fs.unlinkSync(policyPath); } catch { /* не создавалось */ } }
+    else fs.writeFileSync(policyPath, previousPolicy, 'utf8');
+  });
+  if (previousPolicy !== null) fs.unlinkSync(policyPath);
   const journal = [];
   let answer = 0;
   let calls = 0;

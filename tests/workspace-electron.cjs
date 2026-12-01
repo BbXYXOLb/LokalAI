@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { once } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
 const fs = require('node:fs/promises');
+const { realpathSync } = require('node:fs');
 const { createServer } = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
@@ -11,7 +12,8 @@ const { _electron } = require('playwright');
 
 async function main() {
   const root = path.join(__dirname, '..');
-  const copy = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalai-workspace-electron-'));
+  const tmpBase = (realpathSync.native || realpathSync)(os.tmpdir());
+  const copy = await fs.mkdtemp(path.join(tmpBase, 'lokalai-workspace-electron-'));
   const requests = [];
   let electron;
   async function closeApplication() {
