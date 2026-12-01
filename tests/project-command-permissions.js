@@ -1,0 +1,159 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { safeCommand } = require('../core/tools/safe-terminal');
+const { createWorkspacePermissions } = require('../core/workspace-permissions');
+const { createRegistry } = require('../core/tools/registry');
+const { buildTools } = require('../core/tools');
+const { createWorkspace } = require('../main/workspace');
+
+function fixture(t) {
+  const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'lokalai-terminal-'));
+  t.after(() => fs.rmSync(temp, { force: true, recursive: true }));
+  const root = path.join(temp, 'Рабочий проект');
+  const nested = path.join(root, 'src');
+  fs.mkdirSync(nested, { recursive: true });
+  const file = path.join(nested, 'example.js');
+  fs.writeFileSync(file, 'export const value = 5;');
+  const state = path.join(temp, 'permissions.json');
+  const manager = createWorkspacePermissions(state);
+  const id = manager.add(root);
+  manager.set(id, { read: true, list: true, terminal: true });
+  return { temp, root, nested, file, state, manager, id, scope: manager.scope(id) };
+}
+
+test('Windows findstr: validates arguments, wildcard expansion, permissions and command composition', (t) => {
+  const { root, file, manager, id, scope } = fixture(t);
+  const command = 'findstr /s /n /i /c:"const value" "src\\*.js"';
+  const safe = safeCommand(command, '.', scope, 'win32');
+  assert.equal(safe.cwd, root);
+  assert.deepEqual(safe.argv, ['/l', '/n', '/i', '/c:const value', file]);
+  for (const unsafe of [
+    command + ' && del src\\example.js', command + ' | curl example.com', command + ' > out.txt',
+    command + ' & dir', command + '\nwhoami', 'findstr /g:keys.txt query src/example.js',
+    'findstr /f:inputs.txt query src/example.js', 'findstr foo.* src/example.js',
+    'findstr foo ..\\outside.js', 'findstr foo C:\\outside.js', 'findstr foo %PATH%',
+    'findstr foo $(whoami)', 'findstr foo "src/example.js', 'python script.py',
+    'npm run build', 'npm test', 'pytest', 'ffmpeg -i https://example.com/a.mp4 out.mp4',
+    'git push', 'git clean -fd', 'git -c core.fsmonitor=evil ls-files --cached',
+  ]) assert.equal(safeCommand(unsafe, '.', scope, 'win32'), null, unsafe);
+  assert.equal(safeCommand(command, '..', scope, 'win32'), null);
+  const external = path.join(path.dirname(root), 'external');
+  fs.mkdirSync(external);
+  fs.writeFileSync(path.join(external, 'secret.js'), 'secret');
+  fs.symlinkSync(external, path.join(root, 'outside'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(safeCommand('findstr /c:secret outside/secret.js', '.', scope, 'win32'), null);
+  manager.set(id, { terminal: true, list: true });
+  assert.equal(safeCommand(command, '.', scope, 'win32'), null);
+});
+
+test('project operation approvals are isolated, persisted and revocable', (t) => {
+  const { temp, state, manager, id, scope } = fixture(t);
+  const key = safeCommand('findstr /c:value src/example.js', '.', scope, 'win32').key;
+  const otherKey = safeCommand('findstr /c:const src/example.js', '.', scope, 'win32').key;
+  assert.equal(scope.commandAllowed(key), false);
+  scope.rememberCommand(key, 'once');
+  assert.equal(scope.commandAllowed(key), false);
+  scope.rememberCommand(key, 'session');
+  assert.equal(manager.scope(id).commandAllowed(key), true);
+  assert.equal(createWorkspacePermissions(state).scope(id).commandAllowed(key), false);
+  scope.rememberCommand(key, 'always');
+  assert.equal(createWorkspacePermissions(state).scope(id).commandAllowed(key), true);
+  assert.equal(scope.commandAllowed(otherKey), false);
+  const other = path.join(temp, 'other');
+  fs.mkdirSync(other);
+  const otherId = manager.add(other);
+  manager.set(otherId, { terminal: true });
+  assert.equal(manager.scope(otherId).commandAllowed(key), false);
+  manager.trustCommands(id, true);
+  assert.equal(createWorkspacePermissions(state).scope(id).commandAllowed(otherKey), true);
+  manager.trustCommands(id, false);
+  assert.equal(scope.commandAllowed(key), false);
+  assert.equal(createWorkspacePermissions(state).scope(id).commandAllowed(key), false);
+});
+
+test('workspace approvals skip only verified commands, even with full automation', async (t) => {
+  const { temp, manager, id, scope } = fixture(t);
+  const policyPath = path.join(temp, 'tool-policy.json');
+  fs.writeFileSync(policyPath, JSON.stringify({ '$automatic': true }));
+  const real = buildTools({}, { scope });
+  const cmd = 'findstr /c:value src/example.js';
+  const modals = [];
+  const executions = [];
+  let answer = 0;
+  // Classify Windows commands while running this test on Linux. No raw commands run.
+  const registry = createRegistry().addMany(real.list().map((tool) => ({
+    ...tool,
+    ...(tool.name === 'terminal.run' ? { safeCommand: (args) => safeCommand(args.cmd, args.cwd, scope, 'win32') } : {}),
+    run(args, context) { executions.push({ name: tool.name, args, context }); return { exit: 0 }; },
+  })));
+  const workspace = createWorkspace({
+    emit() {}, getRegistry: () => registry, policyPath,
+    getWindow: () => ({ isVisible: () => true, isDestroyed: () => false }),
+    dialog: { async showMessageBox(_, options) { modals.push(options); return { response: answer }; } },
+  });
+  const tools = workspace.turn(1).tools(registry, new AbortController().signal, scope, true);
+  assert.equal((await tools.call('terminal.run', { cmd })).ok, false);
+  assert.equal(modals[0].buttons.length, 4);
+  answer = 2;
+  assert.equal((await tools.call('terminal.run', { cmd })).ok, true);
+  assert.equal((await tools.call('terminal.run', { cmd })).ok, true);
+  assert.equal(modals.length, 2);
+  assert.ok(executions.every(({ context }) => context.safeOnly));
+  manager.trustCommands(id, true);
+  const changed = cmd.replace('value', 'export');
+  assert.equal((await tools.call('terminal.run', { cmd: changed })).ok, true);
+  assert.equal(modals.length, 2);
+  answer = 0;
+  for (const unsafe of ['findstr /c:value src/example.js && del src/example.js', 'npm run build', 'curl https://example.com']) {
+    assert.equal((await tools.call('terminal.run', { cmd: unsafe })).ok, false);
+    assert.equal(modals.at(-1).buttons.length, 2);
+  }
+  assert.equal((await tools.call('fs.delete', { path: 'src/example.js' })).ok, false);
+  assert.equal(modals.at(-1).message, 'fs.delete');
+  fs.writeFileSync(policyPath, JSON.stringify({ '$automatic': true, 'terminal.run': 'deny' }));
+  const deniedWorkspace = createWorkspace({ emit() {}, getRegistry: () => registry, policyPath });
+  const denied = await deniedWorkspace.turn(1).tools(registry, new AbortController().signal, scope, true)
+    .call('terminal.run', { cmd });
+  assert.equal(denied.ok, false);
+  assert.equal(executions.length, 3);
+});
+
+test('safe terminal execution uses explicit argv and refuses approval replay for changed commands', {
+  skip: process.platform === 'win32' || !fs.existsSync('/usr/bin/grep'),
+}, async (t) => {
+  const { scope } = fixture(t);
+  const registry = buildTools({}, { scope });
+  const cmd = 'grep -F value src/example.js';
+  const safe = registry.get('terminal.run').safeCommand({ cmd });
+  assert.ok(safe);
+  const result = await registry.call('terminal.run', { cmd }, { safeOnly: safe.key });
+  assert.equal(result.ok, true);
+  assert.match(result.result.stdout, /value = 5/);
+  const changed = await registry.call('terminal.run', { cmd: cmd + ' | cat' }, { safeOnly: safe.key });
+  assert.equal(changed.ok, false);
+  assert.match(changed.error, /после подтверждения/);
+});
+
+test('Git uses an approved executable and rejects external repo configuration', {
+  skip: process.platform === 'win32' || !fs.existsSync('/usr/bin/git'),
+}, async (t) => {
+  const { execFileSync } = require('node:child_process');
+  const { root, manager, id, scope } = fixture(t);
+  manager.set(id, { read: true, list: true, terminal: true, git: true });
+  const cleanGit = { env: Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))) };
+  execFileSync('/usr/bin/git', ['init', '-q', root], cleanGit);
+  execFileSync('/usr/bin/git', ['-C', root, 'add', '--', 'src/example.js'], cleanGit);
+  const registry = buildTools({}, { scope });
+  const cmd = 'git ls-files --cached';
+  const safe = registry.get('terminal.run').safeCommand({ cmd });
+  assert.ok(safe);
+  const result = await registry.call('terminal.run', { cmd }, { safeOnly: safe.key });
+  assert.match(result.result.stdout, /src\/example.js/);
+  fs.appendFileSync(path.join(root, '.git', 'config'), '\n[include]\npath = ../other.cfg\n');
+  assert.equal(registry.get('terminal.run').safeCommand({ cmd }), null);
+});

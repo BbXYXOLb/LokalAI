@@ -132,14 +132,21 @@ function inventory(scope) {
   return files;
 }
 
+function checkedTestTool(scope, cmd, signal) {
+  const tool = createTerminalTools({ sandboxRoot: scope.root, check: scope.id && scope.check, scope, signal, maxOutputChars: 2000,
+    blockedPatterns: config.getConfig().safety?.blockedCommandPatterns })[0];
+  if (scope.id) {
+    scope.check('.', 'terminal');
+    if (!tool.safeCommand({ cmd, cwd: scope.root })) scope.check('.', 'git');
+  }
+  return tool;
+}
+
 function baseline(run, task, manager) {
   if (task.model !== 'local') return {};
   const scope = access(run, manager);
   for (const artifact of task.artifacts) scope.check(artifact, 'write');
-  if (scope.id && task.criteria.some(({ type }) => type === 'test')) {
-    scope.check('.', 'terminal');
-    scope.check('.', 'git');
-  }
+  if (scope.id && task.criteria.some(({ type }) => type === 'test')) checkedTestTool(scope, run.config.testCommand.trim());
   return Object.fromEntries(task.files.map((file) => [file, fileData(scope.root, file, true, scope)?.hash ?? null]));
 }
 
@@ -209,14 +216,9 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       if (!task.criteria.some(({ type }) => type === 'test')) return initial;
       const scope = access(run, workspacePermissions);
       const { root } = scope;
-      if (scope.id) {
-        scope.check('.', 'terminal');
-        scope.check('.', 'git');
-      }
       for (const file of task.files) fileData(root, file, false, scope);
       const cmd = run.config.testCommand.trim();
-      const testTool = createTerminalTools({ sandboxRoot: root, check: scope.id && scope.check, signal, maxOutputChars: 2000,
-        blockedPatterns: config.getConfig().safety?.blockedCommandPatterns })[0];
+      const testTool = checkedTestTool(scope, cmd, signal);
       const registry = createRegistry().register(testTool);
       const response = await tools(run.convId, registry, signal, scope).call('terminal.run', { cmd, cwd: root });
       if (!response.ok || response.result?.exit !== 0) {

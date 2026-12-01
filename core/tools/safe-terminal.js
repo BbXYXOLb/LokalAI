@@ -1,0 +1,109 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
+
+// The approved subset runs an OS executable directly. The original shell string
+// is never executed on this path, even if a file changes after approval.
+function words(command) {
+  if (typeof command !== 'string' || command.length > 2000 || /[\x00-\x1f&|<>^%!`$;'()]/.test(command)) return null;
+  const tokens = command.trim().match(/(?:[^\s"]|"[^"]*")+/g);
+  if (!tokens || tokens.join('').replace(/\s/g, '') !== command.replace(/\s/g, '')) return null;
+  return tokens.map((token) => token.replace(/"/g, ''));
+}
+
+function filesFor(scope, cwd, raw, recursive) {
+  const relative = raw.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!relative || relative.split('/').includes('..') || /:/.test(relative.replace(/^[a-z]:\//i, ''))) throw new Error('Неоднозначный путь');
+  if (path.isAbsolute(raw) && (recursive || /[*?]/.test(relative))) throw new Error('Абсолютный шаблон');
+  if (!recursive && !relative.includes('*') && !relative.includes('?')) {
+    const file = scope.check(path.resolve(cwd, relative), 'read');
+    if (!fs.statSync(file).isFile()) throw new Error('Требуется файл');
+    return [file];
+  }
+  const dirname = path.posix.dirname(relative);
+  const pattern = path.posix.basename(relative);
+  if (!/^[\p{L}\p{N}_. *?-]+$/u.test(pattern) || /[*?]/.test(dirname)) throw new Error('Неоднозначный шаблон');
+  const match = new RegExp('^' + [...pattern].map((c) => c === '*' ? '.*' : c === '?' ? '.' :
+    c.replace(/[.\\^$+(){}[\]|]/g, '\\$&')).join('') + '$', process.platform === 'win32' ? 'iu' : 'u');
+  const files = [];
+  const dirs = [path.resolve(cwd, dirname)];
+  let scanned = 0;
+  while (dirs.length) {
+    const dir = scope.check(dirs.pop(), 'list');
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (++scanned > 3000) throw new Error('Слишком много путей для безопасного поиска');
+      const target = path.join(dir, entry.name);
+      if (recursive && entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== 'node_modules') dirs.push(target);
+      else if (entry.isFile() && match.test(entry.name)) files.push(scope.check(target, 'read'));
+      if (files.length > 60) throw new Error('Слишком много файлов для безопасного поиска');
+    }
+  }
+  if (!files.length) throw new Error('Нет подходящих файлов');
+  return files;
+}
+
+function safeCommand(command, rawCwd, scope, platform = process.platform) {
+  if (!scope?.id) return null;
+  const tokens = words(command);
+  if (!tokens?.length) return null;
+  const [name, ...args] = tokens;
+  try {
+    const cwd = scope.check(rawCwd || '.', 'terminal');
+    if (!fs.statSync(cwd).isDirectory()) return null;
+    let executable;
+    let argv;
+    let git = false;
+    if (platform === 'win32' && /^(?:findstr)(?:\.exe)?$/i.test(name)) {
+      const flags = [];
+      const paths = [];
+      let pattern;
+      let literal = false;
+      for (const arg of args) {
+        if (/^\/[ilns]$/i.test(arg)) flags.push(arg.toLowerCase());
+        else if (/^\/c:.+/i.test(arg) && !pattern) {
+          pattern = arg.slice(3);
+          literal = true;
+        }
+        else if (!pattern && !arg.startsWith('/')) pattern = arg;
+        else if (pattern && !arg.startsWith('/')) paths.push(arg);
+        else return null;
+      }
+      if (!pattern || !paths.length || paths.length > 12) return null;
+      if (!literal && !flags.includes('/l') && /[.*\\[\]$]/.test(pattern)) return null;
+      const inputs = paths.flatMap((file) => filesFor(scope, cwd, file, flags.includes('/s')));
+      // Do not let findstr expand paths or interpret patterns as options/regex.
+      if (inputs.length > 60 || inputs.some((file) => /[*?]/.test(path.basename(file)))) return null;
+      executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'findstr.exe');
+      argv = ['/l', ...flags.filter((flag) => flag !== '/s' && flag !== '/l'), '/c:' + pattern, ...inputs];
+    } else if (platform !== 'win32' && name === 'grep' && args[0] === '-F' && args.length >= 3 && args.length <= 14 && !args[1].startsWith('-')) {
+      const inputs = args.slice(2).flatMap((file) => filesFor(scope, cwd, file, false));
+      if (inputs.length > 60) return null;
+      executable = '/usr/bin/grep';
+      argv = ['-F', '--', args[1], ...inputs];
+    } else if (name === 'git' && args.length === 2 &&
+        args[0] === 'ls-files' && args[1] === '--cached') {
+      scope.check(cwd, 'git');
+      scope.check(cwd, 'list');
+      // Stop discovery at the selected project and reject worktree redirection/config.
+      const dotGit = scope.check(path.join(cwd, '.git'), 'read');
+      const info = fs.lstatSync(dotGit);
+      if (!info.isDirectory()) return null;
+      const gitConfig = scope.check(path.join(dotGit, 'config'), 'read');
+      if (fs.statSync(gitConfig).size > 65536 ||
+          /^\s*\[\s*(?:include|includeIf)\b|^\s*(?:worktree|fsmonitor)\s*=/im.test(fs.readFileSync(gitConfig, 'utf8'))) return null;
+      scope.check(path.join(dotGit, 'index'), 'read');
+      executable = platform === 'win32' ? path.join(process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'cmd', 'git.exe') : '/usr/bin/git';
+      if (!fs.existsSync(executable)) return null;
+      git = true;
+      argv = ['--no-pager', '--no-optional-locks', '--git-dir=' + dotGit, '--work-tree=' + cwd, '-c', 'core.fsmonitor=false', 'ls-files', '--cached'];
+    } else return null;
+    const key = createHash('sha256').update(JSON.stringify([cwd, tokens])).digest('hex');
+    return { executable, argv, cwd, key, git };
+  } catch {
+    return null;
+  }
+}
+
+module.exports = { safeCommand };

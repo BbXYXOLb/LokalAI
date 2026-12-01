@@ -102,13 +102,13 @@ function createRegistry() {
     },
     // Выполнение инструмента. Никогда не бросает:
     //   { ok: true, result } | { ok: false, error }
-    async call(name, args) {
+    async call(name, args, context = {}) {
       const t = map[name];
       if (!t) return { ok: false, error: 'неизвестный инструмент: ' + name };
       const verr = validateArgs(t.inputSchema, args);
       if (verr) return { ok: false, error: verr };
       try {
-        const result = await t.run(args || {}, {});
+        const result = await t.run(args || {}, context);
         return { ok: true, result };
       } catch (e) {
         const result = { ok: false, error: String((e && e.message) || e) };

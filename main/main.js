@@ -623,6 +623,12 @@ function registerIpc() {
         if (!convId || remoteConversation(convId) || currentAbort) throw new Error('Выбор проекта доступен в локальном чате без активной задачи');
         projectPermissions.bind(convId, input.id);
       }
+      if (input.action === 'trust-commands') {
+        if (input.enabled !== true && projectPermissions.chat(activeProjectTurn ?? runningProject?.convId).active === input.id) {
+          currentAbort?.abort();
+        }
+        projectPermissions.trustCommands(input.id, input.enabled === true);
+      }
       if (input.action === 'save' || input.action === 'remove') {
         if (projectPermissions.chat(activeProjectTurn ?? runningProject?.convId).used.includes(input.id)) currentAbort?.abort();
         if (input.action === 'save') projectPermissions.set(input.id, input.permissions);
@@ -1559,7 +1565,7 @@ function initDb() {
     projectOrchestration = createProjectOrchestration({
       store, workspacePermissions: projectPermissions, providers: () => modelSettings, context: () => currentSlotContext,
       changed: (convId) => publish('project:changed', { convId }),
-      tools: (convId, registry, signal, scope) => workspace.turn(convId).tools(registry, signal, undefined, !!scope?.id || projectPermissions.hasProjects()),
+      tools: (convId, registry, signal, scope) => workspace.turn(convId).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects()),
       model: {
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),
         async external(convId, provider, text, signal, used) {

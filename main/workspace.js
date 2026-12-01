@@ -114,8 +114,8 @@ function attachmentPreviews(value) {
   });
 }
 
-function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindow, getContext = () => null, redactSecrets = (text) => text, dialog, shell }) {
-  const policyPath = path.join(config.ROOT, 'data', 'workspace-tool-policy.json');
+function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindow, getContext = () => null, redactSecrets = (text) => text, dialog, shell,
+  policyPath = path.join(config.ROOT, 'data', 'workspace-tool-policy.json') }) {
   let policy;
   let writes = Promise.resolve();
   async function readPolicy() {
@@ -250,9 +250,13 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           const provider = name.startsWith('delegate.') && typeof args?.provider === 'string' ? redactText(args.provider) : undefined;
           event('tool', { id, state: 'running', name, provider, description, args: redactSecrets(argsPreview.text), step: calls, limit });
           const start = performance.now();
-          const policy = await mode(name);
-          const unrestricted = /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
-          const selected = policy !== 'deny' && unrestricted && hasProjects ? 'confirm' : policy;
+          let selected = await mode(name);
+          const restricted = (hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
+          const safe = selected !== 'deny' && restricted && scope?.id ? tool?.safeCommand?.(args) : null;
+          if (selected !== 'deny') {
+            if (restricted) selected = safe && scope.commandAllowed(safe.key) ? 'allow' : 'confirm';
+            if (scope?.id && ['fs.delete', 'fs.move'].includes(name)) selected = 'confirm';
+          }
           let response;
           let state;
           if (signal.aborted) state = 'stopped';
@@ -268,16 +272,19 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
                   type: 'warning',
                   title: 'Подтверждение действия',
                   message: name,
-                  detail: (unrestricted && hasProjects
+                  detail: (safe ? 'Проверенная команда в папке ' + safe.cwd + '\n\n' : restricted
                     ? 'Команда получает права процесса LokalAI и может читать, изменять и передавать данные за пределами проекта. Проверьте команду и её скрипты.\n\n' : '') +
                     description + '\n\n' + exact.text,
-                  buttons: ['Отклонить', 'Выполнить один раз'],
+                  buttons: safe ? ['Отклонить', 'Разрешить один раз', 'На текущую сессию', 'Всегда для проекта'] :
+                    ['Отклонить', 'Выполнить один раз'],
                   defaultId: 0,
                   cancelId: 0,
                   noLink: true,
                   signal,
                 });
-                if (answer.response !== 1) state = 'denied';
+                const choice = [null, 'once', 'session', 'always'][answer.response];
+                if (!choice || (!safe && choice !== 'once')) state = 'denied';
+                else if (safe && !signal.aborted) scope.rememberCommand(safe.key, choice);
               }
             } catch {
               state = 'denied';
@@ -285,7 +292,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           }
           if (signal.aborted) state = 'stopped';
           if (!state) {
-            const call = () => signal.aborted ? { ok: false, error: 'Действие остановлено' } : registry.call(name, args);
+            const call = () => signal.aborted ? { ok: false, error: 'Действие остановлено' } : registry.call(name, args, safe ? { safeOnly: safe.key } : undefined);
             response = scope ? await scope.run(call, async (request) => {
               const owner = getWindow();
               if (signal.aborted || !owner || owner.isDestroyed() || !owner.isVisible()) return null;

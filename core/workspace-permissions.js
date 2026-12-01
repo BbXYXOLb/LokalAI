@@ -44,6 +44,7 @@ function createWorkspacePermissions(file) {
     data = { projects: {}, chats: {} };
   }
   const session = new Map();
+  const commandSession = new Map();
   function save() {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const temp = file + '.' + randomUUID() + '.tmp';
@@ -91,6 +92,16 @@ function createWorkspacePermissions(file) {
     if (!project) throw new Error('Рабочая директория недоступна');
     update(() => { project.permissions = Object.fromEntries(kinds.map((kind) => [kind, permissions?.[kind] === true])); });
     session.delete(id);
+    commandSession.delete(id);
+  }
+  function trustCommands(id, enabled) {
+    if (!get(id)) throw new Error('Рабочая директория недоступна');
+    update(() => {
+      const project = get(id);
+      project.trustedCommands = enabled === true;
+      if (!enabled) delete project.commandApprovals;
+    });
+    if (!enabled) commandSession.delete(id);
   }
   function remove(id) {
     if (!get(id)) return;
@@ -100,6 +111,7 @@ function createWorkspacePermissions(file) {
       for (const state of Object.values(data.chats)) if (state.active === id) state.active = null;
     });
     session.delete(id);
+    commandSession.delete(id);
   }
   function scope(id, ceiling = kinds) {
     const root = get(id)?.root;
@@ -126,6 +138,22 @@ function createWorkspacePermissions(file) {
     }
     return {
       id, root, check,
+      commandAllowed(key) {
+        const project = get(id);
+        return available('terminal') && !!(project?.trustedCommands || project?.commandApprovals?.includes(key) ||
+          commandSession.get(id)?.has(key));
+      },
+      rememberCommand(key, choice) {
+        if (!available('terminal') || !/^[a-f0-9]{64}$/.test(key)) return;
+        if (choice === 'session') {
+          if (!commandSession.has(id)) commandSession.set(id, new Set());
+          commandSession.get(id).add(key);
+        }
+        if (choice === 'always') update(() => {
+          const project = get(id);
+          project.commandApprovals = [...new Set([...(project.commandApprovals || []), key])];
+        });
+      },
       permissions: () => kinds.filter(available),
       inherit: () => scope(id, kinds.filter(available)),
       async run(call, ask) {
@@ -156,7 +184,7 @@ function createWorkspacePermissions(file) {
     };
   }
   return {
-    add, bind, set, remove, get, chat, scope,
+    add, bind, set, remove, get, chat, scope, trustCommands,
     chatsFor: (id) => Object.entries(data.chats).filter(([, state]) => state.used.includes(id)).map(([chatId]) => chatId),
     hasProjects: () => Object.keys(data.projects).length > 0 || !!data.retiredRoots?.length,
     protect(target, operation) {
@@ -185,6 +213,7 @@ function createWorkspacePermissions(file) {
     canShare: (convId) => chat(convId).used.every((id) => get(id)?.permissions.share === true),
     list: () => Object.values(data.projects).map((project) => ({
       ...project,
+      sessionCommandCount: commandSession.get(project.id)?.size || 0,
       sessionPermissions: [...(session.get(project.id) || [])],
       available: (() => { try { const identity = probe(project.root, 'list'); return !!identity?.isDirectory() && identity.dev === project.device && identity.ino === project.inode; } catch { return false; } })(),
       chats: Object.entries(data.chats).filter(([, state]) => state.active === project.id).map(([id]) => id),

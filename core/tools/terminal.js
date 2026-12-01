@@ -2,7 +2,8 @@
 // Терминал: одноразовые команды через child_process (ARCHITECTURE.md §8).
 // Интерактивные сессии (node-pty) — позже; здесь только run(cmd) → {stdout,stderr,exit}.
 const path = require('path');
-const { exec } = require('child_process');
+const { exec, execFile } = require('child_process');
+const { safeCommand } = require('./safe-terminal');
 
 function isBlocked(cmd, patterns) {
   const c = ' ' + String(cmd).replace(/\s+/g, ' ').trim() + ' ';
@@ -26,41 +27,48 @@ function createTerminalTools(opts = {}) {
     return str.slice(0, maxOutputChars) + '\n…(обрезано, всего ' + str.length + ' символов)';
   }
 
-  const runCmd = (args) =>
+  const checked = (args) => isBlocked(args?.cmd, blockedPatterns) ? null : safeCommand(args?.cmd, args?.cwd, opts.scope);
+
+  const runCmd = (args, context) =>
     new Promise((resolve) => {
       const cmd = String((args && args.cmd) || '').trim();
-      const cwd = opts.check ? opts.check(args?.cwd || '.', 'terminal') : args && args.cwd ? path.resolve(args.cwd) : path.resolve(sandboxRoot);
-      if (opts.check) opts.check(cwd, 'git');
+      const safe = context?.safeOnly ? checked(args) : null;
+      if (context?.safeOnly && (!safe || safe.key !== context.safeOnly)) throw new Error('Команда или её область изменилась после подтверждения');
+      const cwd = safe?.cwd || (opts.check ? opts.check(args?.cwd || '.', 'terminal') : args && args.cwd ? path.resolve(args.cwd) : path.resolve(sandboxRoot));
+      if (opts.check && !safe) opts.check(cwd, 'git');
       opts.protect?.(cwd, 'terminal');
       const t0 = Date.now();
-      exec(
-        cmd,
-        {
-          cwd,
-          shell,
-          timeout: timeoutMs,
-          maxBuffer: 8 * 1024 * 1024,
-          windowsHide: true,
-          ...(opts.signal ? { signal: opts.signal } : {}),
-        },
-        (error, stdout, stderr) => {
-          if (error) {
-            const timedOut = error.killed || /timeout/i.test(String(error.message));
-            if (timedOut) {
-              resolve({ stdout: trimOutput(stdout), stderr: trimOutput(stderr), exit: null, ms: Date.now() - t0, timeout: true });
-              return;
-            }
-            resolve({
-              stdout: trimOutput(stdout),
-              stderr: trimOutput(stderr),
-              exit: error.code != null ? Number(error.code) : 1,
-              ms: Date.now() - t0,
-            });
+      const environment = safe?.git ? {
+        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))),
+        GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+      } : undefined;
+      const options = {
+        cwd,
+        ...(safe ? { env: environment } : { shell }),
+        timeout: timeoutMs,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      };
+      const finished = (error, stdout, stderr) => {
+        if (error) {
+          const timedOut = error.killed || /timeout/i.test(String(error.message));
+          if (timedOut) {
+            resolve({ stdout: trimOutput(stdout), stderr: trimOutput(stderr), exit: null, ms: Date.now() - t0, timeout: true });
             return;
           }
-          resolve({ stdout: trimOutput(stdout), stderr: trimOutput(stderr), exit: 0, ms: Date.now() - t0 });
+          resolve({
+            stdout: trimOutput(stdout),
+            stderr: trimOutput(stderr),
+            exit: error.code != null ? Number(error.code) : 1,
+            ms: Date.now() - t0,
+          });
+          return;
         }
-      );
+        resolve({ stdout: trimOutput(stdout), stderr: trimOutput(stderr), exit: 0, ms: Date.now() - t0 });
+      };
+      if (safe) execFile(safe.executable, safe.argv, options, finished);
+      else exec(cmd, options, finished);
     });
 
   return [
@@ -76,10 +84,11 @@ function createTerminalTools(opts = {}) {
         },
         required: ['cmd'],
       },
-      run(args) {
+      safeCommand: checked,
+      run(args, context) {
         const blocked = isBlocked(args.cmd, blockedPatterns);
         if (blocked) throw new Error('команда заблокирована паттерном: ' + blocked);
-        return runCmd(args);
+        return runCmd(args, context);
       },
     },
   ];

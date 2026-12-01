@@ -41,7 +41,7 @@ function buildTools(cfg, opts = {}) {
     check, protect, sandboxRoot, allowedReadPaths: safety.allowedReadPaths, allowedWritePaths: safety.allowedWritePaths,
   });
   const termList = terminalTools.createTerminalTools({
-    check, protect, sandboxRoot,
+    check, protect, sandboxRoot, scope: opts.scope,
     timeoutMs: 60000,
     maxOutputChars: limits.maxToolResultChars || 20000,
     blockedPatterns: safety.blockedCommandPatterns || [],
@@ -49,10 +49,8 @@ function buildTools(cfg, opts = {}) {
 
   const projList = projectTools.createProjectTools({
     check, protect, projectsDir,
-    runTerminal: (cmd, cwd) => {
-      const tool = registry.get('terminal.run');
-      return tool.run({ cmd, cwd });
-    },
+    runTerminal: (cmd, cwd, context) => registry.get('terminal.run').run({ cmd, cwd }, context),
+    safeTerminal: (cmd, cwd) => registry.get('terminal.run').safeCommand({ cmd, cwd }),
   });
 
   const browserList = browser.tools.map((t) => Object.assign({}, t));

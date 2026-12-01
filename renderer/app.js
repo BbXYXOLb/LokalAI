@@ -404,7 +404,7 @@ function showToolAutomation(enabled) {
   button.setAttribute('aria-pressed', String(enabled));
   button.disabled = false;
   $('#tool-automation-info').textContent = enabled
-    ? 'Включён. Все разрешённые инструменты выполняются автоматически.'
+    ? 'Включён. Разрешённые инструменты выполняются автоматически с учётом правил рабочей директории.'
     : 'Выключен. При включении команды, изменения файлов и отправка данных исполнителям выполняются без запроса. Запреты действуют в обоих режимах.';
 }
 
@@ -771,7 +771,16 @@ async function refreshProjectPermissions(input) {
       run(() => refreshProjectPermissions({ action: 'save', id: dir.id,
         permissions: Object.fromEntries(Object.entries(inputs).map(([key, checkbox]) => [key, checkbox.checked])) }));
     };
-    card.append(fields, save, open, remove);
+    const trust = element('button', '', dir.trustedCommands ? 'Отозвать доверие безопасным командам' : 'Разрешить безопасные команды для этого проекта');
+    trust.type = 'button';
+    trust.setAttribute('aria-pressed', String(dir.trustedCommands === true));
+    trust.disabled = !dir.available;
+    trust.onclick = () => run(() => refreshProjectPermissions({ action: 'trust-commands', id: dir.id, enabled: !dir.trustedCommands }));
+    const reset = element('button', '', 'Сбросить запомненные команды');
+    reset.type = 'button';
+    reset.hidden = dir.trustedCommands === true || !(dir.commandApprovals?.length || dir.sessionCommandCount);
+    reset.onclick = () => run(() => refreshProjectPermissions({ action: 'trust-commands', id: dir.id, enabled: false }));
+    card.append(fields, save, open, remove, trust, reset);
     return card;
   }));
   projectControls();
