@@ -470,3 +470,10 @@
   SQLite-хэндлы перед rm, retry EPERM/EBUSY). Обновлены README/
   PROGRESS/ARCHITECTURE.
 - 2026-11-29: Базовый фикс: const messages → let (сжатие внутри цикла, stack trace agent.js:174) + data/errors.log (core/error-log.js) + reason=agent-error. RUN-ALL PASS (11), Telegram 18/18.
+
+## Интеграция параллельных изменений
+
+- База аудита — `main` на `265a8b9`. В ней уже были Agent Workspace, погода, параллельные пакеты инструментов чтения, веб-поиск, LAN Remote control, Telegram Remote Assistant и точка загрузки локального Telegram Personal Assistant.
+- Сначала добавлена `feature/generation-settings` (`90b1f19`, `5101adc`, `cfd666e`, `72046d7`), затем `feature/provider-delegation` (`6619d2b`, `d41e851`). Обе истории сохранены в merge-коммитах.
+- `installer-download` (`9d375c8`) содержит готовые EXE, ZIP и контрольные суммы прежних сборок. Исходники установщика и workflow выпуска уже находятся в `main`. Публичный список GitHub на момент аудита показывал 0 открытых и 0 закрытых Pull Requests.
+- Код Telegram Personal Assistant ищется в локальном проекте `data/projects/telegram-personal-assistant`. В удалённых ветках доступна точка подключения, а файлы локального проекта не отслеживаются.

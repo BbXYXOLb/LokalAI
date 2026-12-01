@@ -8,7 +8,7 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) ('lokalai-release-' + [guid]::NewG
 New-Item -ItemType Directory -Path $stage | Out-Null
 try {
     foreach ($entry in @('core','config','main','renderer','telegram','launcher','package.json','package-lock.json','README.md',
-        'INSTALL_WINDOWS_RU.md','DOCUMENTS_RU.md','REMOTE_CONTROL_RU.md','MODEL_NETWORK_RU.md','WORKSPACE_RU.md')) {
+        'INSTALL_WINDOWS_RU.md','DOCUMENTS_RU.md','REMOTE_CONTROL_RU.md','MODEL_NETWORK_RU.md','WORKSPACE_RU.md','GENERATION_RU.md')) {
         Copy-Item (Join-Path $source $entry) -Destination $stage -Recurse
     }
     $setup = Join-Path $stage 'installer'
