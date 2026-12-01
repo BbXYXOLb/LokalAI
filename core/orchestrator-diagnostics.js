@@ -17,7 +17,7 @@ const messages = {
   'recovery': 'Не удалось восстановить или изменить сохранённый план.',
 };
 const codes = new Set(['EACCES', 'EPERM', 'ENOENT', 'ACCESS_DENIED', 'ENOSPC', 'ERR_SQLITE_ERROR',
-  'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN']);
+  'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET']);
 
 function report(error, phase, { convId, taskId } = {}) {
   const err = error instanceof Error ? error : new Error('Rejected operation');
@@ -34,14 +34,16 @@ function report(error, phase, { convId, taskId } = {}) {
   if (!Object.hasOwn(messages, phase)) phase = 'submission';
   const reason = ['length', 'repetition', 'aborted', 'llm-error', 'generation-loop', 'max-steps', 'output-limit',
     'workspace-permission', 'same-action-repeated', 'action-cycle'].includes(err.stopReason) ? err.stopReason : null;
+  const planField = phase === 'plan-validation' && /^(?:JSON|tasks(?:\[\d{1,2}\])?(?:\.(?:files|artifacts|criteria)\[\d{1,2}\](?:\.path)?)?)$/.test(err.field)
+    ? err.field : null;
   const id = randomUUID();
   const names = new Set(['Error', 'SyntaxError', 'TypeError', 'RangeError', 'AbortError']);
   const exception = names.has(err.name) ? err.name : 'Error';
   return { id, component: phase === 'ipc' ? 'Electron IPC' : phase === 'workspace' ? 'Workspace Manager' :
     phase === 'database' ? 'SQLite' : 'Task Orchestrator', phase,
     taskId: typeof taskId === 'string' && /^[a-f0-9-]{36}$/i.test(taskId) ? taskId : id,
-    convId: Number.isSafeInteger(convId) ? convId : null, exception, code, httpStatus, reason, at: Date.now(), stack,
-    message: messages[phase] + (httpStatus ? ' HTTP ' + httpStatus + '.' : '') };
+    convId: Number.isSafeInteger(convId) ? convId : null, exception, code, httpStatus, reason, planField, at: Date.now(), stack,
+    message: (code === 'PROJECT_BUDGET' ? 'Исчерпан общий бюджет токенов проекта.' : messages[phase]) + (planField ? ' Поле: ' + planField + '.' : '') + (httpStatus ? ' HTTP ' + httpStatus + '.' : '') };
 }
 
 module.exports = { report };

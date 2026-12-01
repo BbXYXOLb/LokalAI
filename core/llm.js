@@ -92,6 +92,9 @@ function completionRequest(messages, opts, stream) {
       if (opts[option] != null) body[wire] = opts[option];
     }
     if (['on', 'off'].includes(opts.thinking)) body.chat_template_kwargs = { enable_thinking: opts.thinking === 'on' };
+    if (Number.isSafeInteger(opts.reasoningBudgetTokens) && opts.reasoningBudgetTokens >= 0) {
+      body.reasoning_budget_tokens = opts.reasoningBudgetTokens;
+    }
   }
   if (opts.maxTokens != null) body.max_tokens = opts.maxTokens;
   if (opts.stop) body.stop = opts.stop;

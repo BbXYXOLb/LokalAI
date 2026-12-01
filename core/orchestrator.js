@@ -78,7 +78,7 @@ function parseModelJson(text) {
 function validatePlan(input, config, providers = [], root) {
   let raw;
   try { raw = parseModelJson(input); }
-  catch (error) { throw new PlanValidationError('JSON', error.message); }
+  catch { throw Object.assign(new SyntaxError('Некорректный JSON плана'), { field: 'JSON' }); }
   const key = (file) => root && (process.platform === 'win32' || path.win32.isAbsolute(root) && !root.startsWith('/')) ? file.toLowerCase() : file;
   if (!raw || !Array.isArray(raw.tasks) || !raw.tasks.length || raw.tasks.length > config.maxTasks) {
     throw new Error('План должен содержать от 1 до ' + config.maxTasks + ' подзадач');
@@ -188,6 +188,13 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   const active = new Map();
   const save = (run) => { store.saveOrchestration(run); changed(run.convId); };
 
+  const canRetry = (run, task) => task.attempts - (task.retryFrom || 0) < run.config.attempts;
+  function pause(task, recoverable) {
+    task.recoverable = recoverable && task.model === 'local' && !task.criteria.some(({ type }) => type === 'test');
+    task.status = 'paused';
+    task.error = 'Работа прервана. Сохранена последняя контрольная точка.';
+  }
+
   function get(convId) {
     const run = store.getOrchestration(convId);
     if (!run || active.has(convId)) return run;
@@ -195,8 +202,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     for (const task of run.tasks) {
       if (!['running', 'verifying'].includes(task.status)) continue;
       interrupted = true;
-      task.status = 'paused';
-      task.error = 'Работа прервана. Проверьте файлы перед повтором этапа.';
+      pause(task, true);
     }
     if (interrupted) {
       run.status = 'paused';
@@ -214,6 +220,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     const run = { id: taskId || randomUUID(), convId, workspaceId, root, goal: requiredText(goal, 12000, 'цель'),
       constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project,
       config, providers, status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
+      localTokens: submissionId && previous?.submissionId === submissionId ? previous.localTokens || 0 : 0,
       providerRequests: submissionId && previous?.submissionId === submissionId ? previous.providerRequests : 0 };
     active.set(convId, new Map());
     try {
@@ -242,10 +249,11 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     return run;
   }
 
-  async function work(run, task, signal) {
+  async function work(run, task, signal, projectSignal) {
     task.startedAt = Date.now();
     task.status = 'running';
     task.attempts++;
+    delete task.recoverable;
     save(run);
     const cancelled = () => signal.aborted;
     let phase = 'stage-start';
@@ -277,10 +285,10 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         task.error = task.diagnostic.message;
         run.errors.push({ task: task.id, error: task.error, at: Date.now() });
         if (run.errors.length > 100) run.errors.shift();
-        task.status = error.code !== 'ACCESS_DENIED' && task.model === 'local' && task.attempts - (task.retryFrom || 0) < run.config.attempts ? 'pending' : 'blocked';
+        task.status = !['ACCESS_DENIED', 'PROJECT_BUDGET'].includes(error.code) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
       }
     } finally {
-      if (cancelled()) task.status = 'paused';
+      if (cancelled()) pause(task, projectSignal?.aborted);
       task.durationMs += Date.now() - task.startedAt;
       save(run);
     }
@@ -301,10 +309,13 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           task.error = task.diagnostic.message;
         }
       }
-      for (const task of run.tasks.filter((item) => item.status === 'paused' && item.model === 'local' && item.baseline && item.checkpoint?.length &&
-        !item.criteria.some(({ type }) => type === 'test'))) {
+      for (const task of run.tasks.filter((item) => item.status === 'paused' && item.recoverable)) {
         if (signal?.aborted || task.dependencies.some((id) => !run.tasks.some((dep) => dep.id === id && dep.status === 'done'))) continue;
         try {
+          if (!task.baseline || !task.checkpoint?.length) {
+            task.status = canRetry(run, task) ? 'pending' : 'blocked';
+            continue;
+          }
           task.result = await verify(run, task, { progress: true }, signal);
           task.status = 'done';
           task.completedAt = Date.now();
@@ -312,6 +323,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         } catch (error) {
           task.diagnostic = failure(error, 'stage-verification', run);
           task.error = task.diagnostic.message;
+          if (!signal?.aborted) task.status = error.code !== 'ACCESS_DENIED' && canRetry(run, task) ? 'pending' : 'blocked';
         }
       }
       run.status = 'running';
@@ -329,11 +341,14 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           const job = { task, controller };
           running.set(task.id, job);
           const cancellation = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-          job.promise = work(run, task, cancellation).finally(() => running.delete(task.id));
+          job.promise = work(run, task, cancellation, signal).finally(() => running.delete(task.id));
         }
         if (!running.size) break;
         await Promise.race([...running.values()].map(({ promise }) => promise));
       }
+    } catch (error) {
+      for (const { controller } of running.values()) controller.abort();
+      throw error;
     } finally {
       await Promise.allSettled([...running.values()].map(({ promise }) => promise));
       active.delete(convId);
@@ -381,7 +396,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     } else {
       const task = run.tasks.find(({ id }) => id === taskId);
       if (!task || !['pause', 'retry'].includes(action) || task.status === 'done') throw new Error('Недоступная операция этапа');
-      if (action === 'pause') task.status = 'paused';
+      if (action === 'pause') pause(task, false);
       else {
         if (!['paused', 'blocked'].includes(task.status)) throw new Error('Этап не требует повторного запуска');
         task.status = 'pending';

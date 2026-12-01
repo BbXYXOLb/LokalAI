@@ -131,6 +131,8 @@ test('SQLite восстанавливает контрольные точки, �
     service.modify(convId, 'asr', 'pause');
     const paused = await running;
     assert.equal(paused.tasks[1].status, 'paused');
+    await service.resume(convId);
+    assert.deepEqual(calls, ['ocr', 'asr']);
     // Simulate an interrupted persisted operation after a process exit.
     paused.status = 'running';
     paused.tasks[1].status = 'running';
@@ -139,9 +141,6 @@ test('SQLite восстанавливает контрольные точки, �
     store = createStore(file);
     service = open();
     assert.equal(service.get(convId).tasks[1].status, 'paused');
-    await service.resume(convId);
-    assert.deepEqual(calls, ['ocr', 'asr']);
-    service.modify(convId, 'asr', 'retry');
     const done = await service.resume(convId);
     assert.equal(done.status, 'done');
     assert.deepEqual(calls, ['ocr', 'asr', 'asr', 'export']);
@@ -258,6 +257,7 @@ test('Progress Guard прекращает уникальное длинное р
   const store = createStore(':memory:');
   const convId = store.createConversation();
   const thinkModes = [];
+  const reasoningBudgets = [];
   let calls = 0;
   const service = createProjectOrchestration({
     store, tools: (_, registry) => registry, context: () => 16384,
@@ -266,6 +266,7 @@ test('Progress Guard прекращает уникальное длинное р
       if (!opts.tools) return { content: JSON.stringify({ tasks: [step('broken')] }) };
       calls++;
       thinkModes.push(opts.thinking);
+      reasoningBudgets.push(opts.reasoningBudgetTokens);
       opts.onReasoningDelta(Array.from({ length: 600 }, (_, i) => 'Размышление ' + i).join(' '));
       assert.equal(opts.signal.aborted, true);
       return { aborted: true, reasoning: 'Не подтверждено' };
@@ -278,6 +279,7 @@ test('Progress Guard прекращает уникальное длинное р
     assert.equal(result.tasks[0].attempts, 2);
     assert.equal(calls, 2);
     assert.deepEqual(thinkModes, ['auto', 'off']);
+    assert.deepEqual(reasoningBudgets, [384, 0]);
     assert.match(result.tasks[0].error, /Лимит/);
     await service.resume(convId);
     assert.equal(calls, 2);
@@ -319,4 +321,72 @@ test('этап с артефактом блокируется до вызова 
   assert.equal(run.tasks[1].attempts, 0);
   assert.equal(calls, 1);
   assert.deepEqual(fs.readdirSync(root), []);
+});
+
+test('повторное чтение с тем же SHA-256 не возвращает текст и не сбрасывает лимит бездействия', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-orchestration-read-'));
+  const { createWorkspacePermissions } = require('../core/workspace-permissions');
+  const workspacePermissions = createWorkspacePermissions(path.join(root, '.permissions.json'));
+  const workspaceId = workspacePermissions.add(root);
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const convId = store.createConversation();
+  workspacePermissions.bind(convId, workspaceId);
+  workspacePermissions.set(workspaceId, { read: true, list: true, edit: true, create: true });
+  fs.writeFileSync(path.join(root, 'read.txt'), 'Проверяемое содержимое');
+  let calls = 0;
+  const service = createProjectOrchestration({
+    store, workspacePermissions, tools: (_, registry) => registry, context: () => 16384, providers: () => ({}),
+    model: { async local(messages, opts) {
+      if (!opts.tools) return { content: JSON.stringify({ tasks: [step('read')] }) };
+      calls++;
+      if (calls === 2) assert.match(messages.at(-1).content, /Проверяемое содержимое/);
+      if (calls === 3) {
+        assert.match(messages.at(-1).content, /"unchanged":true/);
+        assert.doesNotMatch(messages.at(-1).content, /Проверяемое содержимое/);
+      }
+      return { finishReason: 'tool_calls', toolCalls: [{ id: 'read-' + calls, name: 'fs.read', arguments: { path: 'read.txt' } }] };
+    } },
+  });
+  await service.start({ convId, root, workspaceId, goal: 'Прочитай и обнови файл',
+    config: settings({ attempts: 1, noProgress: 2 }), providers: [] });
+  const run = await service.resume(convId);
+  assert.equal(run.status, 'blocked');
+  assert.equal(calls, 3);
+  assert.equal(run.tasks[0].checkpoint.length, 1);
+});
+
+test('бюджет проекта сохраняется после перезапуска, ручной повтор лимит не сбрасывает', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-orchestration-budget-'));
+  const { createWorkspacePermissions } = require('../core/workspace-permissions');
+  const workspacePermissions = createWorkspacePermissions(path.join(root, '.permissions.json'));
+  const workspaceId = workspacePermissions.add(root);
+  const db = path.join(root, 'state.sqlite');
+  let store = createStore(db);
+  t.after(() => { store.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const convId = store.createConversation();
+  workspacePermissions.bind(convId, workspaceId);
+  workspacePermissions.set(workspaceId, { read: true, list: true, edit: true, create: true });
+  let calls = 0;
+  const reopen = () => createProjectOrchestration({
+    store, workspacePermissions, tools: (_, registry) => registry, context: () => 16384, providers: () => ({}), failure: report,
+    model: { async local(_messages, opts) {
+      calls++;
+      assert.ok(!opts.tools);
+      assert.ok(store.getOrchestration(convId).localTokens > 0);
+      return { content: JSON.stringify({ tasks: [step('budget')] }), usage: { total_tokens: 29999 } };
+    } },
+  });
+  await reopen().start({ convId, root, workspaceId, goal: 'Проверка бюджета', config: settings({ maxTasks: 1 }), providers: [] });
+  store.close();
+  store = createStore(db);
+  const service = reopen();
+  const blocked = await service.resume(convId);
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.localTokens, 29999);
+  assert.equal(blocked.tasks[0].diagnostic.code, 'PROJECT_BUDGET');
+  assert.equal(blocked.tasks[0].attempts, 1);
+  service.modify(convId, 'budget', 'retry');
+  assert.equal((await service.resume(convId)).status, 'blocked');
+  assert.equal(calls, 1);
 });
