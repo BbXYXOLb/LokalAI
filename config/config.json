@@ -77,5 +77,34 @@
   },
   "mcp": {
     "servers": []
+  },
+  "generation": {
+    "profile": "custom",
+    "custom": {
+      "budget": 0,
+      "threshold": 98304,
+      "reserve": 8192,
+      "output": 8192,
+      "keep": 24,
+      "summary": 4096,
+      "compress": true,
+      "cache": true,
+      "temperature": 0.7,
+      "topP": 0.95,
+      "topK": 40,
+      "minP": 0.05,
+      "repeatPenalty": 1.1,
+      "frequencyPenalty": 0,
+      "presencePenalty": 0,
+      "seed": -1,
+      "thinking": "auto",
+      "steps": 200,
+      "toolChars": 20000,
+      "retries": 2,
+      "repeatedActions": true,
+      "repeatedText": true,
+      "repairJson": true,
+      "checkpoints": true
+    }
   }
 }
