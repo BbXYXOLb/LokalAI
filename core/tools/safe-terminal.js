@@ -95,7 +95,7 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       const inputType = extension === '.mjs' ? ['--input-type=module'] : extension === '.cjs' ? ['--input-type=commonjs'] : [];
       argv = ['--check', ...inputType, '-'];
     } else if (name === 'lokalai-test' && args.length === 2 && /^sha256:[a-f0-9]{64}$/.test(args[0]) &&
-               /\.test\.cjs$/i.test(args[1]) && !/[*?]/.test(args[1])) {
+               /(?:\.test\.cjs|(?:^|[\\/])test_[^\\/]+\.py)$/i.test(args[1]) && !/[*?]/.test(args[1])) {
       const [file] = filesFor(scope, cwd, args[1], false);
       if (fs.statSync(file).size > 1024 * 1024) return null;
       const candidates = platform === 'win32' ?
@@ -103,7 +103,7 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
         ['/usr/bin/docker', '/usr/local/bin/docker'];
       executable = candidates.find((candidate) => path.isAbsolute(candidate) && fs.existsSync(candidate));
       if (!executable) return null;
-      isolatedTest = { image: args[0], file };
+      isolatedTest = { image: args[0], file, runner: /\.py$/i.test(file) ? 'python' : 'node' };
     } else if (name === 'git' && args.length === 2 &&
         args[0] === 'ls-files' && args[1] === '--cached') {
       scope.check(cwd, 'git');

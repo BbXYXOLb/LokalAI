@@ -40,9 +40,9 @@ function createTerminalTools(opts = {}) {
       if (context?.safeOnly && (!safe || safe.key !== context.safeOnly)) throw new Error('Команда или её область изменилась после подтверждения');
       if (/^lokalai-test(?:\s|$)/i.test(cmd) && !safe?.isolatedTest) throw new Error('Изолированный тест требует предодобренной команды и локального Docker');
       if (safe?.isolatedTest) {
-        const { image, file } = safe.isolatedTest;
+        const { image, file, runner } = safe.isolatedTest;
         const source = readCheckedFile(opts.scope.check, file, 1024 * 1024);
-        resolve(runIsolatedTest(safe.executable, image, source, { timeout: timeoutMs, signal })
+        resolve(runIsolatedTest(safe.executable, image, source, { timeout: timeoutMs, signal, runner })
           .then((result) => ({ ...result, stdout: trimOutput(result.stdout), stderr: trimOutput(result.stderr) })));
         return;
       }

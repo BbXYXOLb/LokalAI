@@ -550,3 +550,39 @@ test('зависимый этап получает контракт, а итог
   assert.equal(checks, 1);
   assert.equal(requests, 4);
 });
+
+test('autonomous recovery verifies the saved stage without repeating its writes and honors its original deadline', async (t) => {
+  const store = createStore(':memory:');
+  t.after(() => store.close());
+  const convId = store.createConversation();
+  const calls = [];
+  const service = createOrchestrator({
+    store, plan: () => ({ tasks: [step('first'), step('check', ['first'], { criteria: [{ type: 'changed', path: 'check.txt' }, { type: 'test' }] })] }),
+    baseline: () => ({}), revalidate() {},
+    execute(_run, task) { calls.push('write:' + task.id); return { progress: true }; },
+    verify(_run, task) { calls.push('verify:' + task.id); return {}; },
+    integrate() { calls.push('integration'); return {}; },
+  });
+  const plan = await service.start({ convId, goal: 'Проверить автономное восстановление',
+    config: settings({ mode: 'autonomous', testCommand: 'node --check check.js' }), providers: [] });
+  plan.status = 'running';
+  plan.backgroundActive = true;
+  plan.backgroundDeadlineAt = Date.now() + 30000;
+  plan.tasks[0].status = 'done';
+  plan.tasks[1].status = 'verifying';
+  plan.tasks[1].baseline = {};
+  plan.tasks[1].checkpoint = [{ type: 'write', path: 'check.txt', hash: 'fixture' }];
+  plan.tasks[1].verificationPending = true;
+  store.saveOrchestration(plan);
+  assert.equal((await service.resume(convId)).status, 'done');
+  assert.deepEqual(calls, ['verify:check', 'integration']);
+
+  plan.status = 'running';
+  plan.backgroundDeadlineAt = Date.now() - 1;
+  plan.tasks[1].status = 'pending';
+  store.saveOrchestration(plan);
+  const expired = await service.resume(convId);
+  assert.equal(expired.stopReason, 'time-limit');
+  assert.equal(expired.status, 'paused');
+  assert.deepEqual(calls, ['verify:check', 'integration']);
+});

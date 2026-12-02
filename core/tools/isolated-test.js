@@ -10,12 +10,14 @@ function dockerEndpoint(platform = process.platform) {
   return platform === 'win32' ? 'npipe:////./pipe/dockerDesktopLinuxEngine' : 'unix:///var/run/docker.sock';
 }
 
-function containerArgs(name, image) {
+function containerArgs(name, image, runner = 'node') {
+  const command = runner === 'python' ? ['--entrypoint=python', image, '-I', '-B', '-'] :
+    ['--entrypoint=node', image, '--input-type=commonjs', '-'];
   return ['container', 'create', '--name', name, '--pull=never', '--interactive',
     '--platform=linux', '--no-healthcheck', '--network=none', '--ipc=private', '--read-only', '--log-driver=none',
     '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=64',
     '--memory=256m', '--memory-swap=256m', '--cpus=1', '--user=65534:65534',
-    '--workdir=/', '--entrypoint=node', image, '--input-type=commonjs', '-'];
+    '--workdir=/', ...command];
 }
 
 async function runIsolatedTest(docker, image, source, options) {
@@ -37,7 +39,7 @@ async function runIsolatedTest(docker, image, source, options) {
   const began = Date.now();
   try {
     options.signal?.throwIfAborted();
-    const created = await exec(containerArgs(name, image), { signal: options.signal });
+    const created = await exec(containerArgs(name, image, options.runner), { signal: options.signal });
     if (created.exit !== 0) return { ...created, ms: Date.now() - began };
     const result = await exec(['container', 'start', '--attach', '--interactive', name],
       { ...options, input: source });

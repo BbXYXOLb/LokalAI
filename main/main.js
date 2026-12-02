@@ -1231,17 +1231,7 @@ function registerIpc() {
           try { projectAccess(saved, projectPermissions).check('.', 'list'); }
           catch (error) { throw Object.assign(error, { phase: 'workspace' }); }
         }
-        if (currentAbort) throw new Error('Локальный запрос уже выполняется');
-        const controller = new AbortController();
-        currentAbort = controller;
-        activeProjectTurn = convId;
-        try {
-          return await telegramGate.gate(() => projectRun(convId, controller,
-            () => projectOrchestration.resume(convId, controller.signal)), { signal: controller.signal });
-        } finally {
-          activeProjectTurn = null;
-          if (currentAbort === controller) currentAbort = null;
-        }
+        return await resumeProject(convId);
       } else if (input?.action === 'increase-budget') {
         try { projectOrchestration.increaseBudget(convId, input.limit); }
         catch (error) { return { ok: false, error: error.message }; }
@@ -1575,6 +1565,15 @@ async function autoStartEngine() {
 function diagnose(error, phase, { convId = currentConvId, taskId, level = 'ERROR' } = {}) {
   const report = diagnosticReport(error, phase, { convId, taskId });
   diagnosticLog.write(level, report);
+  if (level === 'ERROR' && error instanceof Error && typeof error.stack === 'string') {
+    // Preserve local stack locations, omitting the arbitrary error message and response body.
+    const localError = new Error(report.message);
+    const frames = error.stack.split('\n').filter((line) =>
+      /^    at .{1,1000}:\d+:\d+\)?$/.test(line) &&
+      (line.includes(config.ROOT + path.sep) || /node:internal\/[\w./-]+:\d+:\d+\)?$/.test(line)));
+    localError.stack = [report.exception + ': ' + report.message, ...frames].join('\n');
+    errorlog.logError('diagnostics', localError, { id: report.id, phase: report.phase });
+  }
   if (convId && store) {
     try { store.addMessage(convId, { role: 'system', content: '', meta: { kind: 'diagnostic', report } }); }
     catch (failure) { diagnosticLog.write('ERROR', diagnosticReport(failure, 'database', { convId, taskId: report.taskId })); }
@@ -1613,7 +1612,9 @@ function projectReport(run) {
   }
   const done = run.tasks.filter((task) => task.status === 'done');
   const issue = run.tasks.find((task) => task.status === 'blocked' || task.status === 'paused');
-  const heading = run.status === 'done' ? 'Проверены все этапы проекта.' : 'Состояние сохранено в панели «План проекта».';
+  const heading = run.status === 'done' ? 'Проверены все этапы проекта.' :
+    run.stopReason === 'time-limit' ? 'Достигнут лимит времени. Состояние сохранено в панели «План проекта».' :
+    'Состояние сохранено в панели «План проекта».';
   const lines = done.map((task) => '- ' + task.title + (task.result?.changedFiles?.length ? ' · ' + task.result.changedFiles.join(', ') : ''));
   const detail = run.integration?.error || (issue ? issue.title + ' · ' + issue.error : run.errors.at(-1));
   return [heading, 'Завершено ' + done.length + ' из ' + run.tasks.length + ' этапов.', ...lines,
@@ -1639,8 +1640,9 @@ async function projectRun(convId, controller, execute, fallback) {
     const diagnostic = run.diagnostic || run.tasks.find((task) => task.status === 'blocked')?.diagnostic;
     store?.addMessage(convId, { role: 'assistant', content });
     store?.touchConversation(convId);
-    return { ok: run.tasks.length > 0 && !['error', 'blocked', 'cancelled'].includes(run.status),
+    return { ok: run.config.mode === 'autonomous' ? run.status === 'done' : run.tasks.length > 0 && !['error', 'blocked', 'cancelled'].includes(run.status),
       aborted: controller.signal.aborted, content, convId, projectPlan: true,
+      ...(run.stopReason === 'time-limit' ? { error: 'Достигнут лимит времени. План можно продолжить.' } : {}),
       ...(diagnostic ? { diagnostic, error: diagnostic.message, canRetry: !run.tasks.length } : {}) };
   } finally {
     if (runningProject === status) runningProject = null;
@@ -1655,6 +1657,39 @@ function saveSubmission(convId, text, requestId, attachments = []) {
   }
 }
 
+async function resumeProject(convId) {
+  if (currentAbort) throw new Error('Локальный запрос уже выполняется');
+  const controller = new AbortController();
+  currentAbort = controller;
+  activeProjectTurn = convId;
+  try {
+    return await telegramGate.gate(() => projectRun(convId, controller,
+      () => projectOrchestration.resume(convId, controller.signal)), { signal: controller.signal });
+  } finally {
+    activeProjectTurn = null;
+    if (currentAbort === controller) currentAbort = null;
+  }
+}
+
+async function restoreBackgroundProject() {
+  if (!store || !projectOrchestration || useRemoteChat(false)) return;
+  const candidate = store.listConversations().map(({ id }) => store.getOrchestration(id))
+    .find((run) => run?.config.mode === 'autonomous' && run.backgroundActive && run.tasks.length &&
+      ['running', 'paused'].includes(run.status));
+  if (!candidate || remoteConversation(candidate.convId)) return;
+  for (let attempt = 0; attempt < 12 && !quitting; attempt++) {
+    if (candidate.backgroundDeadlineAt <= Date.now() || await llm.health()) {
+      if (currentAbort || quitting || useRemoteChat(false)) return;
+      const run = projectOrchestration.get(candidate.convId);
+      if (!run?.backgroundActive || run.id !== candidate.id || run.status !== 'paused') return;
+      projectAccess(run, projectPermissions).check('.', 'list');
+      await resumeProject(run.convId);
+      return;
+    }
+    await require('node:timers/promises').setTimeout(5000, undefined, { ref: false });
+  }
+}
+
 async function projectFromChat(convId, last, controller, preferences, payload, taskId) {
   if (!store || !convId || !projectOrchestration) throw Object.assign(new Error('SQLite unavailable'), { phase: 'database' });
   try { saveSubmission(convId, last.content, payload.requestId, attachmentPreviews(payload.attachments)); }
@@ -1663,6 +1698,7 @@ async function projectFromChat(convId, last, controller, preferences, payload, t
   const bound = projectPermissions.scope(workspaceId);
   let root;
   try {
+    if (preferences.mode === 'autonomous' && !bound) throw new Error('Выберите рабочую директорию для автономного запуска');
     root = bound?.root || projectRoot(preferences.project);
     projectAccess({ convId, workspaceId, root, project: preferences.project }, projectPermissions).check('.', 'list');
   } catch (error) { throw Object.assign(error, { phase: 'workspace' }); }
@@ -1671,15 +1707,15 @@ async function projectFromChat(convId, last, controller, preferences, payload, t
   if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
     throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
   }
-  const external = projectPermissions.canShare(convId) && modelSettings.role === 'coordinator' && modelSettings.autoDelegate ? modelSettings.providers : [];
-  const options = { ...preferences, planner: !projectPermissions.canShare(convId) ? 'local' : preferences.planner, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
+  const external = preferences.mode !== 'autonomous' && projectPermissions.canShare(convId) && modelSettings.role === 'coordinator' && modelSettings.autoDelegate ? modelSettings.providers : [];
+  const options = { ...preferences, planner: !external.length ? 'local' : preferences.planner, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
   autoTitleConversation(convId, last.content);
   deleteAgentResume(convId);
   return projectRun(convId, controller, async () => {
     const run = await projectOrchestration.start({ convId, taskId, submissionId: payload.requestId, goal: last.content, constraints: preferences.constraints,
       config: options, providers: external.map(({ id }) => id), signal: controller.signal, workspaceId, root,
       thinking: generation.resolve(config.getConfig(), payload.profile, currentSlotContext).thinking });
-    return run.tasks.length && options.autoContinue && !controller.signal.aborted
+    return run.tasks.length && (options.autoContinue || options.mode === 'autonomous') && !controller.signal.aborted
       ? projectOrchestration.resume(convId, controller.signal).catch((error) => { throw Object.assign(error, { phase: 'started' }); }) : run;
   }, preferences.mode === 'auto' ? async (run) => {
     const scope = bound ? projectPermissions.scope(workspaceId) : projectAccess(run, projectPermissions);
@@ -1704,7 +1740,7 @@ function initDb() {
       changed: (convId) => publish('project:changed', { convId }),
       failure: (error, phase, run) => diagnose(error, phase, { convId: run.convId, taskId: run.id }),
       redact: (value) => delegation?.redact(value) ?? value,
-      tools: (convId, registry, signal, scope) => workspace.turn(convId).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects(), true),
+      tools: (convId, registry, signal, scope, unattended) => workspace.turn(convId).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects(), true, unattended),
       model: {
         providerReady: (id) => delegation?.providers().find((provider) => provider.id === id)?.ready ?? false,
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),
@@ -2577,6 +2613,7 @@ if (!gotLock) {
       }
       await toolsReady;
       await initTelegramAssistant();
+      void restoreBackgroundProject().catch((error) => diagnose(error, 'recovery'));
     }
   }).catch((error) => diagnose(error, 'submission'));
 }

@@ -705,7 +705,7 @@ function drawProjectPlan({ run: plan, active, budget }) {
   $('#orchestration-progress').textContent = plan
     ? projectStates[plan.status] + (tasks.length ? ' · ' + completed + ' из ' + tasks.length + ' этапов'
       : plan.status === 'planning' ? '' : ' · Этапы не запускались') + ' · Планировщик ' +
-      (plan.plannerUsed || plan.config.planner) + (typeof lastError === 'string' ? ' · ' + lastError : '')
+      (plan.plannerUsed || plan.config.planner) + (plan.stopReason === 'time-limit' ? ' · Достигнут лимит времени' : '') + (typeof lastError === 'string' ? ' · ' + lastError : '')
     : 'В этом диалоге пока нет плана';
   const number = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
   const local = $('#orchestration-budget');

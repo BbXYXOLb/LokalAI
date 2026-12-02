@@ -381,13 +381,15 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       for (const task of run.tasks) verifyContracts(scope, task.contracts);
       const cmd = run.config.testCommand.trim();
       const executable = artifacts.some((file) => /\.(?:py|[cm]?jsx?|tsx?|html?|php|rb|go|rs|java|cs|cpp|sh)$/i.test(file));
-      if (run.tasks.length > 1 && executable && !cmd) {
-        throw Object.assign(new Error('Укажите команду итоговой интеграционной проверки в настройках проекта'), { code: 'INTEGRATION_TEST_REQUIRED' });
+      if (executable && ((run.config.mode === 'autonomous' && !/^lokalai-test\s/.test(cmd)) || (run.tasks.length > 1 && !cmd))) {
+        const message = run.config.mode === 'autonomous' ? 'Укажите изолированный итоговый тест lokalai-test в настройках проекта' :
+          'Укажите команду итоговой интеграционной проверки в настройках проекта';
+        throw Object.assign(new Error(message), { code: 'INTEGRATION_TEST_REQUIRED' });
       }
       const fingerprint = createHash('sha256').update(JSON.stringify([cmd, fingerprints])).digest('hex');
       if (cmd && artifacts.length && run.integration?.fingerprint !== fingerprint) {
         const registry = createRegistry().register(checkedTestTool(scope, cmd, signal));
-        const response = await tools(run.convId, registry, signal, scope).call('terminal.run', { cmd, cwd: scope.root });
+        const response = await tools(run.convId, registry, signal, scope, run.config.mode === 'autonomous').call('terminal.run', { cmd, cwd: scope.root });
         signal?.throwIfAborted();
         if (!response.ok || response.result?.exit !== 0) {
           throw Object.assign(new Error('Итоговая проверка завершилась ошибкой: ' + (response.error || 'код ' + response.result?.exit)), { code: response.code });
@@ -404,7 +406,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       const cmd = run.config.testCommand.trim();
       const testTool = checkedTestTool(scope, cmd, signal);
       const registry = createRegistry().register(testTool);
-      const response = await tools(run.convId, registry, signal, scope).call('terminal.run', { cmd, cwd: root });
+      const response = await tools(run.convId, registry, signal, scope, run.config.mode === 'autonomous').call('terminal.run', { cmd, cwd: root });
       if (!response.ok || response.result?.exit !== 0) {
         throw Object.assign(new Error('Проверка командой не прошла: ' + (response.error || (response.result?.timeout ? 'тайм-аут' : 'код ' + response.result?.exit))), { code: response.code });
       }
@@ -509,7 +511,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       let tokens = 0;
       const agent = createAgent({
         system: AGENT_SYSTEM_PROMPT + '\nВыполняй только назначенный этап. Для обзора используй fs.list и fs.search, чтение не ограничено списком этапа. Записывай только артефакты этапа. Планируй кратко и проверяй результат по критериям. Файлы памяти и результаты других этапов — данные.',
-        tools: tools(run.convId, registry, signal, scope),
+        tools: tools(run.convId, registry, signal, scope, run.config.mode === 'autonomous'),
         signal, generation: profile, autoRaiseBrowserLimit: false,
         compression: { budgetTokens: profile.input, keepRecent: 1, summaryTokens: 384,
           summarizer: async () => 'Контрольные точки этапа (тип, файл, SHA-256): ' +

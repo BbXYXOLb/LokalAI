@@ -236,7 +236,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
         throw error;
       }
     }
-    function tools(registry, signal, scope, hasProjects = false, autonomousProject = false) {
+    function tools(registry, signal, scope, hasProjects = false, autonomousProject = false, unattended = false) {
       return {
         openai: () => registry.openai(),
         // Метаданные инструмента для агента (ARCHITECTURE.md §8): parallel —
@@ -256,6 +256,11 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           event('tool', { id, state: 'running', name, provider, description, args: redactSecrets(argsPreview.text), step: calls, limit });
           const start = performance.now();
           let selected = await mode(name);
+          if (unattended) {
+            const saved = await readPolicy();
+            selected = individualMode(saved, name);
+            if (!saved[name] && scope?.id && ['fs.write', 'fs.edit'].includes(name)) selected = 'allow';
+          }
           const restricted = (hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
           const approvedOnly = restricted && scope?.terminalPolicy?.() === 'approved-only' &&
             (autonomousProject || (await readPolicy())[AUTOMATION_KEY] === true);
@@ -265,6 +270,11 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
                 !(await readPolicy())[name]) selected = 'allow';
             if (restricted) selected = safe && scope.commandAllowed(safe.key) ? 'allow' : 'confirm';
             if (scope?.id && ['fs.delete', 'fs.move'].includes(name)) selected = 'confirm';
+          }
+          if (!signal.aborted && unattended && selected === 'confirm') {
+            const error = 'Действие требует предварительно согласованных прав проекта';
+            event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
+            return { ok: false, code: 'APPROVAL_REQUIRED', error };
           }
           if (!signal.aborted && selected !== 'deny' && ((tool?.restrictedToSafe && !safe) ||
               (approvedOnly && selected === 'confirm'))) {
@@ -312,6 +322,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           if (!state) {
             const call = () => signal.aborted ? { ok: false, code: 'ABORTED', error: 'Действие остановлено' } : registry.call(name, args, { signal, ...(safe ? { safeOnly: safe.key } : {}) });
             response = scope ? await scope.run(call, async (request) => {
+              if (unattended) return { code: 'APPROVAL_REQUIRED', error: 'Действие требует предварительно согласованных прав проекта' };
               if (approvedOnly) return { code: 'TERMINAL_SCOPE', error: 'Права проекта для команды изменились' };
               event('tool', { id, state: 'approval', name, step: calls, limit });
               const answer = await confirm({

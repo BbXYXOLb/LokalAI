@@ -416,7 +416,7 @@ function createAgent(opts = {}) {
 
         // Tool-сообщение для модели (OpenAI-формат, tool_call_id — тот же,
         // что в tool_calls ассистента выше).
-        const needsApproval = ['APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE'].includes(call.code);
+        const needsApproval = ['APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE'].includes(call.code);
         const key = needsApproval ? JSON.stringify([name, args]) : null;
         const waiting = needsApproval && refusedApprovals.has(key) ? call.error : null;
         if (needsApproval) refusedApprovals.add(key);

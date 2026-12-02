@@ -272,3 +272,39 @@ test('one-time file consent stays with its own call across overlapping requests'
   continueA.resolve();
   assert.equal((await a).result, 'a');
 });
+
+test('unattended project never asks for approval even when its global automation is disabled', async (t) => {
+  const { scope, temp, manager, id, file } = fixture(t);
+  manager.set(id, { read: true, edit: true, terminal: true });
+  const registry = buildTools({}, { scope });
+  const workspace = createWorkspace({
+    emit() {}, getRegistry: () => registry, policyPath: path.join(temp, 'tool-policy.json'),
+    getWindow: () => assert.fail('Unexpected approval'),
+  });
+  const tools = workspace.turn(1).tools(registry, new AbortController().signal, scope, true, true, true);
+  assert.equal((await tools.call('terminal.run', { cmd: 'npm test' })).code, 'APPROVAL_REQUIRED');
+  assert.equal((await tools.call('fs.write', { path: file, content: 'updated' })).ok, true);
+  assert.equal((await tools.call('fs.write', { path: 'not-approved.txt', content: 'not written' })).code, 'APPROVAL_REQUIRED');
+});
+
+test('preapproved Python unittest runs without host files in a real container', {
+  skip: !process.env.LOKALAI_TEST_PYTHON_IMAGE,
+}, async (t) => {
+  const { root, scope } = fixture(t);
+  const registry = buildTools({}, { scope });
+  const file = path.join(root, 'test_app.py');
+  fs.writeFileSync(file, [
+    'import os, unittest',
+    'class Example(unittest.TestCase):',
+    '    def test_namespace(self):',
+    '        self.assertEqual(os.getuid(), 65534)',
+    '        self.assertFalse(os.path.exists(' + JSON.stringify(file) + '))',
+    'unittest.main()',
+  ].join('\n'));
+  const cmd = 'lokalai-test ' + process.env.LOKALAI_TEST_PYTHON_IMAGE + ' test_app.py';
+  const safe = registry.get('terminal.run').safeCommand({ cmd });
+  assert.equal(safe?.isolatedTest.runner, 'python');
+  const result = await registry.call('terminal.run', { cmd }, { safeOnly: safe.key });
+  assert.equal(result.result?.exit, 0, JSON.stringify(result));
+  assert.match(result.result.stderr, /Ran 1 test/);
+});

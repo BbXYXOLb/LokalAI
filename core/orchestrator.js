@@ -7,16 +7,16 @@ const { randomUUID } = require('node:crypto');
 
 const defaults = Object.freeze({
   mode: 'agent', project: '', planner: 'local', maxTasks: 12, context: 12000,
-  tokenBudget: 1000000, output: 2048, steps: 12, noProgress: 3, attempts: 2, parallel: 2, autoContinue: true, constraints: '', testCommand: '',
+  tokenBudget: 1000000, output: 2048, steps: 12, noProgress: 3, attempts: 2, parallel: 2, wallMinutes: 480, autoContinue: true, constraints: '', testCommand: '',
 });
 const settingsRanges = {
   tokenBudget: [30000, 10000000], maxTasks: [1, 24], context: [2048, 32000], output: [256, 4096], steps: [1, 50],
-  noProgress: [1, 8], attempts: [1, 4], parallel: [1, 4],
+  noProgress: [1, 8], attempts: [1, 4], parallel: [1, 4], wallMinutes: [1, 1440],
 };
 
 function settings(input = {}) {
   const clean = { ...defaults, ...input };
-  if (!['agent', 'auto', 'project'].includes(clean.mode) || typeof clean.autoContinue !== 'boolean' || typeof clean.constraints !== 'string' || clean.constraints.length > 4000 ||
+  if (!['agent', 'auto', 'project', 'autonomous'].includes(clean.mode) || typeof clean.autoContinue !== 'boolean' || typeof clean.constraints !== 'string' || clean.constraints.length > 4000 ||
       typeof clean.testCommand !== 'string' || clean.testCommand.length > 300 || /[\r\n\0]/.test(clean.testCommand) ||
       (clean.project !== '' && !validId(clean.project)) || !validId(clean.planner)) throw new Error('Проверьте режим, проект и планировщик');
   for (const [key, [min, max]] of Object.entries(settingsRanges)) {
@@ -172,7 +172,7 @@ function validatePlan(input, config, providers = [], root) {
 }
 
 function shouldPlan(mode, goal) {
-  return mode === 'project' || (mode === 'auto' &&
+  return mode === 'project' || mode === 'autonomous' || (mode === 'auto' &&
     /(?:реализуй|создай|разработ|заверши|перепиши|мигрируй|build|implement|develop|migrate)/iu.test(goal) &&
     /(?:проект|приложени|систем|сервис|модул|application|project|service|pipeline)/iu.test(goal) &&
     !/^(?:что|как|почему|объясни|what|how|why)(?:\s|[?!,:]|$)/iu.test(goal) &&
@@ -213,7 +213,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
 
   const canRetry = (run, task) => task.attempts - (task.retryFrom || 0) < run.config.attempts;
   function pause(task, recoverable) {
-    task.recoverable = recoverable && task.model === 'local' && !task.criteria.some(({ type }) => type === 'test');
+    task.recoverable = recoverable && task.model === 'local';
     task.status = 'paused';
     task.error = 'Работа прервана. Сохранена последняя контрольная точка.';
   }
@@ -263,6 +263,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       run.decisions = validated.decisions;
       run.tasks = validated.tasks.map((task) => ({ ...task, status: 'pending', attempts: 0, tokens: 0, durationMs: 0 }));
       run.status = 'paused';
+      if (config.mode === 'autonomous') run.backgroundActive = true;
     } catch (error) {
       run.status = signal?.aborted ? 'paused' : 'error';
       if (!signal?.aborted) {
@@ -281,6 +282,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     task.status = 'running';
     task.attempts++;
     delete task.recoverable;
+    delete task.verificationPending;
     save(run);
     const cancelled = () => signal.aborted;
     let phase = 'stage-start';
@@ -295,6 +297,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       if (cancelled()) return;
       task.tokens += response.tokens || 0;
       task.status = 'verifying';
+      task.verificationPending = response.progress === true;
       save(run);
       phase = 'stage-verification';
       const result = await verify(run, task, response, signal);
@@ -303,6 +306,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       task.error = null;
       delete task.diagnostic;
       task.status = 'done';
+      delete task.verificationPending;
       task.completedAt = Date.now();
     } catch (error) {
       const detail = error?.checkpoint;
@@ -329,9 +333,20 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     const run = get(convId);
     if (!run?.tasks.length || run.status === 'cancelled') throw new Error('Нет плана для продолжения');
     const running = new Map();
+    const autonomous = run.config.mode === 'autonomous';
+    const deadlineAt = autonomous && (run.backgroundDeadlineAt ?? Date.now() + (run.config.wallMinutes ?? defaults.wallMinutes) * 60000);
+    const remaining = deadlineAt ? deadlineAt - Date.now() : 0;
+    const deadline = autonomous ? (remaining <= 0 ? AbortSignal.abort() : AbortSignal.timeout(remaining)) : null;
+    if (deadline) signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     active.set(convId, running);
     try {
-      for (const task of run.tasks.filter(({ status }) => status === 'done')) {
+      if (autonomous) {
+        run.backgroundActive = true;
+        run.backgroundDeadlineAt = deadlineAt;
+        delete run.stopReason;
+        save(run);
+      }
+      for (const task of run.tasks.filter(({ status }) => !signal?.aborted && status === 'done')) {
         try { await revalidate(run, task); }
         catch (error) {
           task.status = 'blocked';
@@ -342,12 +357,16 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       for (const task of run.tasks.filter((item) => item.status === 'paused' && item.recoverable)) {
         if (signal?.aborted || task.dependencies.some((id) => !run.tasks.some((dep) => dep.id === id && dep.status === 'done'))) continue;
         try {
-          if (!task.baseline || !task.checkpoint?.length) {
+          if (!task.verificationPending || !task.baseline || !task.checkpoint?.length) {
             task.status = canRetry(run, task) ? 'pending' : 'blocked';
             continue;
           }
-          task.result = await verify(run, task, { progress: true }, signal);
+          const result = await verify(run, task, { progress: true }, signal);
+          if (signal?.aborted) break;
+          task.result = result;
+          delete task.diagnostic;
           task.status = 'done';
+          delete task.verificationPending;
           task.completedAt = Date.now();
           task.error = null;
         } catch (error) {
@@ -389,6 +408,9 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     } finally {
       await Promise.allSettled([...running.values()].map(({ promise }) => promise));
       active.delete(convId);
+      delete run.backgroundActive;
+      delete run.backgroundDeadlineAt;
+      if (deadline?.aborted) run.stopReason = 'time-limit';
       run.status = !signal?.aborted && run.tasks.every((task) => task.status === 'done') &&
         (!integrate || run.integration?.status === 'done') ? 'done' :
         signal?.aborted || run.tasks.some((task) => task.status === 'paused') ? 'paused' : 'blocked';
