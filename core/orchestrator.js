@@ -125,6 +125,19 @@ function validatePlan(input, config, providers = [], root) {
       throw new Error('Для каждого артефакта нужен критерий проверки');
     }
     if (!local && (files.length || artifacts.length || checks.length !== 1)) throw new Error('Внешний этап может вернуть только структурированную рекомендацию');
+    const contracts = entry.contracts ?? [];
+    if (!Array.isArray(contracts) || contracts.length > 12 || (!local && contracts.length)) {
+      throw new PlanValidationError(field + '.contracts', 'Ожидается до 12 файловых контрактов локального этапа');
+    }
+    const normalizedContracts = contracts.map((contract, i) => {
+      const label = field + '.contracts[' + i + ']';
+      if (!contract || !['signature', 'data', 'api'].includes(contract.kind)) {
+        throw new PlanValidationError(label, 'Ожидается signature, data или api');
+      }
+      const file = byPath.get(key(normalizeField(contract.path, root, label + '.path')));
+      if (!file) throw new PlanValidationError(label, 'Файл контракта должен быть объявлен в files');
+      return { kind: contract.kind, path: file, text: requiredText(contract.text, 500, 'фрагмент контракта') };
+    });
     const budgets = {};
     for (const key of ['context', 'output', 'steps']) {
       const value = entry[key] ?? config[key];
@@ -134,7 +147,7 @@ function validatePlan(input, config, providers = [], root) {
     return {
       id: entry.id, title: requiredText(entry.title, 120, 'название'), goal: requiredText(entry.goal, 800, 'цель этапа'),
       model: entry.model, priority: entry.priority, dependencies: list(entry.dependencies, config.maxTasks, validId, 'зависимости'),
-      files, artifacts, criteria: checks, inputs: list(entry.inputs || [], 8, (value) => typeof value === 'string' && value.length <= 300, 'входные данные'),
+      files, artifacts, criteria: checks, ...(normalizedContracts.length ? { contracts: normalizedContracts } : {}), inputs: list(entry.inputs || [], 8, (value) => typeof value === 'string' && value.length <= 300, 'входные данные'),
       ...budgets,
     };
   });
@@ -171,6 +184,7 @@ function plannerPrompt(project, providerIds, hasTestCommand) {
     'Локальные инструменты читают рабочую папку проекта и записывают только перечисленные артефакты. Поддерживаемые проверки: exists, changed, contains (text), json, javascript (синтаксис скрипта). Для создания или изменения используй changed. ',
     hasTestCommand ? 'Используй {"type":"test"} для проверки командой, заданной пользователем. Перечисляй в files входы тестирования.' : '',
     'files и artifacts — массивы строк. Каждый путь artifacts и файлового criteria должен совпадать с элементом files того же этапа. Используй относительные пути с /, без .., абсолютных путей, шаблонов и каталогов. criteria — массив объектов type/path, а для contains добавь text.',
+    'Для зависимых компонентов укажи contracts: [{kind:"signature"|"data"|"api",path:"файл из files",text:"точный фрагмент исходника"}]. Потребители должны соблюдать эти контракты. Перечисляй в artifacts все файлы, которые план создаёт или меняет.',
     'Опиши проверку конкретным наблюдаемым состоянием файла. Для исследования укажи короткий файл отчёта. Нумерацию и приоритеты используй осмысленно. Глубина декомпозиции — один уровень.',
     'Доступные внешние модели для текстовых консультаций: ' + (providerIds.join(', ') || 'нет') +
       '. У внешнего этапа files и artifacts пусты, единственный критерий {"type":"advice"}.',
@@ -185,13 +199,13 @@ function taskInput(run, task) {
     project: run.project,
     decisions: run.decisions,
     task: { id: task.id, title: task.title, goal: task.goal, files: task.files, inputs: task.inputs,
-      artifacts: task.artifacts, criteria: task.criteria },
-    dependencies: run.tasks.filter((item) => task.dependencies.includes(item.id)).map(({ id, result }) => ({ id, result })),
+      artifacts: task.artifacts, criteria: task.criteria, contracts: task.contracts || [] },
+    dependencies: run.tasks.filter((item) => task.dependencies.includes(item.id)).map(({ id, result, artifacts, contracts, criteria }) => ({ id, result, artifacts, contracts: contracts || [], criteria })),
     previousError: task.error,
   };
 }
 
-function createOrchestrator({ store, plan, execute, verify, baseline, revalidate, failure = (error) => ({ message: String(error.message), code: error.code }), changed = () => {} }) {
+function createOrchestrator({ store, plan, execute, verify, baseline, revalidate, integrate, failure = (error) => ({ message: String(error.message), code: error.code }), changed = () => {} }) {
   const active = new Map();
   const save = (run) => { store.saveOrchestration(run); changed(run.convId); };
 
@@ -218,7 +232,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     return run;
   }
 
-  async function start({ convId, taskId, workspaceId, submissionId, goal, constraints = '', config, providers, signal, root }) {
+  async function start({ convId, taskId, workspaceId, submissionId, goal, constraints = '', config, providers, signal, root, thinking }) {
     if (active.has(convId)) throw new Error('Проект уже выполняется');
     const previous = get(convId);
     if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
@@ -227,6 +241,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     config = settings(config);
     const run = { id: taskId || randomUUID(), convId, workspaceId, root, goal: requiredText(goal, 12000, 'цель'),
       constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project,
+      thinking: ['on', 'off'].includes(thinking) ? thinking : 'auto',
       config, providers, status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
       localTokens: submissionId && previous?.submissionId === submissionId ? previous.localTokens || 0 : 0,
       providerRequests: submissionId && previous?.submissionId === submissionId ? previous.providerRequests || 0 : 0,
@@ -359,13 +374,21 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         if (!running.size) break;
         await Promise.race([...running.values()].map(({ promise }) => promise));
       }
+      if (!signal?.aborted && integrate && run.tasks.every((task) => task.status === 'done')) {
+        try {
+          run.integration = { status: 'done', ...await integrate(run, signal) };
+        } catch (error) {
+          run.integration = { status: 'blocked', code: error.code, error: String(error.message).slice(0, 400) };
+        }
+      }
     } catch (error) {
       for (const { controller } of running.values()) controller.abort();
       throw error;
     } finally {
       await Promise.allSettled([...running.values()].map(({ promise }) => promise));
       active.delete(convId);
-      run.status = run.tasks.every((task) => task.status === 'done') ? 'done' :
+      run.status = !signal?.aborted && run.tasks.every((task) => task.status === 'done') &&
+        (!integrate || run.integration?.status === 'done') ? 'done' :
         signal?.aborted || run.tasks.some((task) => task.status === 'paused') ? 'paused' : 'blocked';
       save(run);
     }
@@ -402,6 +425,14 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     run.status = 'paused';
     save(run);
     return run;
+  }
+
+  function setIntegrationCommand(convId, command) {
+    if (active.has(convId)) return;
+    const run = get(convId);
+    if (run?.status !== 'blocked' || run.integration?.code !== 'INTEGRATION_TEST_REQUIRED') return;
+    run.config.testCommand = settings({ ...run.config, testCommand: command }).testCommand;
+    save(run);
   }
 
   function increaseBudget(convId, limit) {
@@ -449,7 +480,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     save(run);
   }
 
-  return { get, start, resume, edit, modify, increaseBudget };
+  return { get, start, resume, edit, modify, increaseBudget, setIntegrationCommand };
 }
 
 module.exports = { settings, projectBudget, defaults, settingsRanges, relative, validId, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };

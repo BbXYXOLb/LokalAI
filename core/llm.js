@@ -231,8 +231,19 @@ function chatStream(messages, opts = {}) {
     let terminalFrame = false;
     let doneMarker = false;
     let loopChannel;
+    let reasoningTimer;
+    let reasoningBytes = 0;
+    let useful = false;
+    let stoppedForReasoning = false;
+    const stopReasoning = () => {
+      stoppedForReasoning = true;
+      requestController.abort();
+    };
     const onAbort = () => {
-      if (loopChannel) {
+      if (stoppedForReasoning) {
+        finish(null, { content: '', reasoning: '', toolCalls: null, finishReason: 'reasoning-limit' });
+        req?.destroy();
+      } else if (loopChannel) {
         req?.destroy();
         finish(null, { content: '', reasoning: '', toolCalls: null, finishReason: 'repetition', loopChannel });
       } else {
@@ -271,6 +282,7 @@ function chatStream(messages, opts = {}) {
     const finish = (err, extra) => {
       if (settled) return;
       settled = true;
+      clearTimeout(reasoningTimer);
       if (abortSignal) {
         try {
           abortSignal.removeEventListener('abort', onAbort);
@@ -312,7 +324,7 @@ function chatStream(messages, opts = {}) {
       (res) => {
         if (res.statusCode !== 200) {
           let errd = '';
-          res.on('data', (c) => { if (!opts.provider) errd += c; });
+          res.on('data', (c) => { if (!opts.provider && errd.length < 8192) errd += c.toString().slice(0, 8192 - errd.length); });
           res.on('end', () => finish(new Error(`HTTP ${res.statusCode}: ${opts.provider ? 'внешний провайдер' : errd}`)));
           res.on('error', () => finish(new Error(`HTTP ${res.statusCode}`)));
           return;
@@ -321,9 +333,10 @@ function chatStream(messages, opts = {}) {
         let received = 0;
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
-          received += chunk.length;
-          if (opts.provider && received > 4 * 1024 * 1024) {
-            req.destroy(new Error('Ответ провайдера слишком большой'));
+          received += Buffer.byteLength(chunk);
+          if (settled) return;
+          if (received > 4 * 1024 * 1024) {
+            req.destroy(new Error('Поток модели превышает 4 МиБ'));
             return;
           }
           buffer += chunk;
@@ -336,8 +349,9 @@ function chatStream(messages, opts = {}) {
             const dataStr = line.slice(5).trim();
             if (doneMarker) continue;
             if (dataStr === '[DONE]') { terminalFrame = doneMarker = true; continue; }
+            let evt;
+            try { evt = JSON.parse(dataStr); } catch { continue; }
             try {
-              const evt = JSON.parse(dataStr);
               if (evt.error) {
                 finish(new Error(!opts.provider && typeof evt.error.message === 'string'
                   ? evt.error.message.slice(0, 500) : 'Ошибка API при потоковой генерации'));
@@ -348,13 +362,22 @@ function chatStream(messages, opts = {}) {
               if (ch?.finish_reason) { finishReason = ch.finish_reason; terminalFrame = true; }
               const d = ch && ch.delta ? ch.delta : {};
               const rDelta = d.reasoning_content || d.reasoning || '';
+              const delta = d.content || '';
+              if (delta.trim() || d.tool_calls?.length) {
+                useful = true;
+                clearTimeout(reasoningTimer);
+              }
+              if (rDelta) {
+                reasoningBytes += Buffer.byteLength(rDelta);
+                if (reasoningBytes > (opts.maxReasoningBytes ?? 24576)) { stopReasoning(); return; }
+                if (!useful && !reasoningTimer) reasoningTimer = setTimeout(stopReasoning, opts.reasoningIdleMs ?? 45000);
+              }
               if (feed('reasoning', rDelta)) return;
               if (rDelta) {
                 if (firstTokenAt == null) firstTokenAt = Date.now();
                 reasoning += rDelta;
                 if (opts.onReasoningDelta) opts.onReasoningDelta(rDelta, reasoning);
               }
-              const delta = d.content || '';
               if (feed('content', delta)) return;
               if (delta) {
                 if (firstTokenAt == null) firstTokenAt = Date.now();
@@ -388,8 +411,10 @@ function chatStream(messages, opts = {}) {
                   ttft: firstTokenAt == null ? null : firstTokenAt - t0,
                 } });
               }
-            } catch (err) {
-              /* partial line */
+            } catch (error) {
+              finish(error, { toolCalls: null });
+              req.destroy();
+              return;
             }
           }
         });
@@ -414,7 +439,7 @@ function chatStream(messages, opts = {}) {
       if (abortedByUser()) finish(null, { aborted: true });
       else finish(new Error('stream closed (поток закрыт)'));
     });
-    if (opts.timeoutMs) req.setTimeout(opts.timeoutMs, () => req.destroy(new Error('stream timeout')));
+    req.setTimeout(opts.timeoutMs ?? 120000, () => req.destroy(new Error('stream timeout')));
     if (abortSignal) {
       try {
         if (abortSignal.aborted) { onAbort(); return; }

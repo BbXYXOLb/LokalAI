@@ -41,7 +41,9 @@ const { safeTools } = require('../telegram/security');
 const { createWorkspace, createHostSampler, createContextProbe, attachmentPreviews, inspect, redactValue, safeHistory } = require('./workspace');
 
 function publish(channel, payload) {
-  if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
+  try { win.webContents.send(channel, payload); }
+  catch { diagnosticLog.write('WARN', { component: 'IPC', phase: 'event', reason: channel }); }
 }
 let currentSlotContext = null;
 let nativeReasoningBudget = false;
@@ -331,11 +333,12 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
           if (provider && !projectPermissions.canShare(convId)) throw new Error('Передача данных проекта запрещена');
           const reply = await llm.chatStream(messages, {
             ...options,
+            reasoningBudgetTokens: !provider && nativeReasoningBudget ? (options.thinking === 'off' ? 0 : 1024) : undefined,
             provider,
             onDelta: (delta, full) => collect('content', delta, full),
             onReasoningDelta: (delta, full) => collect('reasoning', delta, full),
           });
-          if (!reply.aborted && (reply.finishReason === 'repetition' || badToolBatch(reply))) {
+          if (!reply.aborted && (['repetition', 'reasoning-limit'].includes(reply.finishReason) || badToolBatch(reply))) {
             draft = {};
             finalReply = {};
             publish('workspace:draft', { convId, discard: true });
@@ -872,7 +875,7 @@ function registerIpc() {
     }
     return {
       name: cfg.app.name,
-      version: cfg.app.version,
+      version: app.getVersion(),
       modelId: cfg.engine.modelId,
       contextSize: cfg.engine.contextSize,
       convId: currentConvId,
@@ -1092,23 +1095,29 @@ function registerIpc() {
       let result;
       let retries = 0;
       let loopStops = 0;
+      let withoutThinking = false;
       const sampling = lan ? { temperature: payload.temperature, maxTokens: payload.maxTokens } : generation.sampling(gen);
       try {
         for (;;) {
           result = await activity.modelCall((opts) => llm.chatStream(msgs, { ...opts, provider }), {
             ...retrySampling(sampling, retries),
+            ...(withoutThinking ? { thinking: 'off' } : {}),
+            reasoningBudgetTokens: !provider && nativeReasoningBudget ? (withoutThinking || sampling.thinking === 'off' ? 0 : 1024) : undefined,
             timeoutMs: lan ? 190000 : undefined,
             signal: controller.signal,
             onDelta: (delta, content) => batch('chat:delta', delta, content),
             onReasoningDelta: (delta, content) => batch('chat:reasoning', delta, content),
           });
-          if (result.finishReason !== 'repetition' || controller.signal.aborted) break;
-          loopStops++;
+          const reason = result.finishReason;
+          if (!['repetition', 'reasoning-limit'].includes(reason) || controller.signal.aborted) break;
+          if (reason === 'repetition') loopStops++;
           pending.clear();
           publish('workspace:draft', { convId, discard: true });
-          if (retries >= gen.retries) break;
+          if (retries >= gen.retries || (reason === 'reasoning-limit' && withoutThinking)) break;
+          withoutThinking ||= reason === 'reasoning-limit';
           retries++;
-          activity.legacyStep({ kind: 'retry', step: retries + 1, attempt: retries, channel: result.loopChannel, error: 'Зацикливание генерации' });
+          activity.legacyStep({ kind: 'retry', step: retries + 1, attempt: retries, channel: result.loopChannel || 'reasoning',
+            error: reason === 'repetition' ? 'Зацикливание генерации' : 'Достигнут лимит рассуждения' });
         }
       } finally {
         flush();
@@ -1126,10 +1135,10 @@ function registerIpc() {
         store.touchConversation(convId);
       }
       return {
-        ok: result.finishReason !== 'repetition',
+        ok: !['repetition', 'reasoning-limit'].includes(result.finishReason),
         retries, loopStops, loopChannel: result.loopChannel,
         offerDelegation: !remoteSafe && !lan && result.finishReason === 'repetition' && loopStops > 1,
-        stopReason: ['length', 'repetition'].includes(result.finishReason) ? result.finishReason : null,
+        stopReason: ['length', 'repetition', 'reasoning-limit'].includes(result.finishReason) ? result.finishReason : null,
         content: result.content,
         reasoning: result.reasoning,
         usage: result.usage,
@@ -1180,6 +1189,9 @@ function registerIpc() {
         const previous = cfg.orchestration;
         cfg.orchestration = orchestrationSettings({ ...previous, ...input });
         try { config.saveConfig(); } catch (error) { cfg.orchestration = previous; throw error; }
+        if (!currentAbort && input.testCommand && !remoteConversation(currentConvId)) {
+          projectOrchestration?.setIntegrationCommand(currentConvId, cfg.orchestration.testCommand);
+        }
       }
       return { ok: true, settings: readProjectSettings(), projects: localProjects(), workspace: projectPermissions.get(projectPermissions.chat(currentConvId).active)?.root || null,
         providers: modelSettings.providers.map(({ id }) => id) };
@@ -1247,6 +1259,10 @@ function registerIpc() {
       if (routed && !routed.text.trim()) return { ok: false, error: 'Введите текст после @' + routed.id };
       if (routed && routed.id !== 'local' && (providerTest || payload.attachments?.length)) {
         return { ok: false, error: providerTest ? 'Дождитесь проверки провайдера' : 'Прямой запрос поддерживает только текст' };
+      }
+      const savedRun = !remoteSafe && projectOrchestration?.get(convId);
+      if (payload?.requestId && savedRun?.submissionId === payload.requestId && savedRun.tasks.length) {
+        return { ok: savedRun.status === 'done', projectPlan: true, recovered: true, convId, content: projectReport(savedRun) };
       }
       const preferences = readProjectSettings();
       if (!payload?.projectFallback && !remoteSafe && !routed && !useRemoteChat(remoteSafe) &&
@@ -1586,7 +1602,7 @@ function projectReport(run) {
   const issue = run.tasks.find((task) => task.status === 'blocked' || task.status === 'paused');
   const heading = run.status === 'done' ? 'Проверены все этапы проекта.' : 'Состояние сохранено в панели «План проекта».';
   const lines = done.map((task) => '- ' + task.title + (task.result?.changedFiles?.length ? ' · ' + task.result.changedFiles.join(', ') : ''));
-  const detail = issue ? issue.title + ' · ' + issue.error : run.errors.at(-1);
+  const detail = run.integration?.error || (issue ? issue.title + ' · ' + issue.error : run.errors.at(-1));
   return [heading, 'Завершено ' + done.length + ' из ' + run.tasks.length + ' этапов.', ...lines,
     typeof detail === 'string' ? detail : detail?.error].filter(Boolean).join('\n');
 }
@@ -1648,7 +1664,8 @@ async function projectFromChat(convId, last, controller, preferences, payload, t
   deleteAgentResume(convId);
   return projectRun(convId, controller, async () => {
     const run = await projectOrchestration.start({ convId, taskId, submissionId: payload.requestId, goal: last.content, constraints: preferences.constraints,
-      config: options, providers: external.map(({ id }) => id), signal: controller.signal, workspaceId, root });
+      config: options, providers: external.map(({ id }) => id), signal: controller.signal, workspaceId, root,
+      thinking: generation.resolve(config.getConfig(), payload.profile, currentSlotContext).thinking });
     return run.tasks.length && options.autoContinue && !controller.signal.aborted
       ? projectOrchestration.resume(convId, controller.signal).catch((error) => { throw Object.assign(error, { phase: 'started' }); }) : run;
   }, preferences.mode === 'auto' ? async (run) => {

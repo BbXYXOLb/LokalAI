@@ -178,6 +178,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     const stats = [];
     const started = Date.now();
     let calls = 0;
+    let totalModelCalls = 0;
     let limit = null;
     let seq = 0;
     let previews = 0;
@@ -185,6 +186,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     function event(kind, payload) {
       const entry = { kind, ...payload, seq: ++seq, at: Date.now() };
       journal.push(entry);
+      if (journal.length > 240) journal.shift();
       emit('workspace:event', { convId, entry });
       return entry;
     }
@@ -202,6 +204,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     }
     async function modelCall(invoke, opts, { summary = false, agent = false } = {}) {
       if (!summary) calls++;
+      totalModelCalls++;
       const id = seq + 1;
       const t0 = performance.now();
       const reserve = asNumber(opts.reserveTokens ?? opts.maxTokens);
@@ -346,7 +349,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
         journal,
         ms: Date.now() - started,
         total: observed.length ? observed.reduce((total, m) => total + m.total, 0) : null,
-        partialUsage: observed.length !== journal.filter((item) => item.kind === 'model' && item.state === 'running').length,
+        partialUsage: observed.length !== totalModelCalls,
       };
     }
     return { event, legacyStep, modelCall, tools, snapshot, setLimit: (value) => { limit = value; } };

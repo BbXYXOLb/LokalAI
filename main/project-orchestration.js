@@ -245,6 +245,32 @@ function baseline(run, task, manager) {
   return Object.fromEntries(task.files.map((file) => [file, fileData(scope.root, file, true, scope)?.hash ?? null]));
 }
 
+function verifyContracts(scope, contracts = []) {
+  for (const { path: file, text, kind } of contracts) {
+    if (!fileData(scope.root, file, false, scope).text.includes(text)) {
+      throw new Error('Нарушен контракт ' + kind + ' в ' + file);
+    }
+  }
+}
+
+function verifyHtmlAssets(scope, file, source) {
+  const assets = [];
+  const pattern = /<(?:script\b[^>]*?\bsrc|link\b[^>]*?\bhref)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
+  for (const match of source.matchAll(pattern)) {
+    const link = (match[1] || match[2] || match[3]).split(/[?#]/)[0];
+    if (!link || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(link)) continue;
+    const asset = decodeURIComponent(link);
+    const target = asset.startsWith('/') ? path.resolve(scope.root, '.' + asset) :
+      path.resolve(scope.root, path.dirname(file), asset);
+    const relative = planPath(target, scope.root);
+    if (!fs.statSync(scope.check(relative, 'read'), { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(file + ': отсутствует локальный ресурс ' + relative);
+    }
+    assets.push([relative, fileData(scope.root, relative, false, scope).hash]);
+  }
+  return assets;
+}
+
 function verify(run, task, response, manager) {
   if (task.model !== 'local') {
     const result = parseModelJson(response.content);
@@ -255,6 +281,7 @@ function verify(run, task, response, manager) {
   }
   const scope = access(run, manager);
   const { root } = scope;
+  verifyContracts(scope, task.contracts);
   const checks = task.criteria.filter(({ type }) => type !== 'test').map((check) => {
     const { type, path: file, text } = check;
     let data;
@@ -340,6 +367,33 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
     store, changed, failure,
     baseline: (run, task) => baseline(run, task, workspacePermissions),
     revalidate: (run, task) => revalidate(run, task, workspacePermissions),
+    async integrate(run, signal) {
+      signal?.throwIfAborted();
+      const scope = access(run, workspacePermissions);
+      const artifacts = [...new Set(run.tasks.flatMap((task) => task.artifacts))];
+      const fingerprints = [];
+      for (const file of artifacts) {
+        const data = fileData(scope.root, file, false, scope);
+        fingerprints.push([file, data.hash]);
+        if (/\.html?$/i.test(file)) fingerprints.push(...verifyHtmlAssets(scope, file, data.text));
+      }
+      for (const task of run.tasks) verifyContracts(scope, task.contracts);
+      const cmd = run.config.testCommand.trim();
+      const executable = artifacts.some((file) => /\.(?:py|[cm]?jsx?|tsx?|html?|php|rb|go|rs|java|cs|cpp|sh)$/i.test(file));
+      if (run.tasks.length > 1 && executable && !cmd) {
+        throw Object.assign(new Error('Укажите команду итоговой интеграционной проверки в настройках проекта'), { code: 'INTEGRATION_TEST_REQUIRED' });
+      }
+      const fingerprint = createHash('sha256').update(JSON.stringify([cmd, fingerprints])).digest('hex');
+      if (cmd && artifacts.length && run.integration?.fingerprint !== fingerprint) {
+        const registry = createRegistry().register(checkedTestTool(scope, cmd, signal));
+        const response = await tools(run.convId, registry, signal, scope).call('terminal.run', { cmd, cwd: scope.root });
+        signal?.throwIfAborted();
+        if (!response.ok || response.result?.exit !== 0) {
+          throw new Error('Итоговая проверка завершилась ошибкой: ' + (response.error || 'код ' + response.result?.exit));
+        }
+      }
+      return { fingerprint, files: artifacts.length, commandChecked: !!cmd && artifacts.length > 0 };
+    },
     async verify(run, task, reply, signal) {
       const initial = verify(run, task, reply, workspacePermissions);
       if (!task.criteria.some(({ type }) => type === 'test')) return initial;
@@ -444,7 +498,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       }, workspacePermissions, reads);
       const cfg = generation.resolve(config.getConfig(), 'coding', context());
       const profile = { ...cfg, input: Math.min(task.context, cfg.input), output: Math.min(task.output, cfg.output),
-        steps: task.steps, thinking: task.attempts > 1 ? 'off' : 'auto', retries: 1, repeatedText: true,
+        steps: task.steps, thinking: task.attempts > 1 ? 'off' : (run.thinking || 'auto'), retries: 1, repeatedText: true,
         repeatedActions: true, repairJson: true };
       const supportsReasoningBudget = reasoningSupport() && run.nativeReasoningBudget !== false;
       const reasoningBudget = profile.thinking === 'off' ? 0 :
@@ -465,29 +519,22 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
           terminalError = null;
           if (withoutProgress >= run.config.noProgress) throw new Error('Лимит запросов без полезного действия');
           withoutProgress++;
-          const guard = new AbortController();
-          let bytes = 0;
-          let timer;
           try {
             const response = await local(run, messages, { ...options,
-              reasoningBudgetTokens: supportsReasoningBudget && run.nativeReasoningBudget !== false ? reasoningBudget : undefined, signal: AbortSignal.any([signal, guard.signal]),
-              onReasoningDelta(delta) {
-                if (!timer) timer = setTimeout(() => guard.abort(), 45000);
-                bytes += Buffer.byteLength(delta);
-                if (bytes >= Math.min(6144, profile.output * 2, profile.input)) guard.abort();
-              },
-              onDelta() { clearTimeout(timer); timer = null; } }, save);
+              reasoningBudgetTokens: supportsReasoningBudget && run.nativeReasoningBudget !== false
+                ? (options.thinking === 'off' ? 0 : reasoningBudget) : undefined,
+              maxReasoningBytes: Math.min(6144, profile.output * 2, profile.input),
+            }, save);
             tokens += response.usage?.total_tokens || 0;
-            if (guard.signal.aborted && !signal.aborted) throw new Error('Лимит рассуждения без действия');
             return response;
           } catch (error) {
             if (supportsReasoningBudget && run.nativeReasoningBudget !== false && /HTTP (400|422)\b/.test(error.message) && /reasoning_budget_tokens/i.test(error.message)) {
               run.nativeReasoningBudget = false;
               save();
             }
-            terminalError = guard.signal.aborted && !signal.aborted ? new Error('Лимит рассуждения без действия') : error;
-            throw terminalError;
-          } finally { clearTimeout(timer); }
+            terminalError = error;
+            throw error;
+          }
         } },
       });
       const prompt = JSON.stringify({ ...input, memory: memory(access(run, workspacePermissions)), checkpoint: task.checkpoint || [],

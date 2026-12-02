@@ -310,9 +310,6 @@ async function send(continuation = false, retry) {
     const diagnostic = await rendererFailure(error);
     result = { ok: false, error: diagnostic.message, diagnostic, canRetry: !continuation };
   }
-  if (!result.ok && !result.aborted && !result.diagnostic && !result.resumable) {
-    result.diagnostic = await rendererFailure(new Error('Unreported request failure'));
-  }
   if (!continuation && !result.ok && !result.aborted && (result.canRetry || !result.projectPlan)) {
     failedSubmission = request;
     input.value = request.draft;
@@ -346,14 +343,14 @@ async function send(continuation = false, retry) {
   const loopSource = result.loopChannel?.startsWith('tool:') ? 'аргументы инструмента' : loopSources[result.loopChannel];
   const retryNote = result.retries ? ' · повторов: ' + result.retries : '';
   status(result.aborted ? 'Остановлено' : result.stopReason === 'repetition' ?
-    'Зацикливание генерации' + (loopSource ? ': ' + loopSource : '') + ' · повторов: ' + (result.retries ?? 0) : result.stopReason === 'workspace-permission' ? (result.error || 'Доступ к рабочей директории отклонён') : result.stopReason === 'length' ? 'Достигнут лимит выходных токенов' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' + retryNote :
+    'Зацикливание генерации' + (loopSource ? ': ' + loopSource : '') + ' · повторов: ' + (result.retries ?? 0) : result.stopReason === 'workspace-permission' ? (result.error || 'Доступ к рабочей директории отклонён') : result.stopReason === 'reasoning-limit' ? 'Достигнут лимит рассуждения' : result.stopReason === 'length' ? 'Достигнут лимит выходных токенов' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' + retryNote :
     result.error || result.diagnostic?.message || 'Запрос завершился с ошибкой.');
   if (result.projectFallback) notify('План не прошёл проверку. Выполнен переход к обычному агенту. Подробности в панели «План проекта».');
   if (result.offerDelegation) {
     notify('Модель снова зациклилась. В разделе «Модели» можно выбрать внешнюю главную модель и продолжить задачу.');
   }
   run(refreshConversations);
-  if (result.projectPlan && result.ok && !result.projectFallback) show('project-plan');
+  if (result.projectPlan && (result.ok || result.recovered) && !result.projectFallback) show('project-plan');
 }
 
 function stop() {
@@ -704,7 +701,7 @@ function drawProjectPlan({ run: plan, active, budget }) {
   const tasks = plan?.tasks || [];
   const completed = tasks.filter(({ status }) => status === 'done').length;
   $('#orchestration-goal').textContent = plan?.goal || 'Текущий план';
-  const lastError = plan?.errors?.at(-1);
+  const lastError = plan?.integration?.error || plan?.errors?.at(-1);
   $('#orchestration-progress').textContent = plan
     ? projectStates[plan.status] + (tasks.length ? ' · ' + completed + ' из ' + tasks.length + ' этапов'
       : plan.status === 'planning' ? '' : ' · Этапы не запускались') + ' · Планировщик ' +

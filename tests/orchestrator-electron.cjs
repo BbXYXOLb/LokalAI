@@ -75,6 +75,7 @@ async function main() {
     await fs.symlink(path.join(root, 'node_modules'), path.join(copy, 'node_modules'), 'junction');
     const configFile = path.join(copy, 'config', 'config.json');
     const cfg = JSON.parse(await fs.readFile(configFile));
+    cfg.app.version = '0.2.0'; // Old installations preserve their saved config.
     Object.assign(cfg.engine, { autoStart: false, mode: 'llama', port: server.address().port, modelId: 'mock-model' });
     await fs.writeFile(configFile, JSON.stringify(cfg));
     await fs.mkdir(workspaceRoot, { recursive: true });
@@ -87,6 +88,7 @@ async function main() {
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
     await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
     await page.getByText('Чем помочь?').waitFor();
+    await page.waitForFunction(() => document.querySelector('#app-version').textContent === 'v0.3.0');
     const permissions = await page.evaluate((root) => window.api.invoke('project:permissions', { action: 'add', root, activate: true }), workspaceRoot);
     assert.ok(permissions.ok);
     const workspaceId = permissions.active;
@@ -103,6 +105,7 @@ async function main() {
     await page.getByRole('button', { name: 'Сохранить настройки проекта' }).click();
     await page.getByText('Настройки сохранены').waitFor();
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
+    await page.locator('#generation-chat-profile').selectOption('fast');
     await page.locator('#input').fill(goal);
     await page.locator('#btn-send').click();
     await page.getByRole('button', { name: 'План проекта', exact: true }).click();
@@ -115,6 +118,12 @@ async function main() {
     await page.getByRole('button', { name: 'Продолжить план' }).click();
     await page.getByText(/Завершён · 2 из 2 этапов/).waitFor();
     assert.deepEqual(writes, ['ocr', 'export']);
+    const recovered = await page.evaluate(async (goal) => {
+      const { run } = await window.api.invoke('project:plan');
+      return window.api.invoke('chat:send', { requestId: run.submissionId, messages: [{ role: 'user', content: goal }] });
+    }, goal);
+    assert.equal(recovered.recovered, true);
+    assert.deepEqual(writes, ['ocr', 'export']);
     assert.equal(await fs.readFile(path.join(workspaceRoot, firstFile), 'utf8'), 'Готов ocr');
     assert.equal(await fs.readFile(path.join(workspaceRoot, 'export.txt'), 'utf8'), 'Готов export');
     const exportRequest = sent.find(({ messages }) => messages.some(({ content }) => content.includes('"id":"export"') &&
@@ -122,6 +131,7 @@ async function main() {
     const input = JSON.parse(exportRequest.messages.find(({ role }) => role === 'user').content);
     assert.deepEqual(input.dependencies.map(({ id }) => id), ['ocr']);
     assert.equal(exportRequest.messages.some(({ role }) => role === 'tool'), false);
+    assert.deepEqual(exportRequest.chat_template_kwargs, { enable_thinking: false });
     assert.equal(planning.length, 2);
     assert.match(planning[1], /tasks\[0\]\.criteria\[0\]\.path/);
     await page.getByText('Ответы планировщика и ошибки проверки', { exact: true }).click();

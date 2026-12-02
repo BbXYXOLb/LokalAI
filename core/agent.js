@@ -244,6 +244,7 @@ function createAgent(opts = {}) {
       let res;
       let repair = false;
       let loopAttempt = 0;
+      let withoutThinking = false;
       for (let attempt = 0; ; attempt++) {
         if (signal?.aborted) return finish(lastContent, 'aborted');
         if (llmCalls >= maxAgentSteps) return finish(lastContent, 'max-steps');
@@ -252,10 +253,21 @@ function createAgent(opts = {}) {
           const request = repair ? [...messages, { role: 'user', content: 'Предыдущая генерация прервалась. Продолжи исходную задачу без повторов. Если нужен инструмент, отправь один полный JSON-объект аргументов.' }] : messages;
           res = await llm.chatComplete(request, {
             ...retrySampling(generation ? sampling(generation) : { temperature: opts.temperature ?? 0.2 }, loopAttempt),
+            ...(withoutThinking ? { thinking: 'off' } : {}),
             tools: schemas, signal, maxTokens: maxAgentTokens,
           });
           accumulateUsage(usage, res.usage);
           if (res.aborted) break;
+          if (res.finishReason === 'reasoning-limit') {
+            if (!withoutThinking && attempt < maxRetries && llmCalls < maxAgentSteps) {
+              withoutThinking = true;
+              retries++;
+              repair = true;
+              sendStep({ kind: 'retry', step: llmCalls, attempt: retries, channel: 'reasoning', error: 'Достигнут лимит рассуждения' });
+              continue;
+            }
+            return finish(lastContent, 'llm-error', new Error('Достигнут лимит рассуждения без завершения генерации'));
+          }
           if (res.finishReason === 'repetition') {
             loopChannel = res.loopChannel;
             loopStops++;

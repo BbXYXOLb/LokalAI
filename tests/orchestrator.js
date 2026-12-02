@@ -118,7 +118,7 @@ test('SQLite восстанавливает контрольные точки, �
         if (task.id === 'asr' && calls.filter((id) => id === 'asr').length === 1) {
           await delay(2000, undefined, { signal });
         }
-        if (task.id === 'export') assert.deepEqual(input.dependencies, [{ id: 'asr', result: { checked: 'asr' } }]);
+        if (task.id === 'export') assert.deepEqual(input.dependencies, [{ id: 'asr', result: { checked: 'asr' }, artifacts: ['asr.txt'], contracts: [], criteria: [{ type: 'changed', path: 'asr.txt' }] }]);
         return {};
       },
     });
@@ -242,7 +242,7 @@ test('LectureNotes на макете: локальный резервный пл
     assert.equal(all.tasks.find(({ id }) => id === 'ocr').attempts, 2);
     assert.equal(all.tasks.find(({ id }) => id === 'ffmpeg').attempts, 2);
     assert.ok(reports.some(({ phase }) => phase === 'stage-verification'));
-    assert.equal(terminalRuns, 2);
+    assert.equal(terminalRuns, 3); // Includes the final test after all artifacts exist.
     assert.ok(all.tasks.find(({ id }) => id === 'tests').result.checks.some(({ type }) => type === 'test'));
     assert.equal(fs.existsSync(path.join(dir, 'escape.txt')), false);
     await service.resume(convId);
@@ -277,9 +277,8 @@ test('Progress Guard прекращает уникальное длинное р
       calls++;
       thinkModes.push(opts.thinking);
       reasoningBudgets.push(opts.reasoningBudgetTokens);
-      opts.onReasoningDelta(Array.from({ length: 600 }, (_, i) => 'Размышление ' + i).join(' '));
-      assert.equal(opts.signal.aborted, true);
-      return { aborted: true, reasoning: 'Не подтверждено' };
+      assert.ok(opts.maxReasoningBytes > 0);
+      return { finishReason: 'reasoning-limit' };
     } },
   });
   try {
@@ -502,4 +501,51 @@ test('пользователь может дополнить заблокиро�
   assert.deepEqual(updated.tasks[0].artifacts, ['t1.txt', 'extra.txt']);
   service.modify(convId, 't1', 'retry');
   assert.equal((await service.resume(convId)).status, 'done');
+});
+
+test('зависимый этап получает контракт, а итоговая проверка отклоняет отсутствующий app.js', async (t) => {
+  const { createWorkspacePermissions } = require('../core/workspace-permissions');
+  const root = fs.mkdtempSync(path.join(tempRoot, 'lokalai-integration-'));
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const manager = createWorkspacePermissions(path.join(root, '.permissions.json'));
+  const id = manager.add(root);
+  const convId = store.createConversation();
+  manager.bind(convId, id);
+  manager.set(id, { read: true, list: true, create: true, edit: true, terminal: true, git: true });
+  const signature = { kind: 'signature', path: 'server.js', text: 'function listTasks()' };
+  const declared = [
+    step('server', [], { files: ['server.js'], artifacts: ['server.js'], criteria: [{ type: 'javascript', path: 'server.js' }], contracts: [signature] }),
+    step('page', ['server'], { files: ['index.html'], artifacts: ['index.html'], criteria: [{ type: 'changed', path: 'index.html' }] }),
+  ];
+  let requests = 0;
+  let checks = 0;
+  const service = createProjectOrchestration({
+    store, workspacePermissions: manager, context: () => 16384, providers: () => ({}),
+    tools: (_, registry) => registry.get('terminal.run') && !registry.get('fs.write') ?
+      { call: async () => { checks++; return { ok: true, result: { exit: 0 } }; } } : registry,
+    model: { async local(messages, opts) {
+      if (!opts.tools) return { content: JSON.stringify({ tasks: declared }) };
+      requests++;
+      const input = JSON.parse(messages.find(({ role }) => role === 'user').content);
+      if (input.task.id === 'page') assert.deepEqual(input.dependencies[0].contracts, [signature]);
+      if (messages.at(-1).role === 'tool') return { content: 'Готово' };
+      const content = input.task.id === 'server' ? 'function listTasks() { return []; }' : '<script src="app.js"></script>';
+      return { toolCalls: [{ id: input.task.id, name: 'fs.write', arguments: { path: input.task.artifacts[0], content } }] };
+    } },
+  });
+  await service.start({ convId, workspaceId: id, root, providers: [], goal: 'Собери приложение', config: settings() });
+  const missing = await service.resume(convId);
+  assert.equal(missing.status, 'blocked');
+  assert.match(missing.integration.error, /app\.js/);
+  assert.ok(missing.tasks.every(({ status }) => status === 'done'));
+  fs.writeFileSync(path.join(root, 'app.js'), '// added by the user\n');
+  const untested = await service.resume(convId);
+  assert.equal(untested.integration.code, 'INTEGRATION_TEST_REQUIRED');
+  service.setIntegrationCommand(convId, 'npm test');
+  const done = await service.resume(convId);
+  assert.equal(done.status, 'done');
+  assert.equal(done.integration.commandChecked, true);
+  assert.equal(checks, 1);
+  assert.equal(requests, 4);
 });
