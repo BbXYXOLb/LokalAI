@@ -145,7 +145,11 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
 
   const tool = (name, description, properties, required, run, parallel) => ({
     name: 'document.' + name, description,
-    inputSchema: { type: 'object', properties, required }, run,
+    inputSchema: { type: 'object', properties, required },
+    async run(args) {
+      if (Object.hasOwn(properties, 'output')) await verifyPath(args.output, true);
+      return run(args);
+    },
     // read-only инструменты (read/ocr) — можно исполнять параллельно (§8).
     parallel: parallel === true,
   });
@@ -195,7 +199,8 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
         const stat = await fs.stat(source);
         if (!stat.isFile() || stat.size > maxInput) throw new Error('Требуется файл до 25 МиБ');
         image = path.join(dir, 'ocr.' + format);
-        await fs.copyFile(source, image);
+        if (check) await fs.writeFile(image, readCheckedFile(check, source, maxInput), { flag: 'wx' });
+        else await fs.copyFile(source, image);
       }
       const tessdata = config.getConfig().documents?.tessdataDir;
       const languageFiles = tessdata ? ['--tessdata-dir', config.resolvePath(tessdata)] : [];
@@ -238,7 +243,8 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
         total += (await fs.stat(source)).size;
         if (total > maxInput) throw new Error('Совокупный размер входных PDF превышает 25 МиБ');
         const file = path.join(dir, 'part-' + sources.length + '.pdf');
-        await fs.copyFile(source, file);
+        if (check) await fs.writeFile(file, readCheckedFile(check, source, maxInput), { flag: 'wx' });
+        else await fs.copyFile(source, file);
         sources.push({ file, first, last, rotate });
       }
       const result = await pdfOperation(dir, { operation: 'pages', inputs: sources });

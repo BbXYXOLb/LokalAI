@@ -45,8 +45,9 @@ jobs:
           node --test tests/workspace-main.cjs tests/workspace-permissions.cjs tests/orchestrator-diagnostics.cjs tests/generation-loop.cjs tests/generation-settings.cjs tests/provider-delegation.cjs tests/remote-control.cjs tests/ollama-backend.cjs 2>&1 | Tee-Object -FilePath windows-integration.log
           $status = $LASTEXITCODE
           if ($status -ne 0) {
-            Select-String -Path windows-integration.log -Pattern 'AssertionError|^✖|^not ok|^Error:' | ForEach-Object {
-              Write-Output ("::error::" + $_.Line.Replace('%','%25'))
+            Select-String -Path windows-integration.log -Pattern 'AssertionError|^✖|^not ok|^Error:' -Context 0,10 | Select-Object -First 12 | ForEach-Object {
+              $text = (@($_.Line) + $_.Context.PostContext) -join "`n"
+              Write-Output ("::error::" + $text.Replace('%','%25').Replace("`n",'%0A'))
             }
             exit $status
           }

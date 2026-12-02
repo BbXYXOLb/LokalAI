@@ -43,6 +43,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
   let running = 0;
   let closed = false;
   let dbClosed = false;
+  const shutdown = Promise.withResolvers();
 
   const configKeys = () => settings().providers.map(({ keyEnv }) => process.env[keyEnv]).filter(Boolean);
   const redact = (text) => clean(text, configKeys());
@@ -266,11 +267,12 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     if (!running && !dbClosed) {
       dbClosed = true;
       db.close();
+      shutdown.resolve();
     }
   }
 
   function stop() {
-    if (closed) return;
+    if (closed) return shutdown.promise;
     closed = true;
     for (const [id, job] of jobs) {
       finish(id, 'interrupted', null, 'Приложение завершает работу');
@@ -278,6 +280,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
       if (!job.running) jobs.delete(id);
     }
     closeWhenIdle();
+    return shutdown.promise;
   }
 
   return { providers, direct, list, turn, pump, cancel, cancelAll, clearStats: () => stats.clear(), redact, stop };

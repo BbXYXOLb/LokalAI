@@ -160,7 +160,7 @@ test('external providers run in parallel with local tools and preserve task stat
     assert.equal(pending.ok, true);
     await until(() => held.has('hold restart'));
     assert.match((await registry.call('delegate.ask', { provider: 'deepseek', text: 'over quota' })).error, /лимит/);
-    service.stop();
+    await service.stop();
     const disk = new DatabaseSync(file);
     // Reproduce the database state left after an abrupt process exit.
     disk.prepare("UPDATE provider_tasks SET status = 'running', finished = NULL WHERE id = ?").run(pending.result.task_id);
@@ -171,13 +171,13 @@ test('external providers run in parallel with local tools and preserve task stat
     assert.equal((await restarted.call('delegate.result', { task_id: finishedId })).result.result.usage.total_tokens, 12);
     assert.equal(JSON.stringify(service.providers()).includes(token), false);
   } finally {
-    service?.stop();
+    await service?.stop();
     if (server) {
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
     }
     if (previous === undefined) delete process.env.TIMEWEB_AI_TOKEN;
     else process.env.TIMEWEB_AI_TOKEN = previous;
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   }
 });
