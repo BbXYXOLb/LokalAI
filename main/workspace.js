@@ -11,7 +11,7 @@ const net = require('../core/net');
 
 // read-only инструменты авто-одобряются (mode «allow»), если пользователь не
 // выбрал для них другой режим вручную (data/workspace-tool-policy.json).
-const READ_ONLY = new Set(['fs.read', 'fs.list', 'project.list', 'web.search', 'web.read', 'weather', 'document.read', 'document.ocr']);
+const READ_ONLY = new Set(['fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'document.read', 'document.ocr']);
 const DEFAULT_ALLOW = new Set([...READ_ONLY, 'delegate.list', 'delegate.list_tasks', 'delegate.status', 'delegate.result',
   'delegate.cancel', 'delegate.ask', 'delegate.review', 'delegate.submit']);
 const AUTOMATION_KEY = '$automatic';
@@ -436,7 +436,7 @@ function safeHistory(messages) {
   });
 }
 
-function createContextProbe() {
+function createContextProbe(onCapabilities = () => {}) {
   let key;
   let context = null;
   let next = 0;
@@ -445,6 +445,7 @@ function createContextProbe() {
     if (identity !== key) {
       key = identity;
       context = null;
+      onCapabilities(false);
       next = 0;
     }
     if (!identity || Date.now() < next) return context;
@@ -457,9 +458,13 @@ function createContextProbe() {
       timeoutMs: 2500,
       headers: { Authorization: 'Bearer ' + config.getConfig().engine.apiKey },
     }).then((result) => {
-      if (key === identity) context = asNumber(result.data?.default_generation_settings?.n_ctx);
+      if (key === identity) {
+        const generation = result.data?.default_generation_settings;
+        context = asNumber(generation?.n_ctx);
+        onCapabilities(generation != null && Object.hasOwn(generation, 'reasoning_budget_tokens'));
+      }
     }).catch(() => {
-      if (key === identity) context = null;
+      if (key === identity) { context = null; onCapabilities(false); }
     });
     return context;
   };

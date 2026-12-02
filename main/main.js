@@ -44,6 +44,7 @@ function publish(channel, payload) {
   if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
 }
 let currentSlotContext = null;
+let nativeReasoningBudget = false;
 const workspace = createWorkspace({
   emit: publish, getRegistry: () => toolRegistry, getWindow: () => win,
   getContext: () => currentSlotContext, dialog, shell, redactSecrets: (text) => delegation?.redact(text) ?? text,
@@ -1487,7 +1488,7 @@ function quit() {
 // ---------- мониторинг: пушим снапшот раз в секунду ----------
 function startMonitorLoop() {
   const sampleHost = createHostSampler();
-  const slotContext = createContextProbe();
+  const slotContext = createContextProbe((supported) => { nativeReasoningBudget = supported; });
   let busy = false;
   setInterval(async () => {
     if (busy) return; // предыдущий снапшот ещё в пути (nvidia-smi может тормозить)
@@ -1658,12 +1659,13 @@ function initDb() {
     const file = config.resolvePath(cfg.paths && cfg.paths.sqlite);
     store = db.createStore(file);
     projectOrchestration = createProjectOrchestration({
-      store, workspacePermissions: projectPermissions, providers: () => modelSettings, context: () => currentSlotContext,
+      store, workspacePermissions: projectPermissions, providers: () => modelSettings, context: () => currentSlotContext, reasoningSupport: () => nativeReasoningBudget,
       changed: (convId) => publish('project:changed', { convId }),
       failure: (error, phase, run) => diagnose(error, phase, { convId: run.convId, taskId: run.id }),
       redact: (value) => delegation?.redact(value) ?? value,
       tools: (convId, registry, signal, scope) => workspace.turn(convId).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects()),
       model: {
+        providerReady: (id) => delegation?.providers().find((provider) => provider.id === id)?.ready ?? false,
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),
         async external(convId, provider, text, signal, used) {
           const registry = createRegistry().addMany(delegationTools(convId, signal, used).tools);

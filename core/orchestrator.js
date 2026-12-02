@@ -161,7 +161,7 @@ function plannerPrompt(project, providerIds, hasTestCommand) {
   return [
     'Разбей исходную цель на небольшие действия с независимыми проверками. Верни только JSON.',
     'Форма: {"decisions":[],"tasks":[{"id":"id","title":"...","goal":"...","priority":3,"model":"local","dependencies":[],"inputs":[],"files":["file.txt"],"artifacts":["file.txt"],"criteria":[{"type":"changed","path":"file.txt"}]}]}',
-    'Локальные инструменты читают и записывают только перечисленные файлы. Поддерживаемые проверки: exists, changed, contains (text), json, javascript (синтаксис скрипта). Для создания или изменения используй changed. ',
+    'Локальные инструменты читают рабочую папку проекта и записывают только перечисленные артефакты. Поддерживаемые проверки: exists, changed, contains (text), json, javascript (синтаксис скрипта). Для создания или изменения используй changed. ',
     hasTestCommand ? 'Используй {"type":"test"} для проверки командой, заданной пользователем. Перечисляй в files входы тестирования.' : '',
     'files и artifacts — массивы строк. Каждый путь artifacts и файлового criteria должен совпадать с элементом files того же этапа. Используй относительные пути с /, без .., абсолютных путей, шаблонов и каталогов. criteria — массив объектов type/path, а для contains добавь text.',
     'Опиши проверку конкретным наблюдаемым состоянием файла. Для исследования укажи короткий файл отчёта. Нумерацию и приоритеты используй осмысленно. Глубина декомпозиции — один уровень.',
@@ -258,7 +258,10 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     const cancelled = () => signal.aborted;
     let phase = 'stage-start';
     try {
-      task.baseline ??= await baseline(run, task);
+      if (!task.baseline || task.scopeExpanded) {
+        task.baseline = { ...await baseline(run, task), ...task.baseline };
+        delete task.scopeExpanded;
+      }
       save(run);
       phase = 'stage-execution';
       const response = await execute(run, task, taskInput(run, task), signal, () => save(run));
@@ -364,14 +367,24 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     const run = get(convId);
     if (!run || run.status === 'cancelled') throw new Error('Нет плана для редактирования');
     const plan = validatePlan(input, run.config, run.providers, run.root);
+    const appended = new Set();
     for (const previous of run.tasks.filter(({ attempts }) => attempts > 0)) {
       const task = plan.tasks.find(({ id }) => id === previous.id);
-      if (!task || Object.keys(task).some((key) => key !== 'priority' && JSON.stringify(task[key]) !== JSON.stringify(previous[key]))) {
-        throw new Error('У начатого этапа разрешено менять только приоритет');
+      if (!task) throw new Error('Начатый этап нельзя удалить');
+      for (const key of Object.keys(task)) {
+        if (key === 'priority' || JSON.stringify(task[key]) === JSON.stringify(previous[key])) continue;
+        if (previous.status === 'blocked' && previous.model === 'local' && ['files', 'artifacts', 'criteria'].includes(key) &&
+            previous[key].length < task[key].length &&
+            JSON.stringify(previous[key]) === JSON.stringify(task[key].slice(0, previous[key].length))) {
+          appended.add(task.id);
+          continue;
+        }
+        throw new Error('У начатого этапа разрешено менять только приоритет. У заблокированного локального этапа можно дополнить область и критерии.');
       }
     }
     run.tasks = plan.tasks.map((task) => {
       const previous = run.tasks.find(({ id }) => id === task.id);
+      if (appended.has(task.id)) return { ...previous, ...task, scopeExpanded: true };
       return previous?.attempts ? { ...previous, priority: task.priority } :
         { ...task, status: 'pending', attempts: 0, tokens: 0, durationMs: 0 };
     });

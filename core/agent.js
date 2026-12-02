@@ -277,6 +277,15 @@ function createAgent(opts = {}) {
             }
             return finish(lastContent, 'llm-error', new Error('Некорректные или незавершённые аргументы инструмента'));
           }
+          if (generation && res.finishReason !== 'length' && !res.content?.trim() && !res.toolCalls?.length) {
+            if (attempt < maxRetries && llmCalls < maxAgentSteps) {
+              retries++;
+              repair = true;
+              sendStep({ kind: 'retry', step: llmCalls, attempt: retries, error: 'Модель вернула пустой ответ' });
+              continue;
+            }
+            return finish(lastContent, 'llm-error', new Error('Модель вернула пустой ответ без вызовов инструментов'));
+          }
           break;
         } catch (e) {
           const message = String(e.message || e);

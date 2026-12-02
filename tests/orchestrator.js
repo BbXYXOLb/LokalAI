@@ -269,7 +269,7 @@ test('Progress Guard прекращает уникальное длинное р
   const reasoningBudgets = [];
   let calls = 0;
   const service = createProjectOrchestration({
-    store, tools: (_, registry) => registry, context: () => 16384,
+    store, tools: (_, registry) => registry, reasoningSupport: () => true, context: () => 16384,
     providers: () => ({ autoDelegate: false }),
     model: { async local(_messages, opts) {
       if (!opts.tools) return { content: JSON.stringify({ tasks: [step('broken')] }) };
@@ -398,4 +398,46 @@ test('бюджет проекта сохраняется после переза
   service.modify(convId, 'budget', 'retry');
   assert.equal((await service.resume(convId)).status, 'blocked');
   assert.equal(calls, 1);
+});
+
+test('аудит читает, перечисляет и ищет вне списка этапа, сохраняя область записи', async (t) => {
+  const { createWorkspacePermissions } = require('../core/workspace-permissions');
+  const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'lokalai-audit-'));
+  const root = path.join(temp, 'Проект аудита');
+  fs.mkdirSync(path.join(root, 'backend', 'app'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'PROJECT_MAP.md'), 'обзор');
+  fs.writeFileSync(path.join(root, 'backend', 'app', 'models.py'), 'class Lecture');
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(temp, { recursive: true, force: true }); });
+  const manager = createWorkspacePermissions(path.join(temp, 'rights.json'));
+  const id = manager.add(root);
+  manager.set(id, { read: true, list: true, edit: true, create: true });
+  const convId = store.createConversation();
+  manager.bind(convId, id);
+  const responses = [
+    ['fs.list', { path: 'backend' }],
+    ['fs.read', { path: 'PROJECT_MAP.md' }],
+    ['fs.search', { path: 'backend', query: 'class Lecture' }],
+    ['fs.write', { path: 'backend/app/models.py', content: 'запрещено' }],
+    ['fs.write', { path: 'audit.txt', content: 'Проверены PROJECT_MAP.md и backend/app/models.py' }],
+  ];
+  let count = 0;
+  const checks = [/backend\/app/, /обзор/, /class Lecture/, /вне области записи/, /audit.txt/];
+  const service = createProjectOrchestration({
+    store, workspacePermissions: manager, context: () => 16384, providers: () => ({}), tools: (_, registry) => registry,
+    model: { async local(messages, opts) {
+      if (!opts.tools) return { content: JSON.stringify({ tasks: [step('audit')] }) };
+      assert.equal(opts.reasoningBudgetTokens, undefined);
+      if (count) assert.match(messages.at(-1).content, checks[count - 1]);
+      if (count === responses.length) return { content: 'Готово' };
+      const [name, args] = responses[count++];
+      return { toolCalls: [{ id: 'tool-' + count, name, arguments: args }] };
+    } },
+  });
+  const run = await service.start({ convId, workspaceId: id, root, providers: [], goal: 'Проверить структуру проекта',
+    config: settings({ attempts: 1, noProgress: 6 }) });
+  assert.equal(run.tasks.length, 1);
+  assert.equal((await service.resume(convId)).status, 'done');
+  assert.equal(fs.readFileSync(path.join(root, 'backend', 'app', 'models.py'), 'utf8'), 'class Lecture');
+  assert.match(fs.readFileSync(path.join(root, 'audit.txt'), 'utf8'), /PROJECT_MAP/);
 });
