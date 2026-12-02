@@ -302,7 +302,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     const canShare = !projectFallback && !remoteSafe && projectPermissions.canShare(convId);
     let localRegistry = scope ? toolsIndex.buildTools(cfg, { scope }) : toolRegistry;
     if (projectFallback && !projectFallback.id) {
-      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => ['fs.read', 'fs.write', 'fs.list'].includes(name)));
+      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => ['fs.read', 'fs.write', 'fs.edit', 'fs.list'].includes(name)));
     }
     const delegated = canShare && !provider ? delegationTools(convId, controller.signal, delegationCount) : { tools: [], count: () => 0 };
     const legacySettings = delegated.sendWorker && modelSettings.autoDelegate ? modelSettings :
@@ -653,6 +653,16 @@ function registerIpc() {
       if (input.action === 'bind') {
         if (!convId || remoteConversation(convId) || currentAbort) throw new Error('Выбор проекта доступен в локальном чате без активной задачи');
         projectPermissions.bind(convId, input.id);
+      }
+      if (input.action === 'terminal-policy') {
+        projectPermissions.setTerminalPolicy(input.id, input.policy);
+      }
+      if (input.action === 'approve-command') {
+        const scope = projectPermissions.scope(input.id);
+        const tool = scope && toolsIndex.buildTools(config.getConfig(), { scope }).get('terminal.run');
+        const approved = tool?.safeCommand({ cmd: input.cmd, cwd: input.cwd });
+        if (!approved) return { ...projectState(), ok: false, error: 'Команда или её аргументы не входят в проверенный набор' };
+        scope.rememberCommand(approved.key, 'always');
       }
       if (input.action === 'trust-commands') {
         if (input.enabled !== true && projectPermissions.chat(activeProjectTurn ?? runningProject?.convId).active === input.id) {
@@ -1697,7 +1707,7 @@ function initDb() {
       changed: (convId) => publish('project:changed', { convId }),
       failure: (error, phase, run) => diagnose(error, phase, { convId: run.convId, taskId: run.id }),
       redact: (value) => delegation?.redact(value) ?? value,
-      tools: (convId, registry, signal, scope) => workspace.turn(convId).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects()),
+      tools: (convId, registry, signal, scope) => workspace.turn(convId).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects(), true),
       model: {
         providerReady: (id) => delegation?.providers().find((provider) => provider.id === id)?.ready ?? false,
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),

@@ -4,6 +4,7 @@
 const path = require('path');
 const { exec, execFile } = require('child_process');
 const { safeCommand, runLiteralSearch } = require('./safe-terminal');
+const { readCheckedFile } = require('../workspace-permissions');
 
 function isBlocked(cmd, patterns) {
   const c = ' ' + String(cmd).replace(/\s+/g, ' ').trim() + ' ';
@@ -46,7 +47,9 @@ function createTerminalTools(opts = {}) {
       const environment = safe?.git ? {
         ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))),
         GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
-      } : undefined;
+      } : safe?.syntaxFile ? Object.fromEntries(Object.entries(process.env)
+        .filter(([name]) => ['SYSTEMROOT', 'WINDIR'].includes(name.toUpperCase()))) : undefined;
+      const source = safe?.syntaxFile ? readCheckedFile(opts.scope.check, safe.syntaxFile, 1024 * 1024) : null;
       const options = {
         cwd,
         ...(safe ? { env: environment } : { shell }),
@@ -72,7 +75,13 @@ function createTerminalTools(opts = {}) {
         }
         resolve({ stdout: trimOutput(stdout), stderr: trimOutput(stderr), exit: 0, ms: Date.now() - t0 });
       };
-      if (safe) execFile(safe.executable, safe.argv, options, finished);
+      if (safe) {
+        const child = execFile(safe.executable, safe.argv, options, finished);
+        if (source) {
+          child.stdin.on('error', () => { /* The process exit reports failed startup or syntax validation. */ });
+          child.stdin.end(source);
+        }
+      }
       else exec(cmd, options, finished);
     });
 

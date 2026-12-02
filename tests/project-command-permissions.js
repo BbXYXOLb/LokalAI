@@ -158,3 +158,51 @@ test('Git uses an approved executable and rejects external repo configuration', 
   fs.appendFileSync(path.join(root, '.git', 'config'), '\n[include]\npath = ../other.cfg\n');
   assert.equal(registry.get('terminal.run').safeCommand({ cmd }), null);
 });
+
+test('autonomous project replaces a Python edit with fs.edit and uses a persisted syntax check', async (t) => {
+  const { temp, file, state, manager, id, scope } = fixture(t);
+  manager.set(id, { read: true, edit: true, terminal: true });
+  manager.setTerminalPolicy(id, 'approved-only');
+  fs.writeFileSync(file, '\uFEFF// Пример\r\nthrow new Error("syntax check must not execute this");\r\n');
+  const cmd = 'node --check src/example.js';
+  const safe = safeCommand(cmd, '.', scope);
+  assert.ok(safe);
+  scope.rememberCommand(safe.key, 'always');
+
+  const reopened = createWorkspacePermissions(state).scope(id);
+  assert.equal(reopened.terminalPolicy(), 'approved-only');
+  const registry = buildTools({}, { scope: reopened });
+  const policyPath = path.join(temp, 'tool-policy.json');
+  fs.writeFileSync(policyPath, JSON.stringify({ '$automatic': true }));
+  let modals = 0;
+  const workspace = createWorkspace({
+    emit() {}, getRegistry: () => registry, policyPath,
+    getWindow: () => ({ isVisible: () => true, isDestroyed: () => false }),
+    dialog: { async showMessageBox() { modals++; return { response: 0 }; } },
+  });
+  const tools = workspace.turn(1).tools(registry, new AbortController().signal, reopened, true);
+  for (const unsafe of ['python.exe -c "print(1)"', 'npm test', 'node --check src/example.js --require local.js',
+    'node --check src/example.js > out.txt', 'node -e "process.exit(0)"']) {
+    assert.equal((await tools.call('terminal.run', { cmd: unsafe })).code, 'TERMINAL_SCOPE', unsafe);
+  }
+  assert.equal((await tools.call('terminal.run', { cmd, cwd: '..' })).code, 'TERMINAL_SCOPE');
+  const edit = { path: file, before: '// Пример', after: '// Изменено' };
+  assert.equal((await tools.call('fs.edit', edit)).ok, true);
+  assert.equal(fs.readFileSync(file, 'utf8'),
+    '\uFEFF// Изменено\r\nthrow new Error("syntax check must not execute this");\r\n');
+  assert.equal((await tools.call('fs.edit', edit)).ok, false);
+  assert.equal((await tools.call('fs.edit', { ...edit, before: 'e' })).ok, false);
+  const external = path.join(temp, 'outside.js');
+  fs.writeFileSync(external, '// Пример');
+  assert.equal((await tools.call('fs.edit', { ...edit, path: external })).ok, false);
+  const hardlink = path.join(path.dirname(file), 'hardlink.js');
+  fs.linkSync(external, hardlink);
+  assert.equal((await tools.call('fs.edit', { ...edit, path: hardlink })).ok, false);
+  assert.equal(fs.readFileSync(external, 'utf8'), '// Пример');
+  assert.equal((await tools.call('terminal.run', { cmd })).result.exit, 0);
+  assert.equal((await tools.call('fs.edit', { ...edit, before: 'throw new Error', after: 'const =' })).ok, true);
+  assert.notEqual((await tools.call('terminal.run', { cmd })).result.exit, 0);
+  assert.equal(modals, 0);
+  manager.set(id, { read: true, terminal: true });
+  assert.equal((await registry.call('fs.edit', { ...edit, before: '// Изменено' })).ok, false);
+});

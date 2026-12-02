@@ -94,6 +94,10 @@ function createWorkspacePermissions(file) {
     session.delete(id);
     commandSession.delete(id);
   }
+  function setTerminalPolicy(id, policy) {
+    if (!get(id) || !['confirm', 'approved-only'].includes(policy)) throw new Error('Недопустимая политика терминала');
+    update(() => { get(id).terminalPolicy = policy; });
+  }
   function trustCommands(id, enabled) {
     if (!get(id)) throw new Error('Рабочая директория недоступна');
     update(() => {
@@ -138,6 +142,7 @@ function createWorkspacePermissions(file) {
     }
     return {
       id, root, check,
+      terminalPolicy: () => get(id)?.terminalPolicy || 'confirm',
       commandAllowed(key) {
         const project = get(id);
         return available('terminal') && !!(project?.trustedCommands || project?.commandApprovals?.includes(key) ||
@@ -184,7 +189,7 @@ function createWorkspacePermissions(file) {
     };
   }
   return {
-    add, bind, set, remove, get, chat, scope, trustCommands,
+    add, bind, set, remove, get, chat, scope, trustCommands, setTerminalPolicy,
     chatsFor: (id) => Object.entries(data.chats).filter(([, state]) => state.used.includes(id)).map(([chatId]) => chatId),
     hasProjects: () => Object.keys(data.projects).length > 0 || !!data.retiredRoots?.length,
     protect(target, operation) {

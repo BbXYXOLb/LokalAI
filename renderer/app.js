@@ -888,7 +888,30 @@ async function refreshProjectPermissions(input) {
     reset.type = 'button';
     reset.hidden = dir.trustedCommands === true || !(dir.commandApprovals?.length || dir.sessionCommandCount);
     reset.onclick = () => run(() => refreshProjectPermissions({ action: 'trust-commands', id: dir.id, enabled: false }));
-    card.append(fields, save, open, remove, trust, reset);
+    const terminalLabel = element('label', '', 'Терминал в автономном режиме');
+    const terminalPolicy = options([
+      ['confirm', 'Подтверждать непредодобренные команды'],
+      ['approved-only', 'Только предодобренные безопасные команды'],
+    ], dir.terminalPolicy || 'confirm', 'Терминал в автономном режиме');
+    terminalPolicy.onchange = () => run(() => refreshProjectPermissions({
+      action: 'terminal-policy', id: dir.id, policy: terminalPolicy.value,
+    }));
+    terminalLabel.append(terminalPolicy);
+    const commandLabel = element('label', '', 'Команда для предодобрения');
+    const command = element('input');
+    command.placeholder = 'node --check src/app.js';
+    commandLabel.append(command);
+    const cwdLabel = element('label', '', 'Рабочая папка команды');
+    const cwd = element('input');
+    cwd.placeholder = '.';
+    cwdLabel.append(cwd);
+    const approve = element('button', '', 'Предодобрить команду');
+    approve.type = 'button';
+    approve.disabled = !dir.available;
+    approve.onclick = () => run(() => refreshProjectPermissions({
+      action: 'approve-command', id: dir.id, cmd: command.value, cwd: cwd.value || '.',
+    }));
+    card.append(fields, save, open, remove, trust, reset, terminalLabel, commandLabel, cwdLabel, approve);
     return card;
   }));
   projectControls();

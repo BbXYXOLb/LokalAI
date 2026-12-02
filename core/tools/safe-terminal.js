@@ -57,6 +57,7 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
     let argv;
     let git = false;
     let findstr;
+    let syntaxFile;
     if (platform === 'win32' && /^(?:findstr)(?:\.exe)?$/i.test(name)) {
       const flags = [];
       const paths = [];
@@ -83,6 +84,15 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       if (inputs.length > 60) return null;
       executable = '/usr/bin/grep';
       argv = ['-F', '--', args[1], ...inputs];
+    } else if (/^node(?:\.exe)?$/i.test(name) && args.length === 2 && args[0] === '--check' &&
+               /\.[cm]?js$/i.test(args[1]) && !/[*?]/.test(args[1])) {
+      [syntaxFile] = filesFor(scope, cwd, args[1], false);
+      if (fs.statSync(syntaxFile).size > 1024 * 1024) return null;
+      executable = process.versions.electron ? path.join(__dirname, '..', '..', 'runtime', 'node', 'node.exe') : process.execPath;
+      if (!fs.existsSync(executable)) return null;
+      const extension = path.extname(syntaxFile).toLowerCase();
+      const inputType = extension === '.mjs' ? ['--input-type=module'] : extension === '.cjs' ? ['--input-type=commonjs'] : [];
+      argv = ['--check', ...inputType, '-'];
     } else if (name === 'git' && args.length === 2 &&
         args[0] === 'ls-files' && args[1] === '--cached') {
       scope.check(cwd, 'git');
@@ -101,7 +111,7 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       argv = ['--no-pager', '--no-optional-locks', '--git-dir=' + dotGit, '--work-tree=' + cwd, '-c', 'core.fsmonitor=false', 'ls-files', '--cached'];
     } else return null;
     const key = createHash('sha256').update(JSON.stringify([cwd, tokens])).digest('hex');
-    return { executable, argv, cwd, key, git, findstr };
+    return { executable, argv, cwd, key, git, findstr, syntaxFile };
   } catch {
     return null;
   }

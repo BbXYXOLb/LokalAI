@@ -234,7 +234,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
         throw error;
       }
     }
-    function tools(registry, signal, scope, hasProjects = false) {
+    function tools(registry, signal, scope, hasProjects = false, autonomousProject = false) {
       return {
         openai: () => registry.openai(),
         // Метаданные инструмента для агента (ARCHITECTURE.md §8): parallel —
@@ -257,11 +257,15 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           const restricted = (hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
           const safe = selected !== 'deny' && restricted && scope?.id ? tool?.safeCommand?.(args) : null;
           if (selected !== 'deny') {
+            if (name === 'fs.edit' && scope?.id && scope.permissions().includes('edit') &&
+                !(await readPolicy())[name]) selected = 'allow';
             if (restricted) selected = safe && scope.commandAllowed(safe.key) ? 'allow' : 'confirm';
             if (scope?.id && ['fs.delete', 'fs.move'].includes(name)) selected = 'confirm';
           }
-          if (selected !== 'deny' && tool?.restrictedToSafe && !safe) {
-            const error = 'В этапе разрешены только проверенные операции чтения. Используйте fs.search, fs.list или fs.read.';
+          if (selected !== 'deny' && ((tool?.restrictedToSafe && !safe) ||
+              (restricted && selected === 'confirm' && scope?.terminalPolicy?.() === 'approved-only' &&
+                (autonomousProject || (await readPolicy())[AUTOMATION_KEY] === true)))) {
+            const error = 'Команда недоступна без подтверждения. Для правок используйте fs.edit, для чтения fs.read/fs.search. Пропущенную проверку укажите в результате.';
             event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
             return { ok: false, code: 'TERMINAL_SCOPE', error };
           }
