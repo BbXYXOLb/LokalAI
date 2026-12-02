@@ -16,7 +16,16 @@ pause
 exit /b 1
 
 :run
+set "LOKALAI_SETUP_PRIVILEGES=%~dp0Setup-Privileges.ps1"
+"%SETUP_PS%" -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; . $env:LOKALAI_SETUP_PRIVILEGES; if (Test-LokalAISetupElevated) { Show-LokalAISetupNormalUserMessage; exit 5 }; exit 0"
+set "RESULT=%ERRORLEVEL%"
+if "%RESULT%"=="5" exit /b 5
+if not "%RESULT%"=="0" (
+    pause
+    exit /b %RESULT%
+)
 "%SETUP_PS%" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install.ps1" %*
 set "RESULT=%ERRORLEVEL%"
+if "%RESULT%"=="5" exit /b 5
 if not "%RESULT%"=="0" pause
 exit /b %RESULT%

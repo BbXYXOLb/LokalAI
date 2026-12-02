@@ -8,6 +8,12 @@ param(
     [switch]$NoLaunch
 )
 $ErrorActionPreference = 'Stop'
+if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'LokalAI Setup requires x64 Windows.' }
+. (Join-Path $PSScriptRoot 'Setup-Privileges.ps1')
+if (Test-LokalAISetupElevated) {
+    Show-LokalAISetupNormalUserMessage
+    exit 5
+}
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Console]::OutputEncoding
@@ -126,12 +132,6 @@ function Choose-Model {
     }
 }
 
-if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'LokalAI Setup requires x64 Windows.' }
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = New-Object Security.Principal.WindowsPrincipal($identity)
-if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Launch Setup as your usual user. Windows will ask for elevation only for system packages.'
-}
 if (!(Get-Command winget -ErrorAction SilentlyContinue)) { throw 'Install or update Microsoft App Installer (winget) and rerun Setup.' }
 $source = Split-Path $PSScriptRoot -Parent
 $root = Join-Path $env:LOCALAPPDATA 'LokalAI'
