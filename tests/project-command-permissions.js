@@ -124,11 +124,11 @@ test('workspace approvals skip only verified commands, even with full automation
 });
 
 test('safe terminal execution uses explicit argv and refuses approval replay for changed commands', {
-  skip: process.platform === 'win32' || !fs.existsSync('/usr/bin/grep'),
+  skip: process.platform !== 'win32' && !fs.existsSync('/usr/bin/grep'),
 }, async (t) => {
   const { scope } = fixture(t);
   const registry = buildTools({}, { scope });
-  const cmd = 'grep -F value src/example.js';
+  const cmd = process.platform === 'win32' ? 'findstr /c:value src/example.js' : 'grep -F value src/example.js';
   const safe = registry.get('terminal.run').safeCommand({ cmd });
   assert.ok(safe);
   const result = await registry.call('terminal.run', { cmd }, { safeOnly: safe.key });

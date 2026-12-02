@@ -10,6 +10,7 @@ const { report } = require('../core/orchestrator-diagnostics');
 const { createStore } = require('../core/db');
 const { createOrchestrator, settings, shouldPlan, validatePlan, relative } = require('../core/orchestrator');
 const config = require('../core/config');
+const tempRoot = fs.realpathSync.native(os.tmpdir());
 const { createProjectOrchestration, safePath } = require('../main/project-orchestration');
 
 const step = (id, dependencies = [], overrides = {}) => ({
@@ -56,7 +57,7 @@ test('план LectureNotes нормализует Windows-пути и диаг�
 });
 
 test('область проекта отклоняет ссылку на файл за пределами проекта', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-orchestration-links-'));
+  const dir = fs.mkdtempSync(path.join(tempRoot, 'lokalai-orchestration-links-'));
   try {
     const root = path.join(dir, 'project');
     fs.mkdirSync(root);
@@ -103,7 +104,7 @@ test('независимые внешние этапы идут параллел
 });
 
 test('SQLite восстанавливает контрольные точки, этапы повторно не запускаются, отмена сохраняется', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-orchestration-store-'));
+  const dir = fs.mkdtempSync(path.join(tempRoot, 'lokalai-orchestration-store-'));
   const file = path.join(dir, 'database.sqlite');
   let store = createStore(file);
   const convId = store.createConversation();
@@ -151,7 +152,7 @@ test('SQLite восстанавливает контрольные точки, �
 });
 
 test('LectureNotes на макете: локальный резервный план, HTTP 500, length, проверка и изоляция этапов', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-lecture-mock-'));
+  const dir = fs.mkdtempSync(path.join(tempRoot, 'lokalai-lecture-mock-'));
   const project = 'lecture-fixture';
   const root = path.join(dir, project);
   fs.mkdirSync(root);
@@ -258,7 +259,7 @@ test('LectureNotes на макете: локальный резервный пл
 });
 
 test('Progress Guard прекращает уникальное длинное рассуждение и ограничивает повтор', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-orchestration-guard-'));
+  const dir = fs.mkdtempSync(path.join(tempRoot, 'lokalai-orchestration-guard-'));
   fs.mkdirSync(path.join(dir, 'guard'));
   const cfg = config.getConfig();
   const previous = cfg.paths.projectsDir;
@@ -301,7 +302,7 @@ test('Progress Guard прекращает уникальное длинное р
 
 test('этап с артефактом блокируется до вызова агента при доступе только на чтение', async (t) => {
   const { createWorkspacePermissions } = require('../core/workspace-permissions');
-  const temp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'lokalai-orchestration-workspace-'));
+  const temp = fs.mkdtempSync(path.join(tempRoot, 'lokalai-orchestration-workspace-'));
   const root = path.join(temp, 'Рабочая директория');
   fs.mkdirSync(root);
   const permissions = createWorkspacePermissions(path.join(temp, 'permissions.json'));
@@ -333,7 +334,7 @@ test('этап с артефактом блокируется до вызова 
 });
 
 test('повторное чтение с тем же SHA-256 не возвращает текст и не сбрасывает лимит бездействия', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-orchestration-read-'));
+  const root = fs.mkdtempSync(path.join(tempRoot, 'lokalai-orchestration-read-'));
   const { createWorkspacePermissions } = require('../core/workspace-permissions');
   const workspacePermissions = createWorkspacePermissions(path.join(root, '.permissions.json'));
   const workspaceId = workspacePermissions.add(root);
@@ -366,7 +367,7 @@ test('повторное чтение с тем же SHA-256 не возвращ
 });
 
 test('бюджет проекта сохраняется после перезапуска, ручной повтор лимит не сбрасывает', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-orchestration-budget-'));
+  const root = fs.mkdtempSync(path.join(tempRoot, 'lokalai-orchestration-budget-'));
   const { createWorkspacePermissions } = require('../core/workspace-permissions');
   const workspacePermissions = createWorkspacePermissions(path.join(root, '.permissions.json'));
   const workspaceId = workspacePermissions.add(root);
@@ -402,7 +403,7 @@ test('бюджет проекта сохраняется после переза
 
 test('аудит читает, перечисляет и ищет вне списка этапа, сохраняя область записи', async (t) => {
   const { createWorkspacePermissions } = require('../core/workspace-permissions');
-  const temp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'lokalai-audit-'));
+  const temp = fs.mkdtempSync(path.join(tempRoot, 'lokalai-audit-'));
   const root = path.join(temp, 'Проект аудита');
   fs.mkdirSync(path.join(root, 'backend', 'app'), { recursive: true });
   fs.writeFileSync(path.join(root, 'PROJECT_MAP.md'), 'обзор');
