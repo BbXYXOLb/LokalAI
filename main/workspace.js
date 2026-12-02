@@ -257,16 +257,28 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             if (restricted) selected = safe && scope.commandAllowed(safe.key) ? 'allow' : 'confirm';
             if (scope?.id && ['fs.delete', 'fs.move'].includes(name)) selected = 'confirm';
           }
+          if (selected !== 'deny' && tool?.restrictedToSafe && !safe) {
+            const error = 'В этапе разрешены только проверенные операции чтения. Используйте fs.search, fs.list или fs.read.';
+            event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
+            return { ok: false, code: 'TERMINAL_SCOPE', error };
+          }
           let response;
           let state;
+          let denial;
           if (signal.aborted) state = 'stopped';
-          else if (selected === 'deny') state = 'denied';
+          else if (selected === 'deny') {
+            state = 'denied';
+            denial = 'Инструмент запрещён политикой';
+          }
           else if (selected === 'confirm' && tool) {
             event('tool', { id, state: 'approval', name, step: calls, limit });
             try {
               const owner = getWindow();
               const exact = inspect(args, 24000);
-              if (!owner || owner.isDestroyed() || !owner.isVisible() || exact.clipped) state = 'denied';
+              if (!owner || owner.isDestroyed() || !owner.isVisible() || exact.clipped) {
+                state = 'denied';
+                denial = exact.clipped ? 'Аргументы слишком велики для безопасного подтверждения' : 'Окно подтверждения недоступно';
+              }
               else {
                 const answer = await dialog.showMessageBox(owner, {
                   type: 'warning',
@@ -283,11 +295,15 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
                   signal,
                 });
                 const choice = [null, 'once', 'session', 'always'][answer.response];
-                if (!choice || (!safe && choice !== 'once')) state = 'denied';
+                if (!choice || (!safe && choice !== 'once')) {
+                  state = 'denied';
+                  denial = 'Пользователь не подтвердил действие';
+                }
                 else if (safe && !signal.aborted) scope.rememberCommand(safe.key, choice);
               }
             } catch {
               state = 'denied';
+              denial = 'Не удалось получить подтверждение';
             }
           }
           if (signal.aborted) state = 'stopped';
@@ -310,7 +326,8 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             state = signal.aborted ? 'stopped' :
               response.ok && !(typeof response.result?.exit === 'number' && response.result.exit !== 0) ? 'done' : 'error';
           } else {
-            response = { ok: false, error: state === 'stopped' ? 'Действие остановлено' : 'Действие отклонено' };
+            response = { ok: false, error: state === 'stopped' ? 'Действие остановлено' : denial || 'Действие отклонено',
+              ...(state === 'denied' && restricted ? { code: 'ACCESS_DENIED' } : {}) };
           }
           const ms = performance.now() - start;
           let image = null;

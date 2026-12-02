@@ -162,9 +162,12 @@ $old = if (Test-Path $previousConfig) { Get-Content $previousConfig -Raw -Encodi
 if ((Test-Path $app) -and (!$old -or $old.engine.backend -ne 'ollama')) {
     throw 'The existing install directory does not contain a managed Ollama installation.'
 }
-if (Get-CimInstance Win32_Process -Filter "Name = 'electron.exe'" | Where-Object {
-    $_.ExecutablePath -eq (Join-Path $app 'node_modules\electron\dist\electron.exe')
-}) { throw 'Exit LokalAI from its tray menu before updating.' }
+function Assert-LokalAIClosed([string]$AppPath) {
+    if (Get-CimInstance Win32_Process -Filter "Name = 'electron.exe'" | Where-Object {
+        $_.ExecutablePath -eq (Join-Path $AppPath 'node_modules\electron\dist\electron.exe')
+    }) { throw 'Exit LokalAI from its tray menu before updating.' }
+}
+Assert-LokalAIClosed $app
 
 $script:Docker = Find-Docker
 Add-DockerToPath
@@ -191,7 +194,7 @@ $stage = Join-Path $root ('setup-' + [guid]::NewGuid().ToString('N'))
 $downloads = Join-Path $stage 'downloads'
 New-Item -ItemType Directory -Path $downloads -Force | Out-Null
 try {
-    foreach ($item in @('core','config','main','renderer','telegram','launcher','package.json','package-lock.json')) {
+    foreach ($item in @('core','config','main','renderer','telegram','launcher','package.json','package-lock.json','STABILITY_0.3.0_RU.md','tests')) {
         Copy-Item (Join-Path $source $item) -Destination $stage -Recurse
     }
     Install-Node $stage $downloads
@@ -257,6 +260,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $stage 'config\config.json'), ($config | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding($false)))
     $backup = $null
     if ($old) {
+        Assert-LokalAIClosed $app
         $backup = Join-Path $root ('backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N'))
         Move-Item $app $backup
     }

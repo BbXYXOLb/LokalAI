@@ -1,5 +1,7 @@
 name: Windows installer
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
@@ -25,12 +27,13 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - name: Check Ollama integration
-        run: node --test tests/ollama-backend.cjs
+      - run: npm test
+      - name: Check workspace, orchestration, IPC and runtime integrations
+        run: node --test tests/workspace-main.cjs tests/workspace-permissions.cjs tests/orchestrator-diagnostics.cjs tests/generation-loop.cjs tests/generation-settings.cjs tests/provider-delegation.cjs tests/remote-control.cjs tests/ollama-backend.cjs
       - name: Validate installer syntax
         shell: powershell
         run: |
-          foreach ($path in @('installer/Install.ps1', 'installer/Build-Release.ps1')) {
+          foreach ($path in @('installer/Install.ps1', 'installer/Build-Release.ps1', 'launcher/Check-Update.ps1')) {
             $tokens = $null
             $errors = $null
             [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path, [ref]$tokens, [ref]$errors) | Out-Null
@@ -60,7 +63,7 @@ jobs:
         with:
           name: LokalAI-Setup-win-x64
           path: release
-      - name: Publish Windows preview
+      - name: Publish validated Windows release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
@@ -75,7 +78,7 @@ jobs:
               fi
             done
           else
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --generate-notes "${files[@]}"
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${files[@]}"
           fi
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > published-assets.txt
           for file in "${files[@]}"; do grep -Fxq -- "${file##*/}" published-assets.txt; done

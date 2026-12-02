@@ -182,6 +182,20 @@ function toolSet(run, task, signal, observed, manager, reads) {
       return { matches, checked, truncated: truncated || dirs.length > 0 };
     },
   });
+  if (scope.id && scope.permissions().includes('terminal')) {
+    const tool = createTerminalTools({ sandboxRoot: root, scope, check: scope.check, signal, maxOutputChars: 2000,
+      blockedPatterns: config.getConfig().safety?.blockedCommandPatterns })[0];
+    registry.register({
+      ...tool, restrictedToSafe: true,
+      description: 'Проверенная терминальная операция чтения: буквальный поиск или список отслеживаемых файлов Git. Для обычного поиска используй fs.search.',
+      run(args, context) {
+        current();
+        const safe = tool.safeCommand(args);
+        if (!safe || context?.safeOnly !== safe.key) throw new Error('В этапе разрешены только проверенные операции чтения');
+        return tool.run(args, context);
+      },
+    });
+  }
   return registry;
 }
 
@@ -331,7 +345,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       const registry = createRegistry().register(testTool);
       const response = await tools(run.convId, registry, signal, scope).call('terminal.run', { cmd, cwd: root });
       if (!response.ok || response.result?.exit !== 0) {
-        throw new Error('Проверка командой не прошла: ' + (response.error || (response.result?.timeout ? 'тайм-аут' : 'код ' + response.result?.exit)));
+        throw Object.assign(new Error('Проверка командой не прошла: ' + (response.error || (response.result?.timeout ? 'тайм-аут' : 'код ' + response.result?.exit))), { code: response.code });
       }
       const result = verify(run, task, reply, workspacePermissions);
       result.checks.push({ type: 'test', ok: true, ms: response.result.ms });
