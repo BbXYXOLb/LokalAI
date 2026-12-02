@@ -14,6 +14,9 @@ async function main() {
   const copy = await fs.mkdtemp(path.join(realpathSync.native(os.tmpdir()), 'lokalai-orchestration-electron-'));
   const root = path.resolve(__dirname, '..');
   const sent = [];
+  const approvalGoal = 'Исправь файл при недоступном окне подтверждения';
+  const waitingGoal = 'Измени файл без доступного окна и сохрани контрольную точку';
+  let approvalRequests = 0;
   let rejectPlan = false;
   const writes = [];
   const planning = [];
@@ -48,6 +51,21 @@ async function main() {
         criteria: [{ type: 'changed', path: broken ? 'исходники/другой.txt' : 'исходники\\ocr.txt' }] };
       delta = { content: rejectPlan ? '{"token":"DO_NOT_COPY_THIS_SECRET",' : JSON.stringify({ tasks: [user.content.includes('Проект: LectureNotes\n') ? tasks[0] : first, tasks[1]], decisions: ['Один формат файла'] }) };
       finish = 'stop';
+    } else if (user.content === waitingGoal) {
+      const n = msg.messages.filter(({ role }) => role === 'tool').length;
+      delta = { tool_calls: [{ index: 0, id: 'waiting-' + n, type: 'function', function: {
+        name: 'terminal.run', arguments: JSON.stringify({ cmd: 'python.exe -c "print(2)"' }),
+      } }] };
+      finish = 'tool_calls';
+    } else if (user.content === approvalGoal) {
+      const n = ++approvalRequests;
+      const tool = n < 18 ? ['fs.read', { path: 'probe-' + n + '.txt' }] :
+        n === 18 ? ['terminal.run', { cmd: 'python.exe -c "print(1)"' }] :
+        n === 19 ? ['fs.edit', { path: 'probe-1.txt', before: 'probe 1', after: 'исправлено' }] : null;
+      delta = tool ? { tool_calls: [{ index: 0, id: 'approval-' + n, type: 'function', function: {
+        name: tool[0], arguments: JSON.stringify(tool[1]),
+      } }] } : { content: 'Исправлено без терминала' };
+      finish = tool ? 'tool_calls' : 'stop';
     } else {
       let input;
       try { input = JSON.parse(user.content); } catch { /* ordinary chat */ }
@@ -226,6 +244,40 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.startsWith('Готово'));
     assert.equal(sent.length, beforeMissing + 1);
     assert.ok(sent.at(-1).tools);
+
+    await page.locator('#btn-conv-new').click();
+    await page.getByText('Чем помочь?').waitFor();
+    for (let n = 1; n <= 17; n++) await fs.writeFile(path.join(workspaceRoot, 'probe-' + n + '.txt'), 'probe ' + n);
+    await page.evaluate(async (id) => {
+      await window.api.invoke('project:permissions', { action: 'bind', id });
+      await window.api.invoke('project:permissions', { action: 'save', id, permissions: { read: true, edit: true, terminal: true } });
+      await window.api.invoke('project:settings', { mode: 'agent' });
+    }, workspaceId);
+    await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => { throw new Error('Native owner unavailable'); }; });
+    const resumed = await page.evaluate((content) => window.api.invoke('chat:send', {
+      profile: 'long', messages: [{ role: 'user', content }],
+    }), approvalGoal);
+    assert.equal(approvalRequests, 20, JSON.stringify(resumed));
+    assert.equal(resumed.ok, true);
+    assert.equal(resumed.diagnostic, undefined);
+    assert.equal(resumed.content, 'Исправлено без терминала');
+    const afterRefusal = sent.find(({ messages }) => messages.some(({ content }) => content.includes('"code":"APPROVAL_UNAVAILABLE"')));
+    assert.ok(afterRefusal);
+    assert.equal(await fs.readFile(path.join(workspaceRoot, 'probe-1.txt'), 'utf8'), 'исправлено');
+    assert.ok(!(await page.evaluate(() => window.api.invoke('app:ready'))).diagnostics.some(({ phase }) => phase === 'ipc'));
+
+    const waiting = await page.evaluate((content) => window.api.invoke('chat:send', {
+      profile: 'long', messages: [{ role: 'user', content }],
+    }), waitingGoal);
+    assert.equal(waiting.ok, false);
+    assert.equal(waiting.resumable, true);
+    assert.equal(waiting.stopReason, 'approval-required');
+    assert.equal(waiting.diagnostic, undefined);
+    const checkpointPath = path.join(copy, 'data', 'agent-resume', waiting.convId + '.json');
+    const checkpoint = JSON.parse(await fs.readFile(checkpointPath, 'utf8'));
+    assert.equal(checkpoint.reason, 'approval-required');
+    assert.equal(checkpoint.history.at(-1).tool_call_id, 'waiting-1');
+    assert.equal((await page.evaluate(() => window.api.invoke('agent:continue'))).ok, true);
 
     // Break the bridge for one handler to verify that rejected invokes use a separate diagnostic channel.
     await app.evaluate(({ ipcMain }) => ipcMain.removeHandler('chat:send'));

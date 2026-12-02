@@ -8,6 +8,7 @@ const { performance } = require('node:perf_hooks');
 const { scrub, errorsFile } = require('../core/error-log');
 const config = require('../core/config');
 const net = require('../core/net');
+const { createApprovalQueue } = require('./approval');
 
 // read-only инструменты авто-одобряются (mode «allow»), если пользователь не
 // выбрал для них другой режим вручную (data/workspace-tool-policy.json).
@@ -116,6 +117,7 @@ function attachmentPreviews(value) {
 
 function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindow, getContext = () => null, redactSecrets = (text) => text, dialog, shell,
   policyPath = path.join(config.ROOT, 'data', 'workspace-tool-policy.json') }) {
+  const confirm = createApprovalQueue(getWindow, dialog);
   let policy;
   let writes = Promise.resolve();
   async function readPolicy() {
@@ -255,16 +257,17 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           const start = performance.now();
           let selected = await mode(name);
           const restricted = (hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
-          const safe = selected !== 'deny' && restricted && scope?.id ? tool?.safeCommand?.(args) : null;
+          const approvedOnly = restricted && scope?.terminalPolicy?.() === 'approved-only' &&
+            (autonomousProject || (await readPolicy())[AUTOMATION_KEY] === true);
+          const safe = !signal.aborted && selected !== 'deny' && restricted && scope?.id ? tool?.safeCommand?.(args) : null;
           if (selected !== 'deny') {
             if (name === 'fs.edit' && scope?.id && scope.permissions().includes('edit') &&
                 !(await readPolicy())[name]) selected = 'allow';
             if (restricted) selected = safe && scope.commandAllowed(safe.key) ? 'allow' : 'confirm';
             if (scope?.id && ['fs.delete', 'fs.move'].includes(name)) selected = 'confirm';
           }
-          if (selected !== 'deny' && ((tool?.restrictedToSafe && !safe) ||
-              (restricted && selected === 'confirm' && scope?.terminalPolicy?.() === 'approved-only' &&
-                (autonomousProject || (await readPolicy())[AUTOMATION_KEY] === true)))) {
+          if (!signal.aborted && selected !== 'deny' && ((tool?.restrictedToSafe && !safe) ||
+              (approvedOnly && selected === 'confirm'))) {
             const error = 'Команда недоступна без подтверждения. Для правок используйте fs.edit, для чтения fs.read/fs.search. Пропущенную проверку укажите в результате.';
             event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
             return { ok: false, code: 'TERMINAL_SCOPE', error };
@@ -272,6 +275,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           let response;
           let state;
           let denial;
+          let denialCode;
           if (signal.aborted) state = 'stopped';
           else if (selected === 'deny') {
             state = 'denied';
@@ -279,62 +283,52 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           }
           else if (selected === 'confirm' && tool) {
             event('tool', { id, state: 'approval', name, step: calls, limit });
-            try {
-              const owner = getWindow();
-              const exact = inspect(args, 24000);
-              if (!owner || owner.isDestroyed() || !owner.isVisible() || exact.clipped) {
-                state = 'denied';
-                denial = exact.clipped ? 'Аргументы слишком велики для безопасного подтверждения' : 'Окно подтверждения недоступно';
-              }
-              else {
-                const answer = await dialog.showMessageBox(owner, {
-                  type: 'warning',
-                  title: 'Подтверждение действия',
-                  message: name,
-                  detail: (safe ? 'Проверенная команда в папке ' + safe.cwd + '\n\n' : restricted
-                    ? 'Команда получает права процесса LokalAI и может читать, изменять и передавать данные за пределами проекта. Проверьте команду и её скрипты.\n\n' : '') +
-                    description + '\n\n' + exact.text,
-                  buttons: safe ? ['Отклонить', 'Разрешить один раз', 'На текущую сессию', 'Всегда для проекта'] :
-                    ['Отклонить', 'Выполнить один раз'],
-                  defaultId: 0,
-                  cancelId: 0,
-                  noLink: true,
-                  signal,
-                });
-                const choice = [null, 'once', 'session', 'always'][answer.response];
-                if (!choice || (!safe && choice !== 'once')) {
-                  state = 'denied';
-                  denial = 'Пользователь не подтвердил действие';
-                }
-                else if (safe && !signal.aborted) scope.rememberCommand(safe.key, choice);
-              }
-            } catch {
+            const exact = inspect(args, 24000);
+            if (exact.clipped) {
               state = 'denied';
-              denial = 'Не удалось получить подтверждение';
+              denialCode = 'APPROVAL_ARGUMENTS';
+              denial = 'Аргументы слишком велики для безопасного подтверждения';
+            } else {
+              const answer = await confirm({
+                type: 'warning',
+                title: 'Подтверждение действия',
+                message: name,
+                detail: (safe ? 'Проверенная команда в папке ' + safe.cwd + '\n\n' : restricted
+                  ? 'Команда получает права процесса LokalAI и может читать, изменять и передавать данные за пределами проекта. Проверьте команду и её скрипты.\n\n' : '') +
+                  description + '\n\n' + exact.text,
+                buttons: safe ? ['Отклонить', 'Разрешить один раз', 'На текущую сессию', 'Всегда для проекта'] :
+                  ['Отклонить', 'Выполнить один раз'],
+                defaultId: 0, cancelId: 0, noLink: true,
+              }, signal);
+              const choice = [null, 'once', 'session', 'always'][answer.response];
+              if (!choice || (!safe && choice !== 'once')) {
+                state = 'denied';
+                denialCode = answer.code || 'APPROVAL_DENIED';
+                denial = answer.code === 'APPROVAL_UNAVAILABLE' ? 'Окно подтверждения недоступно' : 'Пользователь не подтвердил действие';
+              } else if (safe && !signal.aborted) scope.rememberCommand(safe.key, choice);
             }
           }
           if (signal.aborted) state = 'stopped';
           if (!state) {
-            const call = () => signal.aborted ? { ok: false, error: 'Действие остановлено' } : registry.call(name, args, safe ? { safeOnly: safe.key } : undefined);
+            const call = () => signal.aborted ? { ok: false, code: 'ABORTED', error: 'Действие остановлено' } : registry.call(name, args, { signal, ...(safe ? { safeOnly: safe.key } : {}) });
             response = scope ? await scope.run(call, async (request) => {
-              const owner = getWindow();
-              if (signal.aborted || !owner || owner.isDestroyed() || !owner.isVisible()) return null;
+              if (approvedOnly) return { code: 'TERMINAL_SCOPE', error: 'Права проекта для команды изменились' };
               event('tool', { id, state: 'approval', name, step: calls, limit });
-              try {
-                const answer = await dialog.showMessageBox(owner, {
-                  type: 'warning', title: 'Доступ к рабочей директории',
-                  message: request.operation + ' · ' + request.path,
-                  detail: 'Доступ на сессию или постоянно применяется ко всей папке ' + scope.root,
-                  buttons: ['Отклонить', 'Один раз', 'На сессию', 'Постоянно'], defaultId: 0, cancelId: 0, noLink: true, signal,
-                });
-                return signal.aborted ? null : [null, 'once', 'session', 'always'][answer.response];
-              } catch { return null; }
+              const answer = await confirm({
+                type: 'warning', title: 'Доступ к рабочей директории',
+                message: request.operation + ' · ' + request.path,
+                detail: 'Доступ на сессию или постоянно применяется ко всей папке ' + scope.root,
+                buttons: ['Отклонить', 'Один раз', 'На сессию', 'Постоянно'], defaultId: 0, cancelId: 0, noLink: true,
+              }, signal);
+              if (answer.code) return { code: answer.code, error: 'Окно подтверждения доступа недоступно' };
+              return [null, 'once', 'session', 'always'][answer.response] ||
+                { code: 'APPROVAL_DENIED', error: 'Пользователь не подтвердил доступ к рабочей директории' };
             }) : await call();
             state = signal.aborted ? 'stopped' :
               response.ok && !(typeof response.result?.exit === 'number' && response.result.exit !== 0) ? 'done' : 'error';
           } else {
             response = { ok: false, error: state === 'stopped' ? 'Действие остановлено' : denial || 'Действие отклонено',
-              ...(state === 'denied' && restricted ? { code: 'ACCESS_DENIED' } : {}) };
+              code: state === 'stopped' ? 'ABORTED' : denialCode || 'TOOL_DENIED' };
           }
           const ms = performance.now() - start;
           let image = null;
@@ -412,7 +406,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     });
   }
 
-  return { register, turn };
+  return { register, turn, confirm };
 }
 
 function cpuCounters() {

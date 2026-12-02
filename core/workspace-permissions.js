@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { AsyncLocalStorage } = require('node:async_hooks');
 
 const kinds = ['read', 'list', 'create', 'edit', 'delete', 'terminal', 'git', 'share'];
 
@@ -120,8 +121,8 @@ function createWorkspacePermissions(file) {
   function scope(id, ceiling = kinds) {
     const root = get(id)?.root;
     if (!root) return null;
-    const single = new Set();
-    const rejected = new Set();
+    const singleAccess = new AsyncLocalStorage();
+    const rejected = new Map();
     const available = (kind) => ceiling.includes(kind) && !!get(id) &&
       (get(id).permissions[kind] === true || session.get(id)?.has(kind));
     function check(raw, requested) {
@@ -137,7 +138,7 @@ function createWorkspacePermissions(file) {
       const stat = probe(target, requested);
       const operation = requested === 'write' ? stat ? 'edit' : 'create' : requested;
       if ((operation === 'delete' && target === root) || !ceiling.includes(operation)) throw denied(target, operation);
-      if (!available(operation) && !single.has(operation + '\0' + target)) throw denied(target, operation, true);
+      if (!available(operation) && !singleAccess.getStore()?.has(operation + '\0' + target)) throw denied(target, operation, true);
       return target;
     }
     return {
@@ -161,30 +162,39 @@ function createWorkspacePermissions(file) {
       },
       permissions: () => kinds.filter(available),
       inherit: () => scope(id, kinds.filter(available)),
-      async run(call, ask) {
-        const refused = new Set();
-        try {
-          for (;;) {
-            const result = await call();
-            if (result.code !== 'ACCESS_DENIED' || !result.grantable || !get(id)) return result;
-            const key = result.operation + '\0' + result.path;
-            if (refused.has(key) || rejected.has(result.operation)) return result;
-            refused.add(key);
-            const choice = await ask(result);
-            if (!get(id) || !choice) {
-              rejected.add(result.operation);
-              return result;
+      run(call, ask) {
+        const single = new Set();
+        return singleAccess.run(single, async () => {
+          const refused = new Set();
+          try {
+            for (;;) {
+              const result = await call();
+              if (result.code !== 'ACCESS_DENIED' || !result.grantable || !get(id)) return result;
+              const key = result.operation + '\0' + result.path;
+              if (rejected.has(result.operation)) return rejected.get(result.operation) || result;
+              if (refused.has(key)) return result;
+              refused.add(key);
+              const choice = await ask(result);
+              if (choice?.code) {
+                const refusal = { ok: false, code: choice.code, error: choice.error };
+                if (choice.code === 'APPROVAL_DENIED') rejected.set(result.operation, refusal);
+                return refusal;
+              }
+              if (!get(id) || !choice) {
+                rejected.set(result.operation, null);
+                return result;
+              }
+              if (choice === 'once') single.add(key);
+              if (choice === 'session') {
+                if (!session.has(id)) session.set(id, new Set());
+                session.get(id).add(result.operation);
+              }
+              if (choice === 'always') {
+                update(() => { get(id).permissions[result.operation] = true; });
+              }
             }
-            if (choice === 'once') single.add(key);
-            if (choice === 'session') {
-              if (!session.has(id)) session.set(id, new Set());
-              session.get(id).add(result.operation);
-            }
-            if (choice === 'always') {
-              update(() => { get(id).permissions[result.operation] = true; });
-            }
-          }
-        } finally { single.clear(); }
+          } finally { single.clear(); }
+        });
       },
     };
   }

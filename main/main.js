@@ -95,13 +95,12 @@ function delegationHistory(convId) {
 
 
 async function confirmProvider({ provider, model, text, signal }) {
-  if (!win || win.isDestroyed() || !win.isVisible() || signal?.aborted) return false;
-  const result = await dialog.showMessageBox(win, {
+  const result = await workspace.confirm({
     type: 'warning', title: 'Передача данных внешней модели',
     message: 'Отправить этот текст провайдеру ' + provider + ' (' + model + ')?',
     detail: text,
-    buttons: ['Отклонить', 'Отправить один раз'], defaultId: 0, cancelId: 0, noLink: true, signal,
-  });
+    buttons: ['Отклонить', 'Отправить один раз'], defaultId: 0, cancelId: 0, noLink: true,
+  }, signal);
   return result.response === 1 && !signal?.aborted;
 }
 
@@ -283,7 +282,7 @@ function stepSummary(s) {
 
 // Причины остановки, при которых задачу можно продолжить.
 function isResumableReason(reason) {
-  return reason === 'max-steps' || reason === 'output-limit' || reason === 'workspace-permission' || reason === 'generation-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
+  return reason === 'max-steps' || reason === 'output-limit' || reason === 'workspace-permission' || reason === 'approval-required' || reason === 'generation-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
 }
 
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
@@ -423,7 +422,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       compression.before = Math.max(compression.before || 0, r.compression.before);
       compression.after = r.compression.after;
     }
-    const resumable = gen.checkpoints && (isResumableReason(r.reason) || (r.reason === 'llm-error' && !!loadAgentResume(convId, remoteSafe)));
+    const resumable = r.reason === 'approval-required' || gen.checkpoints && (isResumableReason(r.reason) || (r.reason === 'llm-error' && !!loadAgentResume(convId, remoteSafe)));
     if (resumable && Array.isArray(r.history) && r.history.length) {
       saveAgentResume(convId, { prompt, remoteSafe, profile, history: r.history, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
     } else if (r.reason === 'done') {
@@ -492,6 +491,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     } else {
       let stopText;
       if (r.reason === 'generation-loop') stopText = 'зацикливание генерации';
+      else if (r.reason === 'approval-required') stopText = r.error;
       else if (r.reason === 'workspace-permission') stopText = r.error || 'доступ к рабочей директории отклонён';
       else if (r.reason === 'output-limit') stopText = 'достигнут лимит выходных токенов';
       else if (r.reason === 'max-steps') stopText = 'лимит шагов (' + (r.limit || '?') + ')';
@@ -514,7 +514,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     lastChatResult = result; // --agent-verify читает результат на main-стороне
     return { ...result, reasoning: finalReasoning, workspace: work, model: modelLabel, retries: r.retries,
       loopStops: r.loopStops, loopChannel: r.loopChannel,
-      stopReason: r.reason === 'generation-loop' ? 'repetition' : r.reason === 'workspace-permission' ? 'workspace-permission' : null,
+      stopReason: r.reason === 'generation-loop' ? 'repetition' : ['workspace-permission', 'approval-required'].includes(r.reason) ? r.reason : null,
       offerDelegation: !remoteSafe && r.reason === 'generation-loop' && r.loopStops > 1 };
 
   } catch (e) {
@@ -620,10 +620,7 @@ function registerIpc() {
           at: entry.time, source: [entry.level, entry.component, entry.phase, entry.message].join(' · '),
         })), ...result];
       }
-      if (result?.ok === false && result.error && !result.diagnostic && !result.aborted) {
-        const diagnostic = diagnose(new Error(result.error), name.startsWith('project:') ? 'recovery' : 'ipc', { level: 'WARN' });
-        return { ...result, diagnostic };
-      }
+      // A fulfilled application response may report a refusal or a resumable stop.
       return result;
     } catch (error) {
       const diagnostic = diagnose(error, error?.phase || (name.startsWith('project:') ? 'recovery' : 'ipc'));

@@ -1,5 +1,7 @@
 'use strict';
 
+const awaitingApproval = (code) => code?.startsWith('APPROVAL_') || code === 'TERMINAL_SCOPE';
+
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 
@@ -313,7 +315,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         task.error = task.diagnostic.message;
         run.errors.push({ task: task.id, error: task.error, at: Date.now() });
         if (run.errors.length > 100) run.errors.shift();
-        task.status = !['ACCESS_DENIED', 'PROJECT_BUDGET'].includes(error.code) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
+        task.status = !awaitingApproval(error.code) && !['ACCESS_DENIED', 'PROJECT_BUDGET'].includes(error.code) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
       }
     } finally {
       if (cancelled()) pause(task, projectSignal?.aborted);
@@ -351,7 +353,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         } catch (error) {
           task.diagnostic = failure(error, 'stage-verification', run);
           task.error = task.diagnostic.message;
-          if (!signal?.aborted) task.status = error.code !== 'ACCESS_DENIED' && canRetry(run, task) ? 'pending' : 'blocked';
+          if (!signal?.aborted) task.status = !awaitingApproval(error.code) && error.code !== 'ACCESS_DENIED' && canRetry(run, task) ? 'pending' : 'blocked';
         }
       }
       run.status = 'running';

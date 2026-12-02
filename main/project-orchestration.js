@@ -188,7 +188,7 @@ function toolSet(run, task, signal, observed, manager, reads) {
       blockedPatterns: config.getConfig().safety?.blockedCommandPatterns })[0];
     registry.register({
       ...tool, restrictedToSafe: true,
-      description: 'Проверенные операции чтения и проверка синтаксиса node --check. Для поиска используй fs.search, для правок — fs.edit.',
+      description: 'Проверенные операции чтения, node --check и отдельные тесты через lokalai-test. Для поиска используй fs.search, для правок — fs.edit.',
       run(args, context) {
         current();
         const safe = tool.safeCommand(args);
@@ -390,7 +390,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
         const response = await tools(run.convId, registry, signal, scope).call('terminal.run', { cmd, cwd: scope.root });
         signal?.throwIfAborted();
         if (!response.ok || response.result?.exit !== 0) {
-          throw new Error('Итоговая проверка завершилась ошибкой: ' + (response.error || 'код ' + response.result?.exit));
+          throw Object.assign(new Error('Итоговая проверка завершилась ошибкой: ' + (response.error || 'код ' + response.result?.exit)), { code: response.code });
         }
       }
       return { fingerprint, files: artifacts.length, commandChecked: !!cmd && artifacts.length > 0 };
@@ -504,7 +504,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       const supportsReasoningBudget = reasoningSupport() && run.nativeReasoningBudget !== false;
       const reasoningBudget = profile.thinking === 'off' ? 0 :
         Math.min(task.artifacts.length > 1 || input.dependencies.length > 1 ? 768 : 384, Math.floor(profile.output / 3));
-      const errorWithUsage = (result) => Object.assign(terminalError || new Error(result.error || result.reason), { stopReason: result.reason, checkpoint: { tokens, observations: task.checkpoint },
+      const errorWithUsage = (result) => Object.assign(terminalError || new Error(result.error || result.reason), { ...(result.reason === 'approval-required' ? { code: 'APPROVAL_REQUIRED' } : {}), stopReason: result.reason, checkpoint: { tokens, observations: task.checkpoint },
       });
       let tokens = 0;
       const agent = createAgent({

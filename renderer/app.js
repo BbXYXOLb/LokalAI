@@ -310,7 +310,7 @@ async function send(continuation = false, retry) {
     const diagnostic = await rendererFailure(error);
     result = { ok: false, error: diagnostic.message, diagnostic, canRetry: !continuation };
   }
-  if (!continuation && !result.ok && !result.aborted && (result.canRetry || !result.projectPlan)) {
+  if (!continuation && !result.ok && !result.aborted && !result.resumable && (result.canRetry || !result.projectPlan)) {
     failedSubmission = request;
     input.value = request.draft;
     attachments = request.files;
@@ -343,7 +343,7 @@ async function send(continuation = false, retry) {
   const loopSource = result.loopChannel?.startsWith('tool:') ? 'аргументы инструмента' : loopSources[result.loopChannel];
   const retryNote = result.retries ? ' · повторов: ' + result.retries : '';
   status(result.aborted ? 'Остановлено' : result.stopReason === 'repetition' ?
-    'Зацикливание генерации' + (loopSource ? ': ' + loopSource : '') + ' · повторов: ' + (result.retries ?? 0) : result.stopReason === 'workspace-permission' ? (result.error || 'Доступ к рабочей директории отклонён') : result.stopReason === 'reasoning-limit' ? 'Достигнут лимит рассуждения' : result.stopReason === 'length' ? 'Достигнут лимит выходных токенов' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' + retryNote :
+    'Зацикливание генерации' + (loopSource ? ': ' + loopSource : '') + ' · повторов: ' + (result.retries ?? 0) : result.stopReason === 'approval-required' ? 'Ход приостановлен · проверьте разрешения проекта и продолжите' : result.stopReason === 'workspace-permission' ? (result.error || 'Доступ к рабочей директории отклонён') : result.stopReason === 'reasoning-limit' ? 'Достигнут лимит рассуждения' : result.stopReason === 'length' ? 'Достигнут лимит выходных токенов' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' + retryNote :
     result.error || result.diagnostic?.message || 'Запрос завершился с ошибкой.');
   if (result.projectFallback) notify('План не прошёл проверку. Выполнен переход к обычному агенту. Подробности в панели «План проекта».');
   if (result.offerDelegation) {
