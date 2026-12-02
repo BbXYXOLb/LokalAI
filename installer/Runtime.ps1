@@ -27,12 +27,15 @@ function Refresh-Path {
     $env:Path = "$machine;$user;$env:Path"
 }
 
-function Install-Package([string]$Id) {
+function Install-Package([string]$Id, [switch]$DetectRestart) {
     $ErrorActionPreference = 'Continue'
     & winget list --id $Id --exact --source winget --accept-source-agreements *> $null
     if ($LASTEXITCODE -eq 0) { Refresh-Path; return }
     Write-Host "Installing $Id via winget..."
     & winget install --id $Id --exact --source winget --accept-source-agreements --accept-package-agreements --disable-interactivity *> $null
+    if ($DetectRestart -and $LASTEXITCODE -in @(1641, 3010, -1978334967, -1978334966, -1978334965)) {
+        return 'RestartRequired'
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "$Id : winget exit code $LASTEXITCODE (use winget --logs for installer details)"
     }

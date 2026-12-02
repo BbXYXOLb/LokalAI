@@ -50,4 +50,7 @@ Section
   ${EndIf}
   ExecWait '"$1" /D /C ""$PLUGINSDIR\payload\installer\Setup.cmd"$2"' $0
   SetErrorLevel $0
+  ${If} $0 == 20
+    Quit
+  ${EndIf}
 SectionEnd

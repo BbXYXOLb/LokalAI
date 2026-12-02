@@ -27,5 +27,6 @@ if not "%RESULT%"=="0" (
 "%SETUP_PS%" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install.ps1" %*
 set "RESULT=%ERRORLEVEL%"
 if "%RESULT%"=="5" exit /b 5
+if "%RESULT%"=="20" exit /b 20
 if not "%RESULT%"=="0" pause
 exit /b %RESULT%

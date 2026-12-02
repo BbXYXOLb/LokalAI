@@ -21,71 +21,21 @@ $OutputEncoding = [Console]::OutputEncoding
 
 . (Join-Path $PSScriptRoot 'Runtime.ps1')
 
-function Test-Docker {
-    $ErrorActionPreference = 'Continue'
-    if (!$script:Docker) { return $false }
-    & $script:Docker --context desktop-linux info --format '{{.OSType}}' 2>$null | Out-Null
-    return $LASTEXITCODE -eq 0
-}
-
-function Find-Docker {
-    $candidate = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
-    if (Test-Path $candidate) { return $candidate }
-    $command = Get-Command docker.exe -ErrorAction SilentlyContinue
-    if ($command) { return $command.Source }
-}
-
-function Add-DockerToPath {
-    if (!$script:Docker) { return }
-    $bin = Split-Path $script:Docker -Parent
-    if (($env:Path -split ';')[0] -ne $bin) { $env:Path = "$bin;$env:Path" }
-}
-
-function Start-Docker {
-    if (!(Test-Docker)) {
-        $wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
-        if (!(Test-Path $wsl)) { throw 'WSL 2 is unavailable. Install a supported Windows 10/11 update.' }
-        $ErrorActionPreference = 'Continue'
-        & $wsl --status *> $null
-        $wslStatus = $LASTEXITCODE
-        $ErrorActionPreference = 'Stop'
-        if ($wslStatus -ne 0) {
-            Write-Host 'Preparing WSL 2. Approve the Windows elevation prompt.'
-            try {
-                $process = Start-Process $wsl -ArgumentList '--install','--no-distribution' -Verb RunAs -PassThru -Wait
-            } catch {
-                if ($_.Exception.NativeErrorCode -eq 1223) {
-                    throw 'Windows elevation was cancelled (1223). Run Setup again to resume WSL installation.'
-                }
-                throw
-            }
-            if ($process.ExitCode -notin @(0, 3010)) { throw "WSL installation failed: $($process.ExitCode)" }
-            throw 'Restart Windows if requested and run this installer again to continue after WSL setup.'
-        }
-        if (!$script:Docker) {
-            Install-Package 'Docker.DockerDesktop'
-            $script:Docker = Find-Docker
-            Add-DockerToPath
-        }
-        $desktop = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
-        if (!(Test-Path $desktop)) { throw 'Docker Desktop was not found in the standard installation directory.' }
-        Start-Process -FilePath $desktop
-        Write-Host 'Waiting for Docker Desktop. If prompted, review its license in the Docker window.'
-        $limit = (Get-Date).AddMinutes(5)
-        while (!(Test-Docker)) {
-            if ((Get-Date) -ge $limit) { throw 'Docker is not ready. Resolve the message in Docker Desktop, then rerun Setup.' }
-            Start-Sleep -Seconds 3
-        }
-    }
-}
+. (Join-Path $PSScriptRoot 'Docker-Setup.ps1')
 
 function Start-Ollama([int]$Port) {
     $container = 'lokalai-ollama'
     $volume = 'lokalai-ollama-models'
     $image = 'ollama/ollama:0.13.5@sha256:2c9595c555fd70a28363489ac03bd5bf9e7c5bdf2890373c3a830ffd7252ce6d'
     $binding = "127.0.0.1:${Port}:11434"
-    $existing = & $script:Docker --context desktop-linux container ls --all --filter 'name=^/lokalai-ollama$' --format '{{.Names}}'
-    if ($LASTEXITCODE -ne 0) { throw 'Could not query containers.' }
+    $ErrorActionPreference = 'Continue'
+    $existing = & $script:Docker --context desktop-linux container ls --all --filter 'name=^/lokalai-ollama$' --format '{{.Names}}' 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        $errorDetails = [InvalidOperationException]::new('Could not query containers.')
+        $errorDetails.Data['DockerListingUnavailable'] = $true
+        throw $errorDetails
+    }
+    $ErrorActionPreference = 'Stop'
     if ($existing -eq $container) {
         $info = & $script:Docker --context desktop-linux inspect --type container $container | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the existing container.' }
@@ -148,13 +98,48 @@ function Assert-LokalAIClosed([string]$AppPath) {
 }
 Assert-LokalAIClosed $app
 
-$script:Docker = Find-Docker
-Add-DockerToPath
+$resumeFile = Join-Path $root 'setup-resume.json'
+$resume = Read-SetupProgress $resumeFile
+$hasModel = $PSBoundParameters.ContainsKey('Model')
+if (!$hasModel -and $resume.Model -is [string] -and $resume.Model) {
+    $Model = $resume.Model
+    $hasModel = $true
+}
+if (!$PSBoundParameters.ContainsKey('LibreOffice')) { $LibreOffice = $resume.LibreOffice -eq $true }
+if (!$PSBoundParameters.ContainsKey('Tesseract')) { $Tesseract = $resume.Tesseract -eq $true }
+if (!$PSBoundParameters.ContainsKey('PythonPdf')) { $PythonPdf = $resume.PythonPdf -eq $true }
+if (!$PSBoundParameters.ContainsKey('SkipDocumentDependencies')) { $SkipDocumentDependencies = $resume.SkipDocumentDependencies -eq $true }
+if (!$PSBoundParameters.ContainsKey('NoLaunch')) { $NoLaunch = $resume.NoLaunch -eq $true }
+$progress = @{
+    Model = $Model; LibreOffice = [bool]$LibreOffice; Tesseract = [bool]$Tesseract; PythonPdf = [bool]$PythonPdf
+    SkipDocumentDependencies = [bool]$SkipDocumentDependencies; NoLaunch = [bool]$NoLaunch; RestartBoot = $resume.RestartBoot
+}
+Save-SetupProgress $resumeFile $progress
 Write-Host 'Step 1/3: Docker Desktop and Ollama'
-Start-Docker
+$result = Start-Docker $progress.RestartBoot
+if ($result -eq 'RestartRequired') {
+    $progress.RestartBoot = Get-SetupBootId
+    Save-SetupProgress $resumeFile $progress
+    [void](Show-DockerSetupChoice -RestartRequired)
+    exit 20
+}
+if ($result -ne 'Ready') { exit 20 }
+$progress.RestartBoot = $null
+Save-SetupProgress $resumeFile $progress
 $port = if ($old) { [int]$old.engine.port } else { 11435 }
-$url = Start-Ollama $port
-if (!$PSBoundParameters.ContainsKey('Model')) {
+while ($true) {
+    try {
+        $url = Start-Ollama $port
+        break
+    } catch {
+        if (Test-Docker) {
+            if (!$_.Exception.Data['DockerListingUnavailable']) { throw }
+            if (!(Show-DockerSetupChoice)) { exit 20 }
+        }
+        if (!(Wait-DockerEngine)) { exit 20 }
+    }
+}
+if (!$hasModel) {
     $Model = if ($old -and $old.engine.modelId) { $old.engine.modelId } elseif ($old) { 'none' } else { Choose-Model }
 }
 if ($Model -ne 'none') {
@@ -170,6 +155,8 @@ if ($Model -ne 'none') {
     }
 } else { $Model = '' }
 
+$progress.Model = if ($Model) { $Model } else { 'none' }
+Save-SetupProgress $resumeFile $progress
 Write-Host 'Step 2/3: Application runtime and supporting tools'
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 $stage = Join-Path $root ('setup-' + [guid]::NewGuid().ToString('N'))
@@ -238,6 +225,7 @@ try {
     $shortcut.WorkingDirectory = $app
     $shortcut.IconLocation = (Join-Path $app 'node_modules\electron\dist\electron.exe') + ',0'
     $shortcut.Save()
+    Remove-Item -LiteralPath $resumeFile -ErrorAction SilentlyContinue
     Write-Host "LokalAI installed at $app"
     if ($backup) { Write-Host "Previous application and data backup: $backup" }
     if (!$Model) { Write-Host 'No model selected. Pull one in Docker and select it in LokalAI Settings.' }

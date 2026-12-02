@@ -67,10 +67,13 @@ jobs:
       - name: Verify the setup privilege guard
         shell: powershell
         run: ./tests/installer-privileges.ps1
+      - name: Check first-run Docker initialization and setup resume
+        shell: powershell
+        run: ./tests/installer-docker.ps1
       - name: Validate installer syntax
         shell: powershell
         run: |
-          foreach ($path in @('installer/Install.ps1', 'installer/Runtime.ps1', 'installer/Setup-Privileges.ps1', 'installer/Build-Release.ps1', 'launcher/Check-Update.ps1', 'launcher/Install-Documents.ps1')) {
+          foreach ($path in @('installer/Install.ps1', 'installer/Runtime.ps1', 'installer/Setup-Privileges.ps1', 'installer/Docker-Setup.ps1', 'installer/Build-Release.ps1', 'launcher/Check-Update.ps1', 'launcher/Install-Documents.ps1')) {
             $tokens = $null
             $errors = $null
             [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path, [ref]$tokens, [ref]$errors) | Out-Null
