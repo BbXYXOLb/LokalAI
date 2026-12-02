@@ -346,6 +346,7 @@ async function send(continuation = false, retry) {
     'Зацикливание генерации' + (loopSource ? ': ' + loopSource : '') + ' · повторов: ' + (result.retries ?? 0) : result.stopReason === 'approval-required' ? 'Ход приостановлен · проверьте разрешения проекта и продолжите' : result.stopReason === 'workspace-permission' ? (result.error || 'Доступ к рабочей директории отклонён') : result.stopReason === 'reasoning-limit' ? 'Достигнут лимит рассуждения' : result.stopReason === 'length' ? 'Достигнут лимит выходных токенов' : resumable ? 'Ход приостановлен · можно продолжить' : result.ok ? 'Готово' + retryNote :
     result.error || result.diagnostic?.message || 'Запрос завершился с ошибкой.');
   if (result.projectFallback) notify('План не прошёл проверку. Выполнен переход к обычному агенту. Подробности в панели «План проекта».');
+  if (result.modelNotice) notify(result.modelNotice);
   if (result.offerDelegation) {
     notify('Модель снова зациклилась. В разделе «Модели» можно выбрать внешнюю главную модель и продолжить задачу.');
   }
@@ -1302,11 +1303,40 @@ async function loadOllamaModels() {
   $('#ollama-add').hidden = engine?.mode !== 'ollama';
   const modelDetails = $('#ollama-model-details');
   modelDetails.hidden = engine?.mode !== 'ollama';
+  $('#ollama-capability-settings').hidden = modelDetails.hidden;
   if (engine?.mode !== 'ollama') return;
-  const details = await invoke('engine:models-detail');
-  modelDetails.replaceChildren(...(Array.isArray(details) ? details : []).map(({ name, bytes, quantization }) => {
+  const [inventory, modelOptions] = await Promise.all([invoke('engine:models-detail'), invoke('engine:ollama-options')]);
+  const details = Array.isArray(inventory) ? inventory : [];
+  $('#ollama-structured-tools').checked = modelOptions?.structuredTools === true;
+  $('#ollama-update-engine').disabled = !modelOptions?.updateMode;
+  $('#ollama-update-engine').textContent = modelOptions?.updateMode === 'docker' ? 'Обновить Ollama в Docker' : 'Обновить Ollama через WinGet';
+  $('#ollama-update-status').textContent = modelOptions?.updateMode ? '' : 'Автообновление недоступно для этой установки Ollama.';
+  const selected = details.find(({ name }) => name === engine.model);
+  const suggest = $('#ollama-compatible');
+  const compatible = details.find(({ capabilities }) => capabilities?.tools);
+  const noTools = !!engine.model && selected?.capabilities?.tools !== true;
+  $('#ollama-capability-note').textContent = noTools ? modelOptions?.structuredTools ?
+    'Нативные Tools не подтверждены. Включён экспериментальный режим JSON.' :
+    'Агентный режим недоступен. Выберите модель с Tools для работы с инструментами.' : '';
+  suggest.hidden = !noTools;
+  suggest.textContent = compatible ? 'Выбрать ' + compatible.name : 'Предложить qwen3:4b';
+  suggest.onclick = () => {
+    if (compatible) {
+      $('#ollama-model').value = compatible.name;
+      $('#ollama-model').onchange();
+      return;
+    }
+    $('#ollama-pull').hidden = false;
+    $('#ollama-source').value = 'library';
+    $('#ollama-source').onchange();
+    $('#ollama-link').value = 'qwen3:4b';
+    $('#ollama-link').focus();
+  };
+  modelDetails.replaceChildren(...details.map(({ name, bytes, quantization, capabilities }) => {
     const size = bytes ? (bytes / 1024 ** 3).toFixed(2) + ' ГБ' : '';
-    const item = element('li', '', [name, quantization, size].filter(Boolean).join(' · '));
+    const supported = capabilities ? ['Tools', 'Thinking', 'Vision'].map((key) =>
+      key + ' ' + (capabilities[key.toLowerCase()] ? '✓' : '—')).join(' · ') : 'Возможности неизвестны';
+    const item = element('li', '', [name, quantization, size, supported].filter(Boolean).join(' · '));
     const refresh = element('button', '', 'Обновить');
     const remove = element('button', '', 'Удалить');
     refresh.type = remove.type = 'button';
@@ -1325,6 +1355,21 @@ async function loadOllamaModels() {
   select.disabled = !engine.models.length;
   if (!engine.models.length && engine.running) $('#engine-note').textContent = 'Чтобы скачать GGUF, нажмите «Добавить модель».';
 }
+$('#ollama-structured-tools').onchange = () => run(async () => {
+  await invoke('engine:ollama-options', { structuredTools: $('#ollama-structured-tools').checked });
+  await loadOllamaModels();
+});
+$('#ollama-update-engine').onclick = () => run(async () => {
+  const button = $('#ollama-update-engine');
+  const status = $('#ollama-update-status');
+  button.disabled = true;
+  status.textContent = 'Проверяем и устанавливаем обновление Ollama…';
+  try {
+    const result = await invoke('engine:update-ollama');
+    status.textContent = result.ok ? result.result === 'current' ? 'Уже установлена актуальная версия Ollama.' :
+      result.result === 'updated' ? 'Ollama обновлена, модели доступны.' : 'WinGet завершил проверку обновлений Ollama.' : result.error;
+  } finally { button.disabled = false; }
+});
 $('#ollama-add').onclick = () => {
   const form = $('#ollama-pull');
   form.hidden = !form.hidden;
@@ -1376,7 +1421,7 @@ $('#ollama-model').onchange = () => run(async () => {
   if (!name) return loadOllamaModels();
   const result = await invoke('engine:model', name);
   $('#engine-note').textContent = result.ok ? 'Модель выбрана' : result.error;
-  if (!result.ok) await loadOllamaModels();
+  await loadOllamaModels();
 });
 
 for (const [id, channel, statusText, done] of [

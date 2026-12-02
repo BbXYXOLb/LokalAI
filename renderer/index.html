@@ -290,7 +290,14 @@
             <button id="ollama-cancel" type="button" hidden>Отменить загрузку</button>
             <progress id="ollama-progress" max="100" hidden></progress>
             <p id="ollama-pull-status" role="status"></p>
-          </form><ul id="ollama-model-details" hidden></ul><p id="engine-note" role="status"></p></article>
+          </form><ul id="ollama-model-details" hidden></ul>
+          <div id="ollama-capability-settings" hidden>
+            <p id="ollama-capability-note" role="status"></p>
+            <button type="button" id="ollama-compatible" hidden>Выбрать модель с Tools</button>
+            <label><input id="ollama-structured-tools" type="checkbox"> Инструменты через структурированный JSON (экспериментально)</label>
+            <button type="button" id="ollama-update-engine">Обновить нативную Ollama</button>
+            <p id="ollama-update-status" role="status"></p>
+          </div><p id="engine-note" role="status"></p></article>
           <form id="remote-settings" class="card settings-card">
             <h2>Remote control</h2>
             <label for="remote-mode">Режим подключения</label>

@@ -6,6 +6,7 @@ const { createHash } = require('node:crypto');
 const config = require('./config');
 const net = require('./net');
 const ollama = require('./ollama');
+const structuredTools = require('./ollama-structured-tools');
 const { repeated, createLoopDetector } = require('./generation-loop');
 
 function eng() {
@@ -96,6 +97,8 @@ function completionRequest(messages, opts, stream) {
       body.reasoning_budget_tokens = opts.reasoningBudgetTokens;
     }
   }
+  if (useOllama && opts.ollamaThinking) body.reasoning_effort = opts.ollamaThinking;
+  if (useOllama && opts.structuredOllama) body.response_format = { type: 'json_object' };
   if (opts.maxTokens != null) body.max_tokens = opts.maxTokens;
   if (opts.stop) body.stop = opts.stop;
   if (opts.tools) body.tools = target || useOllama ? opts.tools.map(encodeTool) : opts.tools;
@@ -109,7 +112,7 @@ function completionRequest(messages, opts, stream) {
   };
 }
 
-async function chatComplete(messages, opts = {}) {
+async function rawChatComplete(messages, opts = {}) {
   const { body, originalName, transport, url, headers } = completionRequest(messages, opts, false);
   const payload = JSON.stringify(body);
   const t0 = Date.now();
@@ -200,7 +203,7 @@ async function chatComplete(messages, opts = {}) {
   });
 }
 
-function chatStream(messages, opts = {}) {
+function rawChatStream(messages, opts = {}) {
   return new Promise((resolve, reject) => {
     const { body, originalName, transport, url, headers } = completionRequest(messages, opts, true);
     if (!opts.provider && !ollama.enabled(eng()) && typeof opts.thinking === 'boolean') body.thinking = opts.thinking;
@@ -452,5 +455,57 @@ function chatStream(messages, opts = {}) {
     req.end();
   });
 }
+
+function textHistory(messages, stripImages) {
+  return messages.filter((message) => message.role !== 'tool').map(({ tool_calls, ...message }) => {
+    if (!stripImages || !Array.isArray(message.content)) return message;
+    return { ...message, content: message.content.filter((part) => part?.type === 'text').map((part) => part.text).join('\n') };
+  });
+}
+
+function unsupportedCapability(error) {
+  const match = /^HTTP 400:.*?(?:does not support|doesn't support|not support)\s+(tools?|thinking|vision|images?)/is.exec(error.message);
+  if (!match) return null;
+  const value = match[1].toLowerCase();
+  return value === 'tool' ? 'tools' : value.startsWith('image') ? 'vision' : value;
+}
+
+async function withOllama(send, messages, options) {
+  const config = eng();
+  if (options.provider || !ollama.enabled(config)) return send(messages, options);
+  const model = options.model || config.modelId;
+  let caps = await ollama.capabilities(config, model);
+  const requested = options.tools?.length ? options.tools : undefined;
+  const retried = new Set();
+  for (;;) {
+    const native = !!requested && caps?.tools === true;
+    const structured = !!requested && !native && config.structuredTools === true;
+    const wire = !native && !structured ? textHistory(messages, caps?.vision !== true) :
+      caps?.vision === true ? messages : messages.map((message) => Array.isArray(message.content) ?
+        { ...message, content: message.content.filter((part) => part?.type === 'text').map((part) => part.text).join('\n') } : message);
+    const prepared = structured ? structuredTools.prepare(wire, requested) : null;
+    const thinking = caps?.thinking === true && ['on', 'off'].includes(options.thinking)
+      ? (options.thinking === 'off' ? 'none' : 'medium') : null;
+    try {
+      const result = await send(prepared?.messages || wire, { ...options, model,
+        tools: native ? requested : undefined, ollamaThinking: thinking,
+        structuredOllama: structured, ...(structured ? { onDelta: undefined } : {}) });
+      if (!structured) return result;
+      if (result.aborted || ['length', 'repetition', 'reasoning-limit'].includes(result.finishReason)) return { ...result, content: '', toolCalls: null };
+      const parsed = structuredTools.parse(result.content, prepared.available);
+      if (parsed.content) options.onDelta?.(parsed.content, parsed.content);
+      return { ...result, ...parsed, finishReason: parsed.toolCalls ? 'tool_calls' : result.finishReason };
+    } catch (error) {
+      const channel = unsupportedCapability(error);
+      if (!channel || retried.has(channel) || options.signal?.aborted || caps?.[channel] !== true) throw error;
+      retried.add(channel);
+      ollama.rejectCapability(config, model, channel, caps);
+      caps = { ...caps, [channel]: false };
+    }
+  }
+}
+
+function chatComplete(messages, opts = {}) { return withOllama(rawChatComplete, messages, opts); }
+function chatStream(messages, opts = {}) { return withOllama(rawChatStream, messages, opts); }
 
 module.exports = { health, listModels, chatComplete, chatStream };

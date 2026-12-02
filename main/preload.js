@@ -33,6 +33,8 @@ const INVOKE_CHANNELS = [
   'engine:status',
   'engine:model',
   'engine:models-detail',
+  'engine:ollama-options',
+  'engine:update-ollama',
   'engine:delete-model',
   'engine:pull',
   'engine:cancel-pull',

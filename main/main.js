@@ -11,6 +11,7 @@ const { createProjectOrchestration, projectRoot, access: projectAccess } = requi
 const engine = require('../core/engine');
 const sup = require('../core/supervisor');
 const llm = require('../core/llm');
+const ollama = require('../core/ollama');
 const generation = require('../core/generation');
 const { retrySampling, badToolBatch } = require('../core/generation-loop');
 const modelNetwork = require('../core/model-network');
@@ -200,12 +201,13 @@ let runningProject;
 let lastChatResult = null; // Phase 4: результат последнего chat:send (для --agent-verify)
 let quitting = false;
 let modelDownload;
+let ollamaUpdating = false;
 let updateRestarting = false;
 let updates;
 
 async function applyUpdateWhenIdle(start, defer) {
   const gateFile = path.join(config.ROOT, 'data', 'telegram-turn-lock.sqlite');
-  const idle = () => !currentAbort && !runningProject && !modelDownload && !providerTest &&
+  const idle = () => !currentAbort && !runningProject && !modelDownload && !ollamaUpdating && !providerTest &&
     !delegation?.list().some(({ status }) => status === 'queued' || status === 'running') &&
     !(store && store.listConversations().some(({ id }) => store.getOrchestration(id)?.backgroundActive));
   const deadline = Date.now() + 24 * 60 * 60 * 1000;
@@ -955,7 +957,7 @@ function registerIpc() {
   handle('engine:pull', async (evt, link) => {
     if (!fromMainFrame(evt)) return { ok: false };
     const settings = config.getConfig().engine;
-    if (settings.backend !== 'ollama' || modelDownload || currentAbort) return { ok: false, error: 'Загрузка модели уже идёт или Ollama недоступна' };
+    if (settings.backend !== 'ollama' || modelDownload || currentAbort || ollamaUpdating) return { ok: false, error: 'Загрузка модели уже идёт или Ollama недоступна' };
     modelDownload = new AbortController();
     try {
       const ollama = require('../core/ollama');
@@ -988,12 +990,43 @@ function registerIpc() {
 
   handle('engine:models-detail', async (evt) => {
     if (!fromMainFrame(evt) || config.getConfig().engine.backend !== 'ollama') return [];
-    try { return await require('../core/ollama').modelList(config.getConfig().engine); }
+    try { return await ollama.describeModels(config.getConfig().engine); }
     catch { return []; }
+  });
+  handle('engine:ollama-options', (evt, input) => {
+    const settings = config.getConfig().engine;
+    if (!fromMainFrame(evt) || !ollama.enabled(settings)) return { ok: false };
+    if (typeof input?.structuredTools === 'boolean' && !currentAbort && !ollamaUpdating) {
+      const previous = settings.structuredTools;
+      settings.structuredTools = input.structuredTools;
+      try { config.saveConfig(); } catch { settings.structuredTools = previous; throw new Error('Не удалось сохранить режим JSON'); }
+    }
+    return { ok: true, structuredTools: settings.structuredTools === true, updateMode: ollama.canUpdateDocker(settings) ? 'docker' : ollama.canUpdateNative(settings) ? 'native' : null };
+  });
+  handle('engine:update-ollama', async (evt) => {
+    const settings = config.getConfig().engine;
+    const dockerUpdate = ollama.canUpdateDocker(settings);
+    if (!fromMainFrame(evt) || (!dockerUpdate && !ollama.canUpdateNative(settings)) ||
+        currentAbort || modelDownload || providerTest || ollamaUpdating) {
+      return { ok: false, error: 'Обновление Ollama недоступно. Проверьте установку и завершите активные задачи.' };
+    }
+    ollamaUpdating = true;
+    try {
+      const answer = await workspace.confirm({
+        type: 'question', title: 'Обновление Ollama', message: dockerUpdate ? 'Обновить управляемый контейнер Ollama с сохранением тома моделей?' : 'Установить обновление нативной Ollama через WinGet?',
+        buttons: ['Отмена', 'Обновить'], cancelId: 0, defaultId: 0, noLink: true,
+      });
+      if (answer.response !== 1) return { ok: false, error: 'Обновление отменено' };
+      if (currentAbort || modelDownload || providerTest) return { ok: false, error: 'Сначала завершите активные задачи' };
+      const result = await telegramGate.gate(() => dockerUpdate ? ollama.updateDocker(settings) : ollama.updateNative(settings), { wait: 0 });
+      return { ok: true, result };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    } finally { ollamaUpdating = false; }
   });
   handle('engine:delete-model', async (evt, name) => {
     const settings = config.getConfig().engine;
-    if (!fromMainFrame(evt) || currentAbort || modelDownload || settings.backend !== 'ollama' ||
+    if (!fromMainFrame(evt) || currentAbort || modelDownload || ollamaUpdating || settings.backend !== 'ollama' ||
         typeof name !== 'string' || name === settings.modelId) return { ok: false, error: 'Сначала переключитесь на другую модель и завершите активные задачи' };
     const ollama = require('../core/ollama');
     if (!(await ollama.tags(settings)).includes(name)) return { ok: false, error: 'Модель уже отсутствует' };
@@ -1001,14 +1034,14 @@ function registerIpc() {
       type: 'warning', title: 'Удаление модели', message: 'Удалить модель ' + name + '?',
       buttons: ['Отмена', 'Удалить'], defaultId: 0, cancelId: 0, noLink: true,
     });
-    if (answer.response !== 1 || currentAbort || modelDownload || name === settings.modelId) return { ok: false, error: 'Удаление отменено' };
+    if (answer.response !== 1 || currentAbort || modelDownload || ollamaUpdating || name === settings.modelId) return { ok: false, error: 'Удаление отменено' };
     try { await telegramGate.gate(() => ollama.removeModel(settings, name), { wait: 0 }); return { ok: true }; }
     catch (error) { return { ok: false, error: error.message }; }
   });
   handle('engine:model', async (evt, name) => {
-    if (!fromMainFrame(evt) || currentAbort || typeof name !== 'string') return { ok: false, error: 'Модель сейчас нельзя переключить' };
+    if (!fromMainFrame(evt) || currentAbort || ollamaUpdating || typeof name !== 'string') return { ok: false, error: 'Модель сейчас нельзя переключить' };
     const status = await engine.status();
-    if (status.mode !== 'ollama' || !status.models.includes(name) || currentAbort) {
+    if (status.mode !== 'ollama' || !status.models.includes(name) || currentAbort || ollamaUpdating) {
       return { ok: false, error: 'Выберите модель, уже скачанную в Ollama' };
     }
     const settings = config.getConfig().engine;
@@ -1024,6 +1057,7 @@ function registerIpc() {
   });
 
   handle('engine:start', async () => {
+    if (ollamaUpdating) return { ok: false, error: 'Дождитесь обновления Ollama' };
     try {
       await sup.desiredOn();
       return { ok: true };
@@ -1033,6 +1067,7 @@ function registerIpc() {
   });
 
   handle('engine:stop', async () => {
+    if (ollamaUpdating) return { ok: false, error: 'Дождитесь обновления Ollama' };
     try {
       await sup.desiredOff();
       return { ok: true };
@@ -1107,7 +1142,18 @@ function registerIpc() {
       const cfg = config.getConfig();
       const profile = payload.profile;
       const gen = generation.resolve(cfg, profile, provider ? null : currentSlotContext, remoteSafe);
-      const agentEnabled = !!(!lan && toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText);
+      const localOllama = !provider && ollama.enabled(cfg.engine);
+      const caps = localOllama ? await ollama.capabilities(cfg.engine) : null;
+      const nativeTools = !localOllama || caps?.tools === true;
+      const allowStructured = localOllama && cfg.engine.structuredTools === true;
+      const pictures = localOllama && !remoteSafe ? attachmentPreviews(payload.attachments) : [];
+      const vision = pictures.length > 0 && caps?.vision === true;
+      const agentEnabled = !!(!lan && toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText &&
+        !vision && (nativeTools || allowStructured));
+      let modelNotice = localOllama && !nativeTools && !allowStructured ?
+        'Агентный режим недоступен для этой модели. Выберите модель с Tools в настройках. Продолжаем текстовый диалог.' :
+        localOllama && !nativeTools && allowStructured ? 'Используется экспериментальный режим инструментов JSON.' : null;
+      if (pictures.length && !vision) modelNotice = [modelNotice, 'Изображения не отправлены: поддержка Vision не подтверждена.'].filter(Boolean).join(' ');
 
       const modelLabel = provider?.model || cfg.engine.modelId;
       // 2) Сжатие контекста до запроса (ARCHITECTURE.md §4).
@@ -1156,10 +1202,21 @@ function registerIpc() {
           r.compression.before = Math.max(r.compression.before || 0, compression.before || 0);
           r.compression.after = Math.min(r.compression.after || compression.after || 0, compression.after || Infinity);
         }
-        return r;
+        if (localOllama && nativeTools && (await ollama.capabilities(cfg.engine))?.tools === false) {
+          modelNotice = allowStructured ? 'Ollama отклонила Tools. Использован режим JSON.' :
+            'Ollama отклонила Tools. Ответ получен в текстовом режиме. Выберите совместимую модель для агентных задач.';
+        }
+        return { ...r, ...(modelNotice ? { modelNotice } : {}) };
       }
       // Обычный стриминг (агент выключен или инструменты не собраны).
       if (!lan && compress.estimateTokens(msgs) > gen.input) throw new Error('Входной бюджет исчерпан; сократите историю или увеличьте контекст');
+      if (vision) {
+        const lastUser = msgs.findLastIndex(({ role }) => role === 'user');
+        msgs = msgs.map((message, index) => index === lastUser ? { ...message, content: [
+          { type: 'text', text: String(message.content || '') },
+          ...pictures.map(({ src }) => ({ type: 'image_url', image_url: { url: src } })),
+        ] } : message);
+      }
       const pending = new Map();
       let timer;
       function flush() {
@@ -1203,6 +1260,9 @@ function registerIpc() {
       } finally {
         flush();
       }
+      if (vision && (await ollama.capabilities(cfg.engine))?.vision === false) {
+        modelNotice = 'Ollama отклонила изображения. Ответ получен только по тексту.';
+      }
       const work = activity.snapshot();
       // 4) Сохраняем ответ ассистента (включая reasoning и usage).
       if (store && convId) {
@@ -1221,6 +1281,7 @@ function registerIpc() {
         offerDelegation: !remoteSafe && !lan && result.finishReason === 'repetition' && loopStops > 1,
         stopReason: ['length', 'repetition', 'reasoning-limit'].includes(result.finishReason) ? result.finishReason : null,
         content: result.content,
+        ...(modelNotice ? { modelNotice } : {}),
         reasoning: result.reasoning,
         usage: result.usage,
         timing: result.timing,
@@ -1317,7 +1378,7 @@ function registerIpc() {
 
   handle('chat:send', async (evt, payload) => {
     if (!fromMainFrame(evt)) return { ok: false, error: 'Недоступно' };
-    if (browserChanging || remoteChanging) return { ok: false, error: 'Дождитесь применения настроек' };
+    if (browserChanging || remoteChanging || ollamaUpdating) return { ok: false, error: 'Дождитесь применения настроек' };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется' };
     const controller = new AbortController();
     const convId = currentConvId;
@@ -1336,8 +1397,11 @@ function registerIpc() {
         return { ok: savedRun.status === 'done', projectPlan: true, recovered: true, convId, content: projectReport(savedRun) };
       }
       const preferences = readProjectSettings();
+      const selectedEngine = config.getConfig().engine;
+      const canPlan = async () => !ollama.enabled(selectedEngine) || selectedEngine.structuredTools === true ||
+        (await ollama.capabilities(selectedEngine))?.tools === true;
       if (!payload?.projectFallback && !remoteSafe && !routed && !useRemoteChat(remoteSafe) &&
-          typeof last?.content === 'string' && shouldPlan(preferences.mode, last.content)) {
+          typeof last?.content === 'string' && shouldPlan(preferences.mode, last.content) && await canPlan()) {
         const taskId = typeof payload.requestId === 'string' && /^[a-f0-9-]{36}$/i.test(payload.requestId)
           ? payload.requestId : randomUUID();
         try {
@@ -1434,7 +1498,7 @@ function registerIpc() {
   // Считывает сохранённое состояние (data/agent-resume/<convId>.json) и
   // запускает агентный цикл с той же историей (новое окно лимита шагов).
   handle('agent:continue', async () => {
-    if (browserChanging || remoteChanging) return { ok: false, error: 'Дождитесь применения настроек' };
+    if (browserChanging || remoteChanging || ollamaUpdating) return { ok: false, error: 'Дождитесь применения настроек' };
     const convId = currentConvId;
     if (useRemoteChat(remoteConversation(convId))) return { ok: false, error: 'Remote control поддерживает текстовый чат', convId };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется', convId };
@@ -1444,6 +1508,12 @@ function registerIpc() {
     try {
       const r = await telegramGate.gate(async () => {
         const remoteSafe = remoteConversation(convId);
+        const settings = config.getConfig().engine;
+        const provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null;
+        if (!provider && ollama.enabled(settings) && !settings.structuredTools &&
+            (await ollama.capabilities(settings))?.tools !== true) {
+          return { ok: false, error: 'Для продолжения выберите модель с Tools или включите режим JSON', convId };
+        }
         const state = loadAgentResume(convId, remoteSafe);
         if (!state || !Array.isArray(state.history) || state.history.length === 0) {
           return { ok: false, error: 'нет сохранённого состояния задачи', convId };
@@ -1726,6 +1796,11 @@ function saveSubmission(convId, text, requestId, attachments = []) {
 }
 
 async function resumeProject(convId) {
+  if (ollamaUpdating) return { ok: false, error: 'Дождитесь обновления Ollama' };
+  const engine = config.getConfig().engine;
+  if (ollama.enabled(engine) && !engine.structuredTools && (await ollama.capabilities(engine))?.tools !== true) {
+    return { ok: false, error: 'Выберите модель с поддержкой Tools или включите экспериментальный режим JSON' };
+  }
   if (currentAbort) throw new Error('Локальный запрос уже выполняется');
   const controller = new AbortController();
   currentAbort = controller;
