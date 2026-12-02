@@ -60,12 +60,25 @@ jobs:
             [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path, [ref]$tokens, [ref]$errors) | Out-Null
             if ($errors) { throw ($errors | Out-String) }
           }
-      - name: Build installer and checksums
-        shell: powershell
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+      - name: Install NSIS
         run: |
-          choco install nsis --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
-          ./installer/Build-Release.ps1
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nsis
+      - name: Build installer and checksums
+        shell: pwsh
+        run: ./installer/Build-Release.ps1
+      - name: Verify the installer archives
+        run: |
+          cd release
+          sha256sum --check SHA256SUMS.txt
+          unzip -tq LokalAI-Setup-win-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: LokalAI-Setup-win-x64
@@ -75,7 +88,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     concurrency:
       group: windows-release-${{ inputs.tag || github.ref_name }}
-    needs: build
+    needs: package
     runs-on: ubuntu-latest
     permissions:
       contents: write
