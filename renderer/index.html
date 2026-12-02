@@ -133,6 +133,7 @@
             <label>Ограничения проекта <textarea name="constraints" rows="2" maxlength="4000"></textarea></label>
             <label>Команда для критерия «тест» <input name="testCommand" type="text" maxlength="300"></label>
             <details><summary>Бюджеты и запуск</summary>
+              <label>Общий бюджет локальных токенов проекта <input name="tokenBudget" type="number" min="30000" max="10000000" step="1" required></label>
               <label>Максимум этапов <input name="maxTasks" type="number" min="1" max="24" required></label>
               <label>Входных токенов на этап <input name="context" type="number" min="2048" max="32000" required></label>
               <label>Выходных токенов на запрос <input name="output" type="number" min="256" max="4096" required></label>
@@ -148,6 +149,12 @@
           <article class="card settings-card">
             <h2 id="orchestration-goal">Текущий план</h2>
             <p id="orchestration-progress" role="status"></p>
+            <p id="orchestration-budget" hidden></p>
+            <p id="orchestration-provider-budget" hidden></p>
+            <form id="orchestration-increase-budget" class="button-row" hidden>
+              <label>Новый бюджет текущего плана <input name="limit" type="number" min="30000" max="10000000" step="1" required></label>
+              <button type="submit">Увеличить бюджет</button>
+            </form>
             <details id="orchestration-diagnostics" hidden>
               <summary>Ответы планировщика и ошибки проверки</summary>
               <div id="orchestration-attempts"></div>

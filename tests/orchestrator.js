@@ -366,7 +366,7 @@ test('повторное чтение с тем же SHA-256 не возвращ
   assert.equal(run.tasks[0].checkpoint.length, 1);
 });
 
-test('бюджет проекта сохраняется после перезапуска, ручной повтор лимит не сбрасывает', async (t) => {
+test('увеличение бюджета продолжает сохранённый план без повторного запуска завершённых этапов', async (t) => {
   const root = fs.mkdtempSync(path.join(tempRoot, 'lokalai-orchestration-budget-'));
   const { createWorkspacePermissions } = require('../core/workspace-permissions');
   const workspacePermissions = createWorkspacePermissions(path.join(root, '.permissions.json'));
@@ -376,29 +376,59 @@ test('бюджет проекта сохраняется после переза
   t.after(() => { store.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const convId = store.createConversation();
   workspacePermissions.bind(convId, workspaceId);
-  workspacePermissions.set(workspaceId, { read: true, list: true, edit: true, create: true });
-  let calls = 0;
+  workspacePermissions.set(workspaceId, { read: true, list: true, edit: true, create: true, share: true });
+  const calls = [];
   const reopen = () => createProjectOrchestration({
-    store, workspacePermissions, tools: (_, registry) => registry, context: () => 16384, providers: () => ({}), failure: report,
-    model: { async local(_messages, opts) {
-      calls++;
-      assert.ok(!opts.tools);
-      assert.ok(store.getOrchestration(convId).localTokens > 0);
-      return { content: JSON.stringify({ tasks: [step('budget')] }), usage: { total_tokens: 29999 } };
-    } },
+    store, workspacePermissions, tools: (_, registry) => registry, context: () => 16384, failure: report,
+    providers: () => ({ autoDelegate: true, role: 'coordinator', providers: [{ id: 'deepseek' }], maxProviderRequests: 2 }),
+    model: {
+      async local(messages, opts) {
+        assert.ok(store.getOrchestration(convId).localTokens > 0);
+        if (!opts.tools) {
+          calls.push('planner');
+          return { content: JSON.stringify({ tasks: [step('first'), advice('review'), step('next', ['first'])] }),
+            usage: { total_tokens: 19000 } };
+        }
+        const { task } = JSON.parse(messages.find(({ role }) => role === 'user').content);
+        calls.push(task.id);
+        if (messages.at(-1).role === 'tool') return { content: 'Готово', usage: { total_tokens: task.id === 'first' ? 4999 : 500 } };
+        return { toolCalls: [{ id: task.id, name: 'fs.write', arguments: { path: task.artifacts[0], content: task.id } }],
+          usage: { total_tokens: task.id === 'first' ? 6000 : 500 } };
+      },
+      async external() {
+        return { content: JSON.stringify({ finding: 'review', nextStep: 'continue' }), usage: { total_tokens: 50000 } };
+      },
+    },
   });
-  await reopen().start({ convId, root, workspaceId, goal: 'Проверка бюджета', config: settings({ maxTasks: 1 }), providers: [] });
+  assert.equal(settings().tokenBudget, 1000000);
+  assert.throws(() => settings({ tokenBudget: 29999 }), /tokenBudget/);
+  assert.throws(() => settings({ tokenBudget: 10000001 }), /tokenBudget/);
+  await reopen().start({ convId, root, workspaceId, goal: 'Проверка бюджета', config: settings({ tokenBudget: 30000, context: 10000, maxTasks: 3 }), providers: ['deepseek'] });
+  const blocked = await reopen().resume(convId);
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.localTokens, 29999);
+  assert.equal(blocked.providerTokens, 50000);
+  assert.equal(blocked.providerRequests, 1);
+  assert.equal(blocked.tasks[2].diagnostic.code, 'PROJECT_BUDGET');
+  assert.deepEqual(calls, ['planner', 'first', 'first']);
+  const completedAt = blocked.tasks[0].completedAt;
+  // Simulate a plan saved by the previous app version.
+  delete blocked.config.tokenBudget;
+  store.saveOrchestration(blocked);
   store.close();
   store = createStore(db);
   const service = reopen();
-  const blocked = await service.resume(convId);
-  assert.equal(blocked.status, 'blocked');
-  assert.equal(blocked.localTokens, 29999);
-  assert.equal(blocked.tasks[0].diagnostic.code, 'PROJECT_BUDGET');
-  assert.equal(blocked.tasks[0].attempts, 1);
-  service.modify(convId, 'budget', 'retry');
-  assert.equal((await service.resume(convId)).status, 'blocked');
-  assert.equal(calls, 1);
+  assert.throws(() => service.increaseBudget(convId, 30000), /текущего лимита/);
+  service.increaseBudget(convId, 40000);
+  store.close();
+  store = createStore(db);
+  const restored = await reopen().resume(convId);
+  assert.equal(restored.status, 'done', JSON.stringify({ errors: restored.errors, calls }));
+  assert.equal(restored.config.tokenBudget, 40000);
+  assert.equal(restored.localTokens, 30999);
+  assert.equal(restored.providerTokens, 50000);
+  assert.equal(restored.tasks[0].completedAt, completedAt);
+  assert.deepEqual(calls, ['planner', 'first', 'first', 'next', 'next']);
 });
 
 test('аудит читает, перечисляет и ищет вне списка этапа, сохраняя область записи', async (t) => {

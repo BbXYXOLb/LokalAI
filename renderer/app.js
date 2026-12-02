@@ -698,7 +698,8 @@ function showProjectSettings(result) {
     else input.value = value;
   }
 }
-function drawProjectPlan({ run: plan, active }) {
+function drawProjectPlan({ run: plan, active, budget }) {
+  const previous = shownPlan;
   shownPlan = plan;
   const tasks = plan?.tasks || [];
   const completed = tasks.filter(({ status }) => status === 'done').length;
@@ -709,6 +710,27 @@ function drawProjectPlan({ run: plan, active }) {
       : plan.status === 'planning' ? '' : ' · Этапы не запускались') + ' · Планировщик ' +
       (plan.plannerUsed || plan.config.planner) + (typeof lastError === 'string' ? ' · ' + lastError : '')
     : 'В этом диалоге пока нет плана';
+  const number = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
+  const local = $('#orchestration-budget');
+  local.hidden = !budget;
+  if (budget) local.textContent = 'Локальные токены · расход ' + number.format(budget.used) + ' из ' +
+    number.format(budget.limit) + ' · остаток ' + number.format(budget.remaining) +
+    ' · использовано ' + number.format(budget.percent) + '%';
+  const external = $('#orchestration-provider-budget');
+  external.hidden = !plan;
+  if (plan) {
+    const reported = plan.providerTokenReports || 0;
+    external.textContent = 'Внешние провайдеры · запросов ' + number.format(plan.providerRequests || 0) +
+      (reported ? ' · учтено токенов ' + number.format(plan.providerTokens) + ' в ' + number.format(reported) + ' ответах'
+        : ' · расход токенов не сообщён');
+  }
+  const increase = $('#orchestration-increase-budget');
+  increase.hidden = !budget || !tasks.length || active || !['blocked', 'paused'].includes(plan.status) ||
+    Math.max(budget.limit, budget.used) >= 10000000;
+  if (!increase.hidden) {
+    increase.elements.limit.min = Math.max(budget.limit, budget.used) + 1;
+    if (previous?.id !== plan.id) increase.reset();
+  }
   const attempts = plan?.planningAttempts || [];
   $('#orchestration-diagnostics').hidden = !attempts.length;
   $('#orchestration-attempts').replaceChildren(...attempts.map((attempt) => {
@@ -779,6 +801,12 @@ $('#orchestration-settings').onsubmit = (event) => {
     $('#orchestration-settings-status').textContent = result.ok ? 'Настройки сохранены' : result.error || 'Ошибка сохранения';
     if (result.ok) showProjectSettings(result);
   });
+};
+$('#orchestration-increase-budget').onsubmit = (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const limit = form.elements.limit.valueAsNumber;
+  run(async () => { if (await projectControl('increase-budget', { limit })) form.reset(); });
 };
 for (const action of ['resume', 'pause', 'cancel']) {
   $('#orchestration-' + action).onclick = () => run(() => projectControl(action === 'resume' ? action : action + '-project'));

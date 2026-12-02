@@ -5,10 +5,10 @@ const { randomUUID } = require('node:crypto');
 
 const defaults = Object.freeze({
   mode: 'agent', project: '', planner: 'local', maxTasks: 12, context: 12000,
-  output: 2048, steps: 12, noProgress: 3, attempts: 2, parallel: 2, autoContinue: true, constraints: '', testCommand: '',
+  tokenBudget: 1000000, output: 2048, steps: 12, noProgress: 3, attempts: 2, parallel: 2, autoContinue: true, constraints: '', testCommand: '',
 });
 const settingsRanges = {
-  maxTasks: [1, 24], context: [2048, 32000], output: [256, 4096], steps: [1, 50],
+  tokenBudget: [30000, 10000000], maxTasks: [1, 24], context: [2048, 32000], output: [256, 4096], steps: [1, 50],
   noProgress: [1, 8], attempts: [1, 4], parallel: [1, 4],
 };
 
@@ -21,6 +21,13 @@ function settings(input = {}) {
     if (!Number.isInteger(clean[key]) || clean[key] < min || clean[key] > max) throw new Error('Недопустимый параметр ' + key);
   }
   return Object.fromEntries(Object.keys(defaults).map((key) => [key, clean[key]]));
+}
+
+function projectBudget(run) {
+  // Existing plans keep their saved ceiling until the user increases it.
+  const limit = run.config.tokenBudget ?? Math.min(250000, Math.max(30000, run.config.context * run.config.maxTasks));
+  const used = run.localTokens || 0;
+  return { limit, used, remaining: Math.max(0, limit - used), percent: used / limit * 100 };
 }
 
 function validId(value) {
@@ -184,7 +191,7 @@ function taskInput(run, task) {
   };
 }
 
-function createOrchestrator({ store, plan, execute, verify, baseline, revalidate, failure = (error) => ({ message: String(error.message) }), changed = () => {} }) {
+function createOrchestrator({ store, plan, execute, verify, baseline, revalidate, failure = (error) => ({ message: String(error.message), code: error.code }), changed = () => {} }) {
   const active = new Map();
   const save = (run) => { store.saveOrchestration(run); changed(run.convId); };
 
@@ -217,11 +224,14 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
       throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
     }
+    config = settings(config);
     const run = { id: taskId || randomUUID(), convId, workspaceId, root, goal: requiredText(goal, 12000, 'цель'),
       constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project,
       config, providers, status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
       localTokens: submissionId && previous?.submissionId === submissionId ? previous.localTokens || 0 : 0,
-      providerRequests: submissionId && previous?.submissionId === submissionId ? previous.providerRequests : 0 };
+      providerRequests: submissionId && previous?.submissionId === submissionId ? previous.providerRequests || 0 : 0,
+      providerTokens: submissionId && previous?.submissionId === submissionId ? previous.providerTokens || 0 : 0,
+      providerTokenReports: submissionId && previous?.submissionId === submissionId ? previous.providerTokenReports || 0 : 0 };
     active.set(convId, new Map());
     try {
       save(run);
@@ -394,6 +404,25 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     return run;
   }
 
+  function increaseBudget(convId, limit) {
+    if (active.has(convId)) throw new Error('Приостановите проект перед увеличением бюджета');
+    const run = get(convId);
+    if (!run?.tasks.length || !['blocked', 'paused'].includes(run.status)) throw new Error('Бюджет можно изменить у остановленного плана');
+    const [min, max] = settingsRanges.tokenBudget;
+    if (!Number.isInteger(limit) || limit < min || limit > max || limit <= projectBudget(run).limit || limit <= (run.localTokens || 0)) {
+      throw new Error('Укажите целое число от 30 000 до 10 000 000, больше текущего лимита и расхода');
+    }
+    run.config.tokenBudget = limit;
+    for (const task of run.tasks) {
+      if (task.status !== 'blocked' || task.diagnostic?.code !== 'PROJECT_BUDGET') continue;
+      task.status = 'pending';
+      task.retryFrom = task.attempts;
+    }
+    run.status = 'paused';
+    save(run);
+    return run;
+  }
+
   function modify(convId, taskId, action) {
     const current = active.get(convId);
     if (current) {
@@ -420,7 +449,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     save(run);
   }
 
-  return { get, start, resume, edit, modify };
+  return { get, start, resume, edit, modify, increaseBudget };
 }
 
-module.exports = { settings, defaults, settingsRanges, relative, validId, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };
+module.exports = { settings, projectBudget, defaults, settingsRanges, relative, validId, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };

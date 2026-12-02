@@ -39,6 +39,7 @@ async function main() {
     sent.push(msg);
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     let delta, finish;
+    let totalTokens = 150;
     const user = msg.messages.findLast(({ role }) => role === 'user');
     if (!msg.tools && user.content.includes('Разбей исходную цель')) {
       planning.push(user.content);
@@ -57,12 +58,13 @@ async function main() {
           arguments: JSON.stringify({ path: id === 'ocr' ? input.task.artifacts[0] : id + '.txt', content: 'Готов ' + id }) } }] };
         finish = 'tool_calls';
       } else {
+        if (input?.task?.id === 'ocr' && writes.length === 1) totalTokens = 29549;
         delta = { content: 'Готово' };
         finish = 'stop';
       }
     }
     res.end('data: ' + JSON.stringify({ choices: [{ delta, finish_reason: finish }],
-      usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } }) + '\n\ndata: [DONE]\n\n');
+      usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: totalTokens } }) + '\n\ndata: [DONE]\n\n');
   });
   let app;
   try {
@@ -94,11 +96,23 @@ async function main() {
     await page.getByRole('button', { name: 'План проекта', exact: true }).click();
     await page.getByLabel('Режим выполнения проекта', { exact: true }).selectOption('project');
     await page.getByLabel('Ограничения проекта', { exact: true }).fill('Сохраняй данные локально.');
+    await page.getByText('Бюджеты и запуск', { exact: true }).click();
+    const budget = page.getByLabel('Общий бюджет локальных токенов проекта');
+    assert.equal(await budget.inputValue(), '1000000');
+    await budget.fill('30000');
     await page.getByRole('button', { name: 'Сохранить настройки проекта' }).click();
     await page.getByText('Настройки сохранены').waitFor();
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
     await page.locator('#input').fill(goal);
     await page.locator('#btn-send').click();
+    await page.getByRole('button', { name: 'План проекта', exact: true }).click();
+    await page.getByText(/Заблокирован · 1 из 2 этапов/).waitFor();
+    assert.deepEqual(writes, ['ocr']);
+    assert.match(await page.locator('#orchestration-budget').innerText(), /остаток 1/);
+    await page.getByLabel('Новый бюджет текущего плана').fill('40000');
+    await page.getByRole('button', { name: 'Увеличить бюджет' }).click();
+    await page.getByText(/Приостановлен · 1 из 2 этапов/).waitFor();
+    await page.getByRole('button', { name: 'Продолжить план' }).click();
     await page.getByText(/Завершён · 2 из 2 этапов/).waitFor();
     assert.deepEqual(writes, ['ocr', 'export']);
     assert.equal(await fs.readFile(path.join(workspaceRoot, firstFile), 'utf8'), 'Готов ocr');

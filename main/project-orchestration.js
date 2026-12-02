@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { createHash } = require('node:crypto');
-const { createOrchestrator, validId, relative, plannerPrompt, validatePlan, planPath } = require('../core/orchestrator');
+const { createOrchestrator, projectBudget, validId, relative, plannerPrompt, validatePlan, parseModelJson, planPath } = require('../core/orchestrator');
 const { readCheckedFile } = require('../core/workspace-permissions');
 const { createTerminalTools } = require('../core/tools/terminal');
 const { createFsTools } = require('../core/tools/fs');
@@ -293,8 +293,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
     options.signal?.throwIfAborted();
     const schema = options.tools?.length ? [{ role: 'system', content: JSON.stringify(options.tools) }] : [];
     const reserve = estimateTokens([...messages, ...schema]) + options.maxTokens;
-    const used = run.localTokens || 0;
-    const ceiling = Math.min(250000, Math.max(30000, run.config.context * run.config.maxTasks));
+    const { used, limit: ceiling } = projectBudget(run);
     if (used + reserve > ceiling) throw Object.assign(new Error('Исчерпан бюджет токенов проекта'), { code: 'PROJECT_BUDGET' });
     run.localTokens = used + reserve;
     save();
@@ -327,7 +326,14 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
     }
     const previous = run.providerRequests++;
     save();
-    return model.external(run.convId, id, text, signal, previous);
+    const result = await model.external(run.convId, id, text, signal, previous);
+    const total = result.usage?.total_tokens;
+    if (Number.isSafeInteger(total) && total >= 0) {
+      run.providerTokens = (run.providerTokens || 0) + total;
+      run.providerTokenReports = (run.providerTokenReports || 0) + 1;
+      save();
+    }
+    return result;
   }
 
   return createOrchestrator({

@@ -6,7 +6,7 @@ const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
 const config = require('../core/config');
-const { settings: orchestrationSettings, shouldPlan, validId } = require('../core/orchestrator');
+const { settings: orchestrationSettings, projectBudget, shouldPlan, validId } = require('../core/orchestrator');
 const { createProjectOrchestration, projectRoot, access: projectAccess } = require('./project-orchestration');
 const engine = require('../core/engine');
 const sup = require('../core/supervisor');
@@ -1188,8 +1188,11 @@ function registerIpc() {
       return { ok: false, error: diagnostic.message, diagnostic };
     }
   });
-  handle('project:plan', (evt) => fromMainFrame(evt) && !remoteConversation(currentConvId) ?
-    { ok: true, run: projectOrchestration?.get(currentConvId), active: runningProject?.convId === currentConvId } : { ok: false });
+  handle('project:plan', (evt) => {
+    if (!fromMainFrame(evt) || remoteConversation(currentConvId)) return { ok: false };
+    const run = projectOrchestration?.get(currentConvId);
+    return { ok: true, run, budget: run ? projectBudget(run) : null, active: runningProject?.convId === currentConvId };
+  });
   handle('project:control', async (evt, input) => {
     const convId = currentConvId;
     if (!fromMainFrame(evt) || !projectOrchestration || !convId || remoteConversation(convId) || useRemoteChat(false)) return { ok: false };
@@ -1214,6 +1217,9 @@ function registerIpc() {
           activeProjectTurn = null;
           if (currentAbort === controller) currentAbort = null;
         }
+      } else if (input?.action === 'increase-budget') {
+        try { projectOrchestration.increaseBudget(convId, input.limit); }
+        catch (error) { return { ok: false, error: error.message }; }
       } else if (input?.action === 'edit') {
         projectOrchestration.edit(convId, input.plan);
       } else {
@@ -1594,7 +1600,8 @@ async function projectRun(convId, controller, execute, fallback) {
       projectOrchestration.modify(convId, null, 'cancel-project');
       run = projectOrchestration.get(convId);
     }
-    if (fallback && run.status === 'error' && !run.tasks.length && run.planningAttempts?.length && !controller.signal.aborted) {
+    if (fallback && run.status === 'error' && run.diagnostic?.code !== 'PROJECT_BUDGET' &&
+        !run.tasks.length && run.planningAttempts?.length && !controller.signal.aborted) {
       const result = await fallback(run);
       return { ...result, projectPlan: true, projectFallback: true };
     }
