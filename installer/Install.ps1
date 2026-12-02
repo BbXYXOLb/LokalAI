@@ -6,12 +6,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Console]::OutputEncoding
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-function Invoke-Checked([string]$Executable, [string[]]$Arguments) {
-    & $Executable @Arguments | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $Executable" }
-}
+. (Join-Path $PSScriptRoot 'Runtime.ps1')
 
 function Refresh-Path {
     $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
@@ -129,24 +128,6 @@ function Choose-Model {
     }
 }
 
-function Install-Node([string]$Stage, [string]$Downloads) {
-    $version = '24.22.3'
-    $name = "node-v$version-win-x64.zip"
-    $url = "https://nodejs.org/dist/v$version"
-    $archive = Join-Path $Downloads $name
-    Invoke-WebRequest -UseBasicParsing "$url/$name" -OutFile $archive
-    $sums = (Invoke-WebRequest -UseBasicParsing "$url/SHASUMS256.txt").Content
-    $pattern = "(?m)^([a-f0-9]{64})\s+" + [regex]::Escape($name) + "\s*$"
-    $match = [regex]::Match([string]$sums, $pattern)
-    if (!$match.Success -or (Get-FileHash $archive -Algorithm SHA256).Hash -ne $match.Groups[1].Value) {
-        throw 'Node.js SHA-256 verification failed.'
-    }
-    Expand-Archive -LiteralPath $archive -DestinationPath $Downloads
-    $runtime = Join-Path $Stage 'runtime'
-    New-Item -ItemType Directory -Path $runtime -Force | Out-Null
-    Move-Item (Join-Path $Downloads "node-v$version-win-x64") (Join-Path $runtime 'node')
-}
-
 if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'LokalAI Setup requires x64 Windows.' }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
@@ -198,15 +179,8 @@ try {
         Copy-Item (Join-Path $source $item) -Destination $stage -Recurse
     }
     Install-Node $stage $downloads
-    Remove-Item $downloads -Recurse -Force
-    $node = Join-Path $stage 'runtime\node\node.exe'
-    Push-Location $stage
-    try {
-        Invoke-Checked $node @('runtime/node/node_modules/npm/bin/npm-cli.js','ci','--no-audit','--no-fund')
-        Invoke-Checked $node @('node_modules/electron/install.js')
-        $env:PLAYWRIGHT_BROWSERS_PATH = '0'
-        Invoke-Checked $node @('node_modules/playwright/cli.js','install','chromium')
-    } finally { Pop-Location }
+    Remove-SetupDirectory $downloads
+    Install-AppDependencies $stage
 
     $documentTools = $null
     if (!$SkipDocumentDependencies) {
@@ -286,5 +260,5 @@ try {
     if (!$Model) { Write-Host 'No model selected. Pull one in Docker and select it in LokalAI Settings.' }
     if (!$NoLaunch) { Start-Process -FilePath $shortcut.TargetPath -WorkingDirectory $app }
 } finally {
-    if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+    Remove-SetupDirectory $stage
 }

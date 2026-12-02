@@ -51,10 +51,20 @@ jobs:
             }
             exit $status
           }
+      - name: Install with bundled Node and a clean PATH
+        shell: powershell
+        run: |
+          try {
+            ./tests/installer-runtime.ps1
+          } catch {
+            $text = ($_ | Out-String).Trim().Replace('%','%25').Replace("`r",'').Replace("`n",'%0A')
+            Write-Output "::error::$text"
+            throw
+          }
       - name: Validate installer syntax
         shell: powershell
         run: |
-          foreach ($path in @('installer/Install.ps1', 'installer/Build-Release.ps1', 'launcher/Check-Update.ps1')) {
+          foreach ($path in @('installer/Install.ps1', 'installer/Runtime.ps1', 'installer/Build-Release.ps1', 'launcher/Check-Update.ps1')) {
             $tokens = $null
             $errors = $null
             [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path, [ref]$tokens, [ref]$errors) | Out-Null
@@ -79,6 +89,7 @@ jobs:
           cd release
           sha256sum --check SHA256SUMS.txt
           unzip -tq LokalAI-Setup-win-x64.zip
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: LokalAI-Setup-win-x64

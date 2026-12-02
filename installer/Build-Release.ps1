@@ -16,7 +16,7 @@ try {
     Copy-Item (Join-Path $source 'tests/orchestrator-live.cjs') $smoke
     $setup = Join-Path $stage 'installer'
     New-Item -ItemType Directory -Path $setup | Out-Null
-    Copy-Item (Join-Path $PSScriptRoot 'Install.ps1'), (Join-Path $PSScriptRoot 'Setup.cmd') $setup
+    Copy-Item (Join-Path $PSScriptRoot 'Install.ps1'), (Join-Path $PSScriptRoot 'Setup.cmd'), (Join-Path $PSScriptRoot 'Runtime.ps1') $setup
     $nsis = Get-Command makensis -ErrorAction SilentlyContinue
     if ($nsis) { $compiler = $nsis.Source }
     else { $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe' }
