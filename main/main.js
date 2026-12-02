@@ -202,12 +202,13 @@ let lastChatResult = null; // Phase 4: результат последнего c
 let quitting = false;
 let modelDownload;
 let ollamaUpdating = false;
+let engineSwitching = false;
 let updateRestarting = false;
 let updates;
 
 async function applyUpdateWhenIdle(start, defer) {
   const gateFile = path.join(config.ROOT, 'data', 'telegram-turn-lock.sqlite');
-  const idle = () => !currentAbort && !runningProject && !modelDownload && !ollamaUpdating && !providerTest &&
+  const idle = () => !currentAbort && !runningProject && !modelDownload && !ollamaUpdating && !engineSwitching && !providerTest &&
     !delegation?.list().some(({ status }) => status === 'queued' || status === 'running') &&
     !(store && store.listConversations().some(({ id }) => store.getOrchestration(id)?.backgroundActive));
   const deadline = Date.now() + 24 * 60 * 60 * 1000;
@@ -1056,10 +1057,52 @@ function registerIpc() {
     }
   });
 
-  handle('engine:start', async () => {
-    if (ollamaUpdating) return { ok: false, error: 'Дождитесь обновления Ollama' };
+  handle('engine:gguf-state', (evt) => fromMainFrame(evt) ? { ok: true, selected: !!config.getConfig().engine.localGguf } : { ok: false });
+  async function changeGguf(evt, restore) {
+    const cfg = config.getConfig();
+    const previous = cfg.engine;
+    if (!fromMainFrame(evt) || currentAbort || modelDownload || ollamaUpdating || engineSwitching ||
+        restore !== !!previous.localGguf || (restore && !previous.previousGgufEngine)) return { ok: false, error: 'Дождитесь окончания активных задач' };
+    engineSwitching = true;
     try {
-      await sup.desiredOn();
+      let next;
+      if (restore) next = previous.previousGgufEngine;
+      else {
+        const file = await dialog.showOpenDialog(win, { title: 'Выберите GGUF', properties: ['openFile'],
+          filters: [{ name: 'GGUF', extensions: ['gguf'] }] });
+        if (file.canceled) return { ok: false, cancelled: true };
+        const server = await dialog.showOpenDialog(win, { title: 'Выберите установленный llama-server', properties: ['openFile'] });
+        if (server.canceled) return { ok: false, cancelled: true };
+        const helper = require('../core/local-gguf');
+        const selection = helper.select(server.filePaths[0], file.filePaths[0]);
+        next = { ...previous, localGguf: selection, previousGgufEngine: previous, previousGgufState: engine.readState(),
+          backend: 'llama', autoStart: false, host: '127.0.0.1', port: helper.port, apiKey: '',
+          contextSize: 4096, modelId: path.basename(selection.model, path.extname(selection.model)) };
+      }
+      await telegramGate.gate(async () => {
+        if (currentAbort || modelDownload || ollamaUpdating) throw new Error('Дождитесь окончания активных задач');
+        if (restore && !(await engine.stop()).stopped) throw new Error('Не удалось остановить импортированный llama-server');
+        cfg.engine = next;
+        try { config.saveConfig(); } catch (error) { cfg.engine = previous; throw error; }
+        if (restore && previous.previousGgufState) engine.writeState(previous.previousGgufState);
+      }, { wait: 0 });
+      return { ok: true };
+    } catch (error) { return { ok: false, error: error.message }; }
+    finally { engineSwitching = false; }
+  }
+  handle('engine:gguf-select', (evt) => changeGguf(evt, false));
+  handle('engine:gguf-restore', (evt) => changeGguf(evt, true));
+
+  handle('engine:start', async () => {
+    if (ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь обновления Ollama' };
+    try {
+      if (config.getConfig().engine.localGguf) {
+        engineSwitching = true;
+        try {
+          const result = await telegramGate.gate(() => engine.startLocal(), { wait: 0 });
+          if (!result.status?.modelLoaded) throw new Error('llama-server не загрузил GGUF. Проверьте data/local-server.log');
+        } finally { engineSwitching = false; }
+      } else await sup.desiredOn();
       return { ok: true };
     } catch (e) {
       return { ok: false, error: String(e && e.message ? e.message : e) };
@@ -1067,9 +1110,13 @@ function registerIpc() {
   });
 
   handle('engine:stop', async () => {
-    if (ollamaUpdating) return { ok: false, error: 'Дождитесь обновления Ollama' };
+    if (ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь обновления Ollama' };
     try {
-      await sup.desiredOff();
+      if (config.getConfig().engine.localGguf) {
+        if (currentAbort) return { ok: false, error: 'Дождитесь окончания генерации' };
+        engineSwitching = true;
+        try { await telegramGate.gate(() => engine.stop(), { wait: 0 }); } finally { engineSwitching = false; }
+      } else await sup.desiredOff();
       return { ok: true };
     } catch (e) {
       return { ok: false, error: String(e && e.message ? e.message : e) };
@@ -1144,13 +1191,14 @@ function registerIpc() {
       const gen = generation.resolve(cfg, profile, provider ? null : currentSlotContext, remoteSafe);
       const localOllama = !provider && ollama.enabled(cfg.engine);
       const caps = localOllama ? await ollama.capabilities(cfg.engine) : null;
-      const nativeTools = !localOllama || caps?.tools === true;
+      const nativeTools = !!provider || (!cfg.engine.localGguf && (!localOllama || caps?.tools === true));
       const allowStructured = localOllama && cfg.engine.structuredTools === true;
       const pictures = localOllama && !remoteSafe ? attachmentPreviews(payload.attachments) : [];
       const vision = pictures.length > 0 && caps?.vision === true;
       const agentEnabled = !!(!lan && toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText &&
         !vision && (nativeTools || allowStructured));
-      let modelNotice = localOllama && !nativeTools && !allowStructured ?
+      let modelNotice = !provider && cfg.engine.localGguf ?
+        'Импортированный GGUF через llama.cpp работает в текстовом режиме.' : localOllama && !nativeTools && !allowStructured ?
         'Агентный режим недоступен для этой модели. Выберите модель с Tools в настройках. Продолжаем текстовый диалог.' :
         localOllama && !nativeTools && allowStructured ? 'Используется экспериментальный режим инструментов JSON.' : null;
       if (pictures.length && !vision) modelNotice = [modelNotice, 'Изображения не отправлены: поддержка Vision не подтверждена.'].filter(Boolean).join(' ');
@@ -1378,7 +1426,7 @@ function registerIpc() {
 
   handle('chat:send', async (evt, payload) => {
     if (!fromMainFrame(evt)) return { ok: false, error: 'Недоступно' };
-    if (browserChanging || remoteChanging || ollamaUpdating) return { ok: false, error: 'Дождитесь применения настроек' };
+    if (browserChanging || remoteChanging || ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь применения настроек' };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется' };
     const controller = new AbortController();
     const convId = currentConvId;
@@ -1398,8 +1446,8 @@ function registerIpc() {
       }
       const preferences = readProjectSettings();
       const selectedEngine = config.getConfig().engine;
-      const canPlan = async () => !ollama.enabled(selectedEngine) || selectedEngine.structuredTools === true ||
-        (await ollama.capabilities(selectedEngine))?.tools === true;
+      const canPlan = async () => !selectedEngine.localGguf && (!ollama.enabled(selectedEngine) || selectedEngine.structuredTools === true ||
+        (await ollama.capabilities(selectedEngine))?.tools === true);
       if (!payload?.projectFallback && !remoteSafe && !routed && !useRemoteChat(remoteSafe) &&
           typeof last?.content === 'string' && shouldPlan(preferences.mode, last.content) && await canPlan()) {
         const taskId = typeof payload.requestId === 'string' && /^[a-f0-9-]{36}$/i.test(payload.requestId)
@@ -1498,7 +1546,7 @@ function registerIpc() {
   // Считывает сохранённое состояние (data/agent-resume/<convId>.json) и
   // запускает агентный цикл с той же историей (новое окно лимита шагов).
   handle('agent:continue', async () => {
-    if (browserChanging || remoteChanging || ollamaUpdating) return { ok: false, error: 'Дождитесь применения настроек' };
+    if (browserChanging || remoteChanging || ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь применения настроек' };
     const convId = currentConvId;
     if (useRemoteChat(remoteConversation(convId))) return { ok: false, error: 'Remote control поддерживает текстовый чат', convId };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется', convId };
@@ -1510,8 +1558,8 @@ function registerIpc() {
         const remoteSafe = remoteConversation(convId);
         const settings = config.getConfig().engine;
         const provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null;
-        if (!provider && ollama.enabled(settings) && !settings.structuredTools &&
-            (await ollama.capabilities(settings))?.tools !== true) {
+        if (!provider && (settings.localGguf || (ollama.enabled(settings) && !settings.structuredTools &&
+            (await ollama.capabilities(settings))?.tools !== true))) {
           return { ok: false, error: 'Для продолжения выберите модель с Tools или включите режим JSON', convId };
         }
         const state = loadAgentResume(convId, remoteSafe);
@@ -1796,9 +1844,9 @@ function saveSubmission(convId, text, requestId, attachments = []) {
 }
 
 async function resumeProject(convId) {
-  if (ollamaUpdating) return { ok: false, error: 'Дождитесь обновления Ollama' };
+  if (ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь обновления Ollama' };
   const engine = config.getConfig().engine;
-  if (ollama.enabled(engine) && !engine.structuredTools && (await ollama.capabilities(engine))?.tools !== true) {
+  if (engine.localGguf || (ollama.enabled(engine) && !engine.structuredTools && (await ollama.capabilities(engine))?.tools !== true)) {
     return { ok: false, error: 'Выберите модель с поддержкой Tools или включите экспериментальный режим JSON' };
   }
   if (currentAbort) throw new Error('Локальный запрос уже выполняется');
@@ -1946,51 +1994,6 @@ function closeTools() {
   }
   closeMcp = null;
   toolRegistry = null;
-}
-
-// ---------- Telegram Personal Assistant (модуль data/projects/telegram-personal-assistant) ----------
-// Подключение через готовый адаптер integration/patch.js (docs/integration-patch.md):
-// адаптер регистрирует 7 инструментов telegram.* в реестр. Исходники модуля не меняются.
-// Инструменты модуля имеют вид { description, parameters, execute(args) },
-// а реестр ожидает { name, description, inputSchema, run } — конвертация ниже.
-let telegramAssistant = null;
-function toRegistryTool(name, raw) {
-  const properties = {};
-  for (const [pname, spec] of Object.entries((raw && raw.parameters) || {})) {
-    properties[pname] = { type: (spec && spec.type) || 'string', description: (spec && spec.description) || '' };
-  }
-  // Обязательные аргументы — те, что требует собственный execute() модуля.
-  const requiredByTool = {
-    'telegram.find_contact': ['query'],
-    'telegram.search_messages': ['q'],
-    'telegram.prepare_message': ['text'],
-    'telegram.send_message': ['draftId', 'confirm'],
-  };
-  return {
-    name,
-    description: (raw && raw.description) || '',
-    inputSchema: { type: 'object', properties, required: requiredByTool[name] || [] },
-    run: (args) => raw.execute(args || {}),
-  };
-}
-async function initTelegramAssistant() {
-  if (!toolRegistry) return;
-  try {
-    const { registerTelegramModule } = require(path.join(config.ROOT, 'data', 'projects', 'telegram-personal-assistant', 'integration', 'patch.js'));
-    const telegram = registerTelegramModule({
-      dataDir: path.join(config.ROOT, 'data'),
-      registry: { register: (name, tool) => toolRegistry.register(toRegistryTool(name, tool)) },
-    });
-    const status = await telegram.start();
-    telegramAssistant = telegram;
-    console.log(
-      '[lokalai] telegram assistant: authorized=' + String(status && status.authorized) +
-      ', инструменты: ' + Object.keys(telegram.tools).join(', ')
-    );
-  } catch (e) {
-    console.error('[lokalai] telegram assistant init error:', e);
-    telegramAssistant = null;
-  }
 }
 
 // ---------- smoke-тест ----------
@@ -2754,7 +2757,7 @@ if (!gotLock) {
       if (remoteSettings.mode !== 'client' || telegramEnabled || modelSettings.listener) autoStartEngine();
       if (telegramEnabled) {
         try {
-          telegramSettings.launch();
+          require('../telegram/integration').startTelegramIntegration(telegramSettings);
         } catch (e) {
           console.error('Telegram: launch failed');
         }
@@ -2766,7 +2769,6 @@ if (!gotLock) {
         fs.writeFileSync(ready, 'ready', { flag: 'wx' });
       }
       delete process.env.LOKALAI_UPDATE_READY;
-      await initTelegramAssistant();
       if (updates.snapshot().supported) void updates.check('stable');
       void restoreBackgroundProject().catch((error) => diagnose(error, 'recovery'));
     }
@@ -2775,6 +2777,7 @@ if (!gotLock) {
 
 app.on('will-quit', () => {
   providerTest?.abort();
+  engine.stopOwnedGguf();
   delegation?.stop();
   closeRemoteHost();
   closeModelWorker();
@@ -2784,11 +2787,6 @@ app.on('will-quit', () => {
     } catch (e) {
       /* ignore */
     }
-  }
-  try {
-    if (telegramAssistant) telegramAssistant.stop().catch(() => {});
-  } catch (e) {
-    /* ignore */
   }
   closeTools();
 });

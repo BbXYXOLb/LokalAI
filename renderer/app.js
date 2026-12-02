@@ -1297,7 +1297,24 @@ $('#agent-limits').onchange = () => run(async () => {
   const result = await invoke('agent:limits', { maxAgentSteps: Number($('#agent-limits').value) });
   if (!result.ok) await loaders.agents();
 });
+async function loadLocalGguf() {
+  const state = await invoke('engine:gguf-state');
+  $('#gguf-select').hidden = state?.selected === true;
+  $('#gguf-restore').hidden = state?.selected !== true;
+}
+for (const [action, message] of [
+  ['select', 'GGUF выбран. Нажмите «Загрузить» для запуска llama-server.'],
+  ['restore', 'Восстановлены прежние настройки движка.'],
+]) {
+  $('#gguf-' + action).onclick = () => run(async () => {
+    const result = await invoke('engine:gguf-' + action);
+    if (!result.cancelled) $('#gguf-status').textContent = result.ok ? message : result.error;
+    if (result.ok) await loadOllamaModels();
+  });
+}
+
 async function loadOllamaModels() {
+  await loadLocalGguf();
   const { engine } = await invoke('engine:status');
   $('#ollama-model-label').hidden = engine?.mode !== 'ollama';
   $('#ollama-add').hidden = engine?.mode !== 'ollama';
@@ -1336,7 +1353,10 @@ async function loadOllamaModels() {
     const size = bytes ? (bytes / 1024 ** 3).toFixed(2) + ' ГБ' : '';
     const supported = capabilities ? ['Tools', 'Thinking', 'Vision'].map((key) =>
       key + ' ' + (capabilities[key.toLowerCase()] ? '✓' : '—')).join(' · ') : 'Возможности неизвестны';
-    const item = element('li', '', [name, quantization, size, supported].filter(Boolean).join(' · '));
+    const template = name.startsWith('hf.co/') && capabilities?.template ?
+      capabilities.template.available ? capabilities.template.toolMarkers ? 'Шаблон: есть разметка Tools' :
+        'Шаблон: разметка Tools не найдена' : 'Шаблон Ollama не указан' : '';
+    const item = element('li', '', [name, quantization, size, supported, template].filter(Boolean).join(' · '));
     const refresh = element('button', '', 'Обновить');
     const remove = element('button', '', 'Удалить');
     refresh.type = remove.type = 'button';

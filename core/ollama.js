@@ -35,7 +35,15 @@ function capabilities(config, model = config.modelId) {
     .then(({ status, data }) => {
       if (status !== 200 || !Array.isArray(data?.capabilities)) return null;
       entry.expires = Date.now() + 300000;
-      return Object.fromEntries(capabilityKeys.map((name) => [name, data.capabilities.includes(name)]));
+      const result = Object.fromEntries(capabilityKeys.map((name) => [name, data.capabilities.includes(name)]));
+      const template = typeof data.template === 'string' && data.template.trim();
+      const embedded = data.model_info?.['tokenizer.chat_template'];
+      result.template = {
+        available: Boolean(template),
+        embedded: typeof embedded === 'string' && embedded.length > 0,
+        toolMarkers: Boolean(template && /\.Tools\b|\.ToolCalls\b|\btools\b|tool_call/i.test(template)),
+      };
+      return result;
     }).catch(() => null);
   if (capabilityCache.size >= 256) capabilityCache.delete(capabilityCache.keys().next().value);
   capabilityCache.set(key, entry);

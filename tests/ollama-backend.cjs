@@ -108,7 +108,10 @@ test('Ollama capabilities drive tool, thinking and image options and recover fro
       probes.push(body.model);
       assert.deepEqual(Object.keys(body), ['model']);
       return res.end(JSON.stringify({ capabilities: offered.slice(1).includes(body.model)
-        ? ['completion', 'tools', 'thinking', 'vision'] : ['completion'] }));
+        ? ['completion', 'tools', 'thinking', 'vision'] : ['completion'],
+        template: body.model === 'native' ? '{{ if .Tools }}{{ end }}' : '{{ .Prompt }}',
+        model_info: { 'tokenizer.chat_template': '{{ messages }}' },
+      }));
     }
     assert.equal(req.url, '/v1/chat/completions');
     calls.push(body);
@@ -139,6 +142,9 @@ test('Ollama capabilities drive tool, thinking and image options and recover fro
     assert.equal(calls.at(-1).messages[0].content, 'Проверка');
 
     await send('native');
+    const { capabilities } = require('../core/ollama');
+    assert.deepEqual((await capabilities(settings, 'native')).template, { available: true, embedded: true, toolMarkers: true });
+    assert.equal((await capabilities(settings, 'plain')).template.toolMarkers, false);
     assert.ok(calls.at(-1).tools.length);
     assert.equal(calls.at(-1).reasoning_effort, 'none');
     assert.ok(Array.isArray(calls.at(-1).messages[0].content));

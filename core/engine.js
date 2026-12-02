@@ -26,7 +26,7 @@ function writeState(st) {
     fs.writeFileSync(stateFile(), JSON.stringify(st, null, 2));
   } catch (e) { console.error('engine: writeState:', e); }
 }
-function currentMode() { return ollama.enabled(eng()) ? 'ollama' : readState().mode || 'wsl'; }
+function currentMode() { return ollama.enabled(eng()) ? 'ollama' : eng().localGguf ? 'local' : readState().mode || 'wsl'; }
 function setMode(mode) {
   const st = readState();
   st.mode = mode;
@@ -34,6 +34,7 @@ function setMode(mode) {
   writeState(st);
   return st;
 }
+let ggufChild;
 function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return false; } }
 
 // ---------- WSL ----------
@@ -90,7 +91,7 @@ function wslShell(command, { timeoutMs = 120000 } = {}) {
 function apiHostPort() {
   const e = eng();
   const st = readState();
-  if (!ollama.enabled(e) && st.mode === 'local' && st.port) return { host: st.host || '127.0.0.1', port: st.port };
+  if (!e.localGguf && !ollama.enabled(e) && st.mode === 'local' && st.port) return { host: st.host || '127.0.0.1', port: st.port };
   return { host: e.host, port: e.port };
 }
 function apiBase() {
@@ -146,7 +147,7 @@ async function status() {
       pid = fs.readFileSync(pidFile, 'utf8').trim() || null;
     } catch (err) { /* нет pidfile */ }
   }
-  return { running, modelLoaded: !!model, ok, model, ctx, host, port, pid, mode: st.mode || 'wsl' };
+  return { running, modelLoaded: !!model, ok, model, ctx, host, port, pid, mode: e.localGguf ? 'local' : st.mode || 'wsl' };
 }
 
 async function waitForReady(timeoutMs) {
@@ -163,34 +164,61 @@ async function waitForReady(timeoutMs) {
 async function startLocal(opts = {}) {
   const e = eng();
   const st = readState();
+  const selection = e.localGguf;
   const command = opts.command || st.command || e.localCommand;
-  const host = opts.host || st.host || '127.0.0.1';
-  const port = opts.port || st.port || e.port;
+  const host = selection ? e.host : opts.host || st.host || '127.0.0.1';
+  const port = selection ? e.port : opts.port || st.port || e.port;
   const cur = await status();
+  if (selection && cur.running && (!st.gguf || st.gguf !== selection.model || !st.pid || !pidAlive(st.pid))) {
+    throw new Error('Порт выбранного llama-server уже занят. Завершите другое приложение, использующее порт ' + port);
+  }
   if (cur.running && cur.modelLoaded && !opts.force) return { started: false, reused: true, status: cur };
-  if (!command) throw new Error('engine: не задана команда (engine.localCommand)');
+  if (!selection && !command) throw new Error('engine: не задана команда (engine.localCommand)');
   const st0 = st;
-  if (st0.pid && pidAlive(st0.pid)) {
+  if (st0.pid && (!selection || ggufChild?.pid === st0.pid) && pidAlive(st0.pid)) {
     try { process.kill(st0.pid, 'SIGTERM'); } catch (err) { /* ignore */ }
   }
   const logFile = path.join(root(), 'data', 'local-server.log');
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  const argv = selection ? require('./local-gguf').argv(selection) : command.split(/\s+/).filter(Boolean);
   const logFd = fs.openSync(logFile, 'a');
-  let argv = command.split(/\s+/).filter(Boolean);
   // На Windows spawn без shell не резолвит node.exe из PATH — подменяем на текущий runtime.
   if (/^node(\.exe)?$/i.test(argv[0])) argv[0] = process.execPath;
-  const child = spawn(argv[0], argv.slice(1), { cwd: root(), stdio: ['ignore', logFd, logFd], detached: true });
+  let child;
+  try { child = spawn(argv[0], argv.slice(1), { cwd: selection ? path.dirname(argv[0]) : root(), stdio: ['ignore', logFd, logFd], detached: true }); }
+  finally { fs.closeSync(logFd); }
+  if (selection) {
+    ggufChild = child;
+    child.once('exit', () => { if (ggufChild === child) ggufChild = null; });
+  }
   child.unref();
   child.on('error', (e) => {
     console.error('engine: startLocal child error:', e);
   });
-  writeState({ mode: 'local', pid: child.pid, host, port, command, log: logFile, startedAt: Date.now() });
+  writeState({ mode: 'local', pid: child.pid, host, port, command, gguf: selection?.model, log: logFile, startedAt: Date.now() });
+  if (selection) {
+    const deadline = Date.now() + (e.readyTimeoutSec || 300) * 1000;
+    while (Date.now() < deadline && ggufChild === child && child.pid && child.exitCode === null) {
+      const current = await status();
+      if (current.model === path.basename(selection.model, path.extname(selection.model))) {
+        return { started: true, pid: child.pid, status: current };
+      }
+      await sleep(600);
+    }
+    if (ggufChild === child) stopOwnedGguf();
+    throw new Error('llama-server не загрузил выбранный GGUF. Проверьте data/local-server.log');
+  }
   const s = await waitForReady((e.readyTimeoutSec || 300) * 1000);
   return { started: true, reused: false, pid: child.pid, status: s };
 }
 
 async function stopLocal() {
   const st = readState();
+  const selection = eng().localGguf;
+  if (selection && (st.gguf !== selection.model || !st.pid || !pidAlive(st.pid))) return { stopped: true };
+  if (selection && ggufChild?.pid !== st.pid) {
+    throw new Error('Для завершения этого llama-server закройте его вручную.');
+  }
   if (st.pid && pidAlive(st.pid)) {
     try { process.kill(st.pid, 'SIGTERM'); } catch (e) { /* ignore */ }
   }
@@ -278,8 +306,12 @@ async function stop() {
   return stopWsl();
 }
 
+function stopOwnedGguf() {
+  try { ggufChild?.kill(); } catch { /* The selected process may already have exited. */ }
+}
+
 module.exports = {
   status, start, stop, health, wslShell, wslProjectRoot,
-  currentMode, setMode, startLocal, stopLocal, readState, writeState,
+  currentMode, setMode, startLocal, stopLocal, stopOwnedGguf, readState, writeState,
 };
 

@@ -88,7 +88,8 @@ $root = Join-Path $env:LOCALAPPDATA 'LokalAI'
 $app = Join-Path $root 'app'
 $previousConfig = Join-Path $app 'config\config.json'
 $old = if (Test-Path $previousConfig) { Get-Content $previousConfig -Raw -Encoding UTF8 | ConvertFrom-Json }
-if ((Test-Path $app) -and (!$old -or $old.engine.backend -ne 'ollama')) {
+$previousOllama = if ($old.engine.localGguf) { $old.engine.previousGgufEngine } else { $old.engine }
+if ((Test-Path $app) -and (!$old -or $previousOllama.backend -ne 'ollama')) {
     throw 'The existing install directory does not contain a managed Ollama installation.'
 }
 function Assert-LokalAIClosed([string]$AppPath) {
@@ -126,7 +127,7 @@ if ($result -eq 'RestartRequired') {
 if ($result -ne 'Ready') { exit 20 }
 $progress.RestartBoot = $null
 Save-SetupProgress $resumeFile $progress
-$port = if ($old) { [int]$old.engine.port } else { 11435 }
+$port = if ($old) { [int]$previousOllama.port } else { 11435 }
 while ($true) {
     try {
         $url = Start-Ollama $port
@@ -140,7 +141,7 @@ while ($true) {
     }
 }
 if (!$hasModel) {
-    $Model = if ($old -and $old.engine.modelId) { $old.engine.modelId } elseif ($old) { 'none' } else { Choose-Model }
+    $Model = if ($old -and $previousOllama.modelId) { $previousOllama.modelId } elseif ($old) { 'none' } else { Choose-Model }
 }
 try {
     if ($Model -ne 'none') {
@@ -157,7 +158,7 @@ try {
     } else { $Model = '' }
 } catch {
     Write-Warning ('The model was not downloaded. LokalAI setup will continue. Add the model later under Settings. ' + $_.Exception.Message)
-    $Model = if ($old -and $old.engine.modelId) { $old.engine.modelId } else { '' }
+    $Model = if ($old -and $previousOllama.modelId) { $previousOllama.modelId } else { '' }
 }
 
 $progress.Model = if ($Model) { $Model } else { 'none' }
@@ -186,14 +187,15 @@ try {
     if ($old -and (Test-Path (Join-Path $app 'runtime\tessdata'))) {
         Copy-Item (Join-Path $app 'runtime\tessdata') (Join-Path $stage 'runtime') -Recurse
     }
-    $config.engine | Add-Member -Force -NotePropertyName backend -NotePropertyValue 'ollama'
-    $config.engine | Add-Member -Force -NotePropertyName container -NotePropertyValue 'lokalai-ollama'
-    $config.engine | Add-Member -Force -NotePropertyName dockerExecutable -NotePropertyValue $script:Docker
-    $config.engine | Add-Member -Force -NotePropertyName dockerContext -NotePropertyValue 'desktop-linux'
-    $config.engine.host = '127.0.0.1'
-    $config.engine.port = $port
-    $config.engine.apiKey = ''
-    $config.engine.modelId = $Model
+    $ollamaConfig = if ($config.engine.localGguf) { $config.engine.previousGgufEngine } else { $config.engine }
+    $ollamaConfig | Add-Member -Force -NotePropertyName backend -NotePropertyValue 'ollama'
+    $ollamaConfig | Add-Member -Force -NotePropertyName container -NotePropertyValue 'lokalai-ollama'
+    $ollamaConfig | Add-Member -Force -NotePropertyName dockerExecutable -NotePropertyValue $script:Docker
+    $ollamaConfig | Add-Member -Force -NotePropertyName dockerContext -NotePropertyValue 'desktop-linux'
+    $ollamaConfig.host = '127.0.0.1'
+    $ollamaConfig.port = $port
+    $ollamaConfig.apiKey = ''
+    $ollamaConfig.modelId = $Model
     if (!$old) {
         $config.engine.contextSize = 8192
         $config.limits.defaultTokenBudget = 6000

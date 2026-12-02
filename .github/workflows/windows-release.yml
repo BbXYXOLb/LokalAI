@@ -117,6 +117,9 @@ jobs:
           sha256sum LokalAI-Update-win-x64.json.gz >> SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
           unzip -tq LokalAI-Setup-win-x64.zip
+          fixture=$(mktemp -d)
+          unzip -q LokalAI-Setup-win-x64.zip -d "$fixture"
+          node ../tests/packaged-telegram.cjs "$fixture"
           cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:

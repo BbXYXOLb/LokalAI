@@ -297,7 +297,7 @@
             <label><input id="ollama-structured-tools" type="checkbox"> Инструменты через структурированный JSON (экспериментально)</label>
             <button type="button" id="ollama-update-engine">Обновить нативную Ollama</button>
             <p id="ollama-update-status" role="status"></p>
-          </div><p id="engine-note" role="status"></p></article>
+          </div><div class="button-row"><button type="button" id="gguf-select">Импорт GGUF через llama.cpp</button><button type="button" id="gguf-restore" hidden>Вернуть предыдущий движок</button></div><p id="gguf-status" role="status"></p><p id="engine-note" role="status"></p></article>
           <form id="remote-settings" class="card settings-card">
             <h2>Remote control</h2>
             <label for="remote-mode">Режим подключения</label>
