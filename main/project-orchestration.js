@@ -88,11 +88,12 @@ function toolSet(run, task, signal, observed, manager, reads) {
   const fileTools = createFsTools({ sandboxRoot: root, maxReadChars: 6000, check: scope.check });
   const relativePath = (file) => file === '.' ? '.' : planPath(file, root);
   const registry = createRegistry();
-  for (const tool of fileTools.filter(({ name }) => ['fs.read', 'fs.write'].includes(name))) {
-    const writing = tool.name === 'fs.write';
+  for (const tool of fileTools.filter(({ name }) => ['fs.read', 'fs.write', 'fs.edit'].includes(name))) {
+    const writing = tool.name !== 'fs.read';
+    const editing = tool.name === 'fs.edit';
     registry.register({
       ...tool, parallel: false,
-      description: writing ? 'Запиши один из артефактов этапа целиком' : 'Прочитай файл внутри рабочей директории проекта',
+      description: editing ? tool.description + ' Только артефакты этапа.' : writing ? 'Запиши один из артефактов этапа целиком' : 'Прочитай файл внутри рабочей директории проекта',
       run(args) {
         const scope = current();
         let file;
@@ -101,10 +102,10 @@ function toolSet(run, task, signal, observed, manager, reads) {
           file = task.artifacts.find((candidate) =>
             process.platform === 'win32' ? candidate.toLowerCase() === file.toLowerCase() : candidate === file);
           if (!file) throw new Error('Файл вне области записи этапа');
-          scope.check(file, 'write');
-          if (Buffer.byteLength(args.content) > maxFile) throw new Error('Размер файла превышает 1 МБ');
+          scope.check(file, editing ? 'edit' : 'write');
+          if (!editing && Buffer.byteLength(args.content) > maxFile) throw new Error('Размер файла превышает 1 МБ');
         }
-        const before = fileData(root, file, writing, scope);
+        const before = fileData(root, file, writing && !editing, scope);
         if (!writing) {
           if (reads.get(file) === before.hash) return { path: file, unchanged: true, hash: before.hash };
           reads.set(file, before.hash);
@@ -187,11 +188,11 @@ function toolSet(run, task, signal, observed, manager, reads) {
       blockedPatterns: config.getConfig().safety?.blockedCommandPatterns })[0];
     registry.register({
       ...tool, restrictedToSafe: true,
-      description: 'Проверенная терминальная операция чтения: буквальный поиск или список отслеживаемых файлов Git. Для обычного поиска используй fs.search.',
+      description: 'Проверенные операции чтения и проверка синтаксиса node --check. Для поиска используй fs.search, для правок — fs.edit.',
       run(args, context) {
         current();
         const safe = tool.safeCommand(args);
-        if (!safe || context?.safeOnly !== safe.key) throw new Error('В этапе разрешены только проверенные операции чтения');
+        if (!safe || context?.safeOnly !== safe.key) throw new Error('В этапе разрешены только проверенные операции без исполнения кода проекта');
         return tool.run(args, context);
       },
     });

@@ -444,12 +444,13 @@ test('аудит читает, перечисляет и ищет вне спи�
   manager.set(id, { read: true, list: true, edit: true, create: true });
   const convId = store.createConversation();
   manager.bind(convId, id);
+  fs.writeFileSync(path.join(root, 'audit.txt'), 'Черновик');
   const responses = [
     ['fs.list', { path: 'backend' }],
     ['fs.read', { path: 'PROJECT_MAP.md' }],
     ['fs.search', { path: 'backend', query: 'class Lecture' }],
-    ['fs.write', { path: 'backend/app/models.py', content: 'запрещено' }],
-    ['fs.write', { path: 'audit.txt', content: 'Проверены PROJECT_MAP.md и backend/app/models.py' }],
+    ['fs.edit', { path: 'backend/app/models.py', before: 'class Lecture', after: 'запрещено' }],
+    ['fs.edit', { path: 'audit.txt', before: 'Черновик', after: 'Проверены PROJECT_MAP.md и backend/app/models.py' }],
   ];
   let count = 0;
   const checks = [/backend\/app/, /обзор/, /class Lecture/, /вне области записи/, /audit.txt/];

@@ -12,10 +12,8 @@ const path = require('path');
 
 // p лежит в корне root (Windows — case-insensitive сравнение).
 function absUnder(p, root) {
-  const r = path.resolve(root);
-  const p2 = path.resolve(p);
-  if (p2 === r) return true;
-  return p2.toLowerCase().startsWith(r.toLowerCase() + path.sep);
+  const relative = path.relative(root, p);
+  return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
 }
 
 function inRoots(resolved, roots) {
@@ -125,6 +123,64 @@ function createFsTools(opts = {}) {
           } finally { fs.closeSync(fd); }
         } else fs.writeFileSync(resolved, args.content, 'utf8');
         return { path: resolved, bytes: Buffer.byteLength(args.content) };
+      },
+    },
+    {
+      name: 'fs.edit',
+      description: 'Замени один точный фрагмент существующего UTF-8 файла. Если совпадений ноль или несколько, файл сохраняется без изменений.',
+      inputSchema: {
+        type: 'object',
+        properties: { path: { type: 'string' }, before: { type: 'string' }, after: { type: 'string' } },
+        required: ['path', 'before', 'after'],
+      },
+      run({ path: file, before, after }) {
+        if (!before || before === after || before.includes('\0') || after.includes('\0') ||
+            Buffer.byteLength(before) + Buffer.byteLength(after) > 1024 * 1024) {
+          throw new Error('Укажите непустой исходный фрагмент и отличающуюся замену до 1 МБ');
+        }
+        const target = checkRead(file);
+        checkWrite(target, 'edit');
+        function verify(fd) {
+          checkRead(target);
+          checkWrite(target, 'edit');
+          const info = fs.lstatSync(target);
+          const opened = fs.fstatSync(fd);
+          if (!info.isFile() || info.nlink !== 1 || opened.ino !== info.ino || opened.dev !== info.dev ||
+              path.relative(target, fs.realpathSync.native(target)) !== '' || info.size > 1024 * 1024) {
+            throw new Error('Редактирование требует обычный файл без ссылок размером до 1 МБ');
+          }
+        }
+        if (!fs.lstatSync(target).isFile()) throw new Error('Для редактирования нужен обычный файл');
+        const fd = fs.openSync(target, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+        try {
+          verify(fd);
+          const size = fs.fstatSync(fd).size;
+          if (size > 1024 * 1024) throw new Error('Файл превышает 1 МБ');
+          const bytes = Buffer.alloc(size);
+          if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== bytes.length) {
+            throw new Error('Файл изменился во время чтения');
+          }
+          const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+          if (content.includes('\0')) throw new Error('Ожидается текстовый файл UTF-8');
+          const offset = content.indexOf(before);
+          if (offset < 0 || content.indexOf(before, offset + 1) >= 0) {
+            throw new Error('Нужно ровно одно совпадение. Прочитайте файл и уточните исходный фрагмент.');
+          }
+          const result = Buffer.from(content.slice(0, offset) + after + content.slice(offset + before.length), 'utf8');
+          if (result.length > 1024 * 1024) throw new Error('Результат редактирования превышает 1 МБ');
+          verify(fd);
+          const latest = Buffer.alloc(bytes.length);
+          if (fs.fstatSync(fd).size !== bytes.length || fs.readSync(fd, latest, 0, latest.length, 0) !== bytes.length ||
+              !latest.equals(bytes)) throw new Error('Файл изменился после чтения');
+          let written = 0;
+          while (written < result.length) {
+            const count = fs.writeSync(fd, result, written, result.length - written, written);
+            if (!count) throw new Error('Запись файла прервана');
+            written += count;
+          }
+          fs.ftruncateSync(fd, result.length);
+          return { path: target, replacements: 1, bytes: result.length };
+        } finally { fs.closeSync(fd); }
       },
     },
     {
