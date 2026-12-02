@@ -764,6 +764,11 @@ function registerIpc() {
       return { ok: false, error: 'Не удалось подключиться к хосту. ' + error.message };
     }
   });
+  handle('documents:setup', async (evt) => {
+    if (!fromMainFrame(evt) || process.platform !== 'win32') return { ok: false };
+    const error = await shell.openPath(path.join(config.ROOT, 'launcher', 'Install-Documents.cmd'));
+    return error ? { ok: false, error } : { ok: true };
+  });
   handle('documents:attach', async (evt, payload) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame ||
         currentAbort || remoteSettings.mode === 'client' || remoteConversation(currentConvId)) return { ok: false, error: 'Вложения недоступны в текущем диалоге' };
@@ -876,6 +881,7 @@ function registerIpc() {
     return {
       name: cfg.app.name,
       version: app.getVersion(),
+      canInstallDocuments: process.platform === 'win32' && fs.existsSync(path.join(config.ROOT, 'installer', 'Runtime.ps1')),
       modelId: cfg.engine.modelId,
       contextSize: cfg.engine.contextSize,
       convId: currentConvId,

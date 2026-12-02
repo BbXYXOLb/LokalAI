@@ -11,6 +11,7 @@ const INVOKE_CHANNELS = [
   'remote:save',
   'remote:check',
   'documents:attach',
+  'documents:setup',
   'browser:settings',
   'browser:save',
   'models:settings',

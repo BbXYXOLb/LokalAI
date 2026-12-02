@@ -2,6 +2,9 @@
 param(
     [string]$Model,
     [switch]$SkipDocumentDependencies,
+    [switch]$LibreOffice,
+    [switch]$Tesseract,
+    [switch]$PythonPdf,
     [switch]$NoLaunch
 )
 $ErrorActionPreference = 'Stop'
@@ -11,22 +14,6 @@ $OutputEncoding = [Console]::OutputEncoding
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 . (Join-Path $PSScriptRoot 'Runtime.ps1')
-
-function Refresh-Path {
-    $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-    $user = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $env:Path = "$machine;$user;$env:Path"
-}
-
-function Install-Package([string]$Id, [string[]]$Options = @()) {
-    $ErrorActionPreference = 'Continue'
-    & winget list --id $Id --exact --source winget --accept-source-agreements *> $null
-    if ($LASTEXITCODE -eq 0) { return }
-    $ErrorActionPreference = 'Stop'
-    Invoke-Checked 'winget' (@('install','--id',$Id,'--exact','--source','winget',
-        '--accept-source-agreements','--accept-package-agreements','--disable-interactivity') + $Options)
-    Refresh-Path
-}
 
 function Test-Docker {
     $ErrorActionPreference = 'Continue'
@@ -58,7 +45,14 @@ function Start-Docker {
         $ErrorActionPreference = 'Stop'
         if ($wslStatus -ne 0) {
             Write-Host 'Preparing WSL 2. Approve the Windows elevation prompt.'
-            $process = Start-Process $wsl -ArgumentList '--install','--no-distribution' -Verb RunAs -PassThru -Wait
+            try {
+                $process = Start-Process $wsl -ArgumentList '--install','--no-distribution' -Verb RunAs -PassThru -Wait
+            } catch {
+                if ($_.Exception.NativeErrorCode -eq 1223) {
+                    throw 'Windows elevation was cancelled (1223). Run Setup again to resume WSL installation.'
+                }
+                throw
+            }
             if ($process.ExitCode -notin @(0, 3010)) { throw "WSL installation failed: $($process.ExitCode)" }
             throw 'Restart Windows if requested and run this installer again to continue after WSL setup.'
         }
@@ -97,7 +91,11 @@ function Start-Ollama([int]$Port) {
         }
         Invoke-Checked $script:Docker @('--context','desktop-linux','start',$container)
     } else {
-        Invoke-Checked $script:Docker @('--context','desktop-linux','pull',$image)
+        $ErrorActionPreference = 'Continue'
+        & $script:Docker --context desktop-linux image inspect $image *> $null
+        $cachedImage = $LASTEXITCODE -eq 0
+        $ErrorActionPreference = 'Stop'
+        if (!$cachedImage) { Invoke-Checked $script:Docker @('--context','desktop-linux','pull',$image) }
         Invoke-Checked $script:Docker @('--context','desktop-linux','run','--detach','--restart','unless-stopped',
             '--label','app.lokalai.managed=ollama','--name',$container,'--publish',$binding,
             '--mount',"type=volume,source=$volume,target=/root/.ollama",'--env','OLLAMA_CONTEXT_LENGTH=8192',$image)
@@ -164,9 +162,12 @@ if ($Model -ne 'none') {
         throw 'Enter a valid Ollama model identifier.'
     }
     if ($Model -notlike '*:*') { $Model += ':latest' }
-    Invoke-Checked $script:Docker @('--context','desktop-linux','exec','-e','OLLAMA_HOST=127.0.0.1:11434','lokalai-ollama','ollama','pull',$Model)
     $models = (Invoke-RestMethod "$url/api/tags" -TimeoutSec 5).models
-    if ($Model -notin @($models.name)) { throw 'The downloaded model is not listed by Ollama.' }
+    if ($Model -notin @($models.name)) {
+        Invoke-Checked $script:Docker @('--context','desktop-linux','exec','-e','OLLAMA_HOST=127.0.0.1:11434','lokalai-ollama','ollama','pull',$Model)
+        $models = (Invoke-RestMethod "$url/api/tags" -TimeoutSec 5).models
+        if ($Model -notin @($models.name)) { throw 'The downloaded model is not listed by Ollama.' }
+    }
 } else { $Model = '' }
 
 Write-Host 'Step 2/3: Application runtime and supporting tools'
@@ -178,43 +179,17 @@ try {
     foreach ($item in @('core','config','main','renderer','telegram','launcher','package.json','package-lock.json','STABILITY_0.3.0_RU.md','tests')) {
         Copy-Item (Join-Path $source $item) -Destination $stage -Recurse
     }
-    Install-Node $stage $downloads
+    New-Item -ItemType Directory -Force -Path (Join-Path $stage 'installer') | Out-Null
+    Copy-Item (Join-Path $PSScriptRoot 'Runtime.ps1') (Join-Path $stage 'installer')
+    $cache = Join-Path $root 'cache'
+    Install-Node $stage $downloads -Cache $cache
     Remove-SetupDirectory $downloads
-    Install-AppDependencies $stage
+    Install-AppDependencies $stage -Cache $cache
 
-    $documentTools = $null
-    if (!$SkipDocumentDependencies) {
-        Install-Package 'TheDocumentFoundation.LibreOffice'
-        Install-Package 'UB-Mannheim.TesseractOCR'
-        Install-Package 'Python.Python.3.12'
-        $python = @(
-            (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'),
-            (Join-Path $env:ProgramFiles 'Python312\python.exe')
-        ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-        if (!$python) { throw 'Python 3.12 was not found. Install it or run Setup with -SkipDocumentDependencies.' }
-        Invoke-Checked $python @('-m','pip','install','--disable-pip-version-check','PyMuPDF==1.26.6')
-        $tesseract = Join-Path $env:ProgramFiles 'Tesseract-OCR\tesseract.exe'
-        if (!(Test-Path $tesseract)) { $tesseract = (Get-Command tesseract.exe -ErrorAction Stop).Source }
-        $ocr = Join-Path $stage 'runtime\tessdata'
-        New-Item -ItemType Directory -Path $ocr -Force | Out-Null
-        Copy-Item (Join-Path (Split-Path $tesseract -Parent) 'tessdata\eng.traineddata') $ocr
-        $russian = Join-Path $ocr 'rus.traineddata'
-        Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/rus.traineddata' -OutFile $russian
-        if ((Get-FileHash $russian -Algorithm SHA256).Hash -ne 'e16e5e036cce1d9ec2b00063cf8b54472625b9e14d893a169e2b0dedeb4df225') {
-            throw 'Russian OCR data SHA-256 verification failed.'
-        }
-        $documentTools = @{
-            python = $python
-            tesseract = $tesseract
-            pdfBackend = 'pymupdf'
-            tessdataDir = 'runtime/tessdata'
-        }
-    }
     Write-Host 'Step 3/3: Install LokalAI and create a shortcut'
     $config = if ($old) { $old } else { Get-Content (Join-Path $stage 'config\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json }
     $config.app.version = (Get-Content (Join-Path $stage 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
-    if ($documentTools) { $config | Add-Member -Force -NotePropertyName documents -NotePropertyValue $documentTools }
-    elseif ($old -and (Test-Path (Join-Path $app 'runtime\tessdata'))) {
+    if ($old -and (Test-Path (Join-Path $app 'runtime\tessdata'))) {
         Copy-Item (Join-Path $app 'runtime\tessdata') (Join-Path $stage 'runtime') -Recurse
     }
     $config.engine | Add-Member -Force -NotePropertyName backend -NotePropertyValue 'ollama'
@@ -246,6 +221,14 @@ try {
     } catch {
         if ($backup -and !(Test-Path $app)) { Move-Item $backup $app }
         throw
+    }
+
+    if (!$SkipDocumentDependencies -and ($LibreOffice -or $Tesseract -or $PythonPdf)) {
+        try {
+            & (Join-Path $app 'launcher\Install-Documents.ps1') -LibreOffice:$LibreOffice -Tesseract:$Tesseract -PythonPdf:$PythonPdf
+        } catch {
+            Write-Warning ('Optional components are incomplete. LokalAI is installed. ' + $_.Exception.Message) -WarningAction Continue
+        }
     }
 
     $shell = New-Object -ComObject WScript.Shell

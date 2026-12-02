@@ -254,6 +254,11 @@
       <section id="page-settings" class="page collection-page" hidden>
         <div class="section-heading"><h1>Настройки</h1><div class="button-row"><button data-page="generation">Контекст и генерация</button><button data-page="project-permissions">Рабочие директории</button></div></div>
         <div class="page-content">
+          <article class="card settings-card" id="document-setup-card" hidden>
+            <h2>Обработка документов</h2>
+            <button type="button" id="document-setup">Установить компоненты документов</button>
+            <p id="document-setup-status" role="status"></p>
+          </article>
           <article class="card settings-card"><h2>Диагностика</h2>
             <label><input id="diagnostic-verbose" type="checkbox"> Расширенное логирование</label>
             <button type="button" id="diagnostic-open">Открыть папку журналов</button>

@@ -17,8 +17,17 @@ const maxInput = 25 * 1024 * 1024;
 const maxFlat = 40 * 1024 * 1024;
 const formatOf = (file) => path.extname(file).slice(1).toLowerCase();
 
+async function documentSettings() {
+  const configured = config.getConfig().documents;
+  if (process.platform !== 'win32') return configured || {};
+  try {
+    const installed = JSON.parse(await fs.readFile(config.resolvePath('data/document-tools.json'), 'utf8'));
+    return { ...configured, ...installed };
+  } catch { return configured || {}; }
+}
+
 async function executable(name) {
-  const override = process.env['LOKALAI_' + name.toUpperCase()] || config.getConfig().documents?.[name];
+  const override = process.env['LOKALAI_' + name.toUpperCase()] || (await documentSettings())[name];
   if (override) return override;
   if (name === 'soffice' && process.platform === 'win32') {
     for (const root of [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean)) {
@@ -165,7 +174,7 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
       let text;
       if (format === 'pdf') {
         const range = pageRange(firstPage, lastPage);
-        text = config.getConfig().documents?.pdfBackend === 'pymupdf'
+        text = (await documentSettings()).pdfBackend === 'pymupdf'
           ? await runPdf(dir, { operation: 'read', input: copy, first: firstPage, last: lastPage })
           : await command('pdftotext', ['-layout', '-enc', 'UTF-8', ...range, copy, '-']);
       } else {
@@ -188,7 +197,7 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
         const target = path.join(dir, 'ocr');
         const range = pageRange(page, page);
         image = target + '.png';
-        if (config.getConfig().documents?.pdfBackend === 'pymupdf') {
+        if ((await documentSettings()).pdfBackend === 'pymupdf') {
           await runPdf(dir, { operation: 'raster', input: copy, output: image, page });
         } else {
           await command('pdftoppm', [...range, '-scale-to', '2500', '-singlefile', '-png', copy, target]);
@@ -202,7 +211,7 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
         if (check) await fs.writeFile(image, readCheckedFile(check, source, maxInput), { flag: 'wx' });
         else await fs.copyFile(source, image);
       }
-      const tessdata = config.getConfig().documents?.tessdataDir;
+      const tessdata = (await documentSettings()).tessdataDir;
       const languageFiles = tessdata ? ['--tessdata-dir', config.resolvePath(tessdata)] : [];
       const text = await command('tesseract', [image, 'stdout', ...languageFiles, '-l', lang]);
       return { page, content: text.slice(0, 20000), truncated: text.length > 20000 };

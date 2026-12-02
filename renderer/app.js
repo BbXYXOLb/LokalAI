@@ -1322,6 +1322,11 @@ run(async () => {
   const ready = await invoke('app:ready');
   remoteReadOnly = ready.remoteReadOnly !== false;
   remoteChatUrl = ready.remoteChatUrl || '';
+  $('#document-setup-card').hidden = !ready.canInstallDocuments;
+  $('#document-setup').onclick = () => run(async () => {
+    const result = await invoke('documents:setup');
+    $('#document-setup-status').textContent = result.ok ? 'Продолжите в окне установки компонентов.' : result.error || 'Установка недоступна.';
+  });
   $('#app-version').textContent = ready.version ? 'v' + ready.version : '';
   displayHistory(ready);
   switching = false;
