@@ -3,9 +3,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const { readCheckedFile } = require('../workspace-permissions');
 
-// The approved subset runs an OS executable directly. The original shell string
-// is never executed on this path, even if a file changes after approval.
+// The approved subset executes explicit arguments or a bounded literal search.
+// The original shell command is never executed on this path.
 function words(command) {
   if (typeof command !== 'string' || command.length > 2000 || /[\x00-\x1f&|<>^%!`$;'()]/.test(command)) return null;
   const tokens = command.trim().match(/(?:[^\s"]|"[^"]*")+/g);
@@ -55,6 +56,7 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
     let executable;
     let argv;
     let git = false;
+    let findstr;
     if (platform === 'win32' && /^(?:findstr)(?:\.exe)?$/i.test(name)) {
       const flags = [];
       const paths = [];
@@ -75,8 +77,7 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       const inputs = paths.flatMap((file) => filesFor(scope, cwd, file, flags.includes('/s')));
       // Do not let findstr expand paths or interpret patterns as options/regex.
       if (inputs.length > 60 || inputs.some((file) => /[*?]/.test(path.basename(file)))) return null;
-      executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'findstr.exe');
-      argv = ['/l', ...flags.filter((flag) => flag !== '/s' && flag !== '/l'), '/c:' + pattern, ...inputs];
+      findstr = { files: inputs, pattern, ignoreCase: flags.includes('/i'), numbers: flags.includes('/n') };
     } else if (platform !== 'win32' && name === 'grep' && args[0] === '-F' && args.length >= 3 && args.length <= 14 && !args[1].startsWith('-')) {
       const inputs = args.slice(2).flatMap((file) => filesFor(scope, cwd, file, false));
       if (inputs.length > 60) return null;
@@ -100,10 +101,32 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       argv = ['--no-pager', '--no-optional-locks', '--git-dir=' + dotGit, '--work-tree=' + cwd, '-c', 'core.fsmonitor=false', 'ls-files', '--cached'];
     } else return null;
     const key = createHash('sha256').update(JSON.stringify([cwd, tokens])).digest('hex');
-    return { executable, argv, cwd, key, git };
+    return { executable, argv, cwd, key, git, findstr };
   } catch {
     return null;
   }
 }
 
-module.exports = { safeCommand };
+function runLiteralSearch(request, scope, limit, signal) {
+  const pattern = request.ignoreCase ? request.pattern.toLowerCase() : request.pattern;
+  let stdout = '';
+  let matched = false;
+  let read = 0;
+  for (const file of request.files) {
+    signal?.throwIfAborted();
+    const bytes = readCheckedFile(scope.check, file, Math.min(2 * 1024 * 1024, 8 * 1024 * 1024 - read));
+    read += bytes.length;
+    const encoding = bytes[0] === 255 && bytes[1] === 254 ? 'utf-16le' :
+      bytes[0] === 254 && bytes[1] === 255 ? 'utf-16be' : 'utf-8';
+    const lines = new TextDecoder(encoding, { fatal: true }).decode(bytes).split(/\r?\n/);
+    for (const [index, line] of lines.entries()) {
+      if (!(request.ignoreCase ? line.toLowerCase() : line).includes(pattern)) continue;
+      matched = true;
+      if (stdout.length >= limit) continue;
+      stdout += (request.files.length > 1 ? file + ':' : '') + (request.numbers ? index + 1 + ':' : '') + line + '\n';
+    }
+  }
+  return { stdout, exit: matched ? 0 : 1 };
+}
+
+module.exports = { safeCommand, runLiteralSearch };

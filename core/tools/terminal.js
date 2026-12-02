@@ -3,7 +3,7 @@
 // Интерактивные сессии (node-pty) — позже; здесь только run(cmd) → {stdout,stderr,exit}.
 const path = require('path');
 const { exec, execFile } = require('child_process');
-const { safeCommand } = require('./safe-terminal');
+const { safeCommand, runLiteralSearch } = require('./safe-terminal');
 
 function isBlocked(cmd, patterns) {
   const c = ' ' + String(cmd).replace(/\s+/g, ' ').trim() + ' ';
@@ -38,6 +38,11 @@ function createTerminalTools(opts = {}) {
       if (opts.check && !safe) opts.check(cwd, 'git');
       opts.protect?.(cwd, 'terminal');
       const t0 = Date.now();
+      if (safe?.findstr) {
+        const result = runLiteralSearch(safe.findstr, opts.scope, maxOutputChars, opts.signal);
+        resolve({ ...result, stdout: trimOutput(result.stdout), stderr: '', ms: Date.now() - t0 });
+        return;
+      }
       const environment = safe?.git ? {
         ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))),
         GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',

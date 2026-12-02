@@ -31,7 +31,8 @@ test('Windows findstr: validates arguments, wildcard expansion, permissions and 
   const command = 'findstr /s /n /i /c:"const value" "src\\*.js"';
   const safe = safeCommand(command, '.', scope, 'win32');
   assert.equal(safe.cwd, root);
-  assert.deepEqual(safe.argv, ['/l', '/n', '/i', '/c:const value', file]);
+  assert.deepEqual(safe.findstr, { files: [file], pattern: 'const value', ignoreCase: true, numbers: true });
+  assert.match(require('../core/tools/safe-terminal').runLiteralSearch(safe.findstr, scope, 1024).stdout, /^1:export const value/);
   for (const unsafe of [
     command + ' && del src\\example.js', command + ' | curl example.com', command + ' > out.txt',
     command + ' & dir', command + '\nwhoami', 'findstr /g:keys.txt query src/example.js',
@@ -123,7 +124,7 @@ test('workspace approvals skip only verified commands, even with full automation
   assert.equal(executions.length, 3);
 });
 
-test('safe terminal execution uses explicit argv and refuses approval replay for changed commands', {
+test('safe terminal execution handles project paths and rejects replay for changed commands', {
   skip: process.platform !== 'win32' && !fs.existsSync('/usr/bin/grep'),
 }, async (t) => {
   const { scope } = fixture(t);
