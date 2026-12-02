@@ -187,8 +187,13 @@ subscribe('workspace:draft', ({ convId, stepComplete, discard, content, reasonin
     activeTurn.message = null;
     return;
   }
-  if (stepComplete && activeTurn.message) {
-    chat.update(activeTurn.message, { streaming: false });
+  if (stepComplete) {
+    const current = activeTurn.message;
+    if (current) {
+      chat.update(current, { content: content ?? current.content, reasoning: reasoning ?? current.reasoning, streaming: false });
+    } else if (content || reasoning) {
+      appendMessage(row('assistant', content, { reasoning, model }));
+    }
     activeTurn.message = null;
     syncControls();
   } else {

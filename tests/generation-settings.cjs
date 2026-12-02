@@ -106,3 +106,22 @@ test('broken or truncated arguments are regenerated and no partial tool batch ex
   assert.equal(gen.repeated('repeat fragment '.repeat(7)), true);
   assert.equal(gen.repeated('normal text'), false);
 });
+
+test('пустой content с reasoning не завершает агентную задачу успешно', async () => {
+  const { createAgent } = require('../core/agent');
+  const { resolve } = require('../core/generation');
+  let calls = 0;
+  const agent = createAgent({
+    tools: { openai: () => [], call: async () => { throw new Error('Вызов инструмента не ожидался'); } },
+    generation: { ...resolve({}, 'normal', 16384), retries: 1 },
+    llm: { async chatComplete() {
+      calls++;
+      return { content: ' ', reasoning: 'Только рассуждение', finishReason: 'stop' };
+    } },
+  });
+  const result = await agent.run({ prompt: 'Сделай проверяемый отчёт' });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'llm-error');
+  assert.match(result.error, /пустой ответ/);
+  assert.equal(calls, 2);
+});

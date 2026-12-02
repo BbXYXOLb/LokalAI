@@ -131,6 +131,8 @@ async function main() {
     await page.getByText('Промежуточный черновик').waitFor();
     await page.locator('.msg.assistant summary').click();
     await page.getByText('Первое рассуждение').waitFor();
+    await page.evaluate(() => emitIPC('workspace:draft', { convId: 2, stepComplete: true, content: 'Этап без промежуточных событий IPC' }));
+    await page.getByText('Этап без промежуточных событий IPC').waitFor();
     await page.getByText('fs.read', { exact: true }).click();
     await page.getByText('Файл прочитан').waitFor();
     await page.getByText('Сжатие контекста', { exact: true }).click();
@@ -157,7 +159,7 @@ async function main() {
     await page.getByRole('heading', { name: 'Ответ' }).waitFor();
     await page.getByText('Скрытая секция').waitFor({ state: 'hidden' });
     assert.equal(await finalReasoning.getAttribute('open'), null);
-    assert.equal(await page.locator('.msg.assistant').count(), 2);
+    assert.equal(await page.locator('.msg.assistant').count(), 3);
     assert.equal(await page.locator('.hljs-keyword').textContent(), 'const');
     await page.getByRole('button', { name: 'Копировать', exact: true }).click();
     await page.getByText('Скопировано', { exact: true }).waitFor();

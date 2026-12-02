@@ -344,9 +344,11 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
           flush();
           finalReply = { content: reply.content, reasoning: reply.reasoning };
           if (!reply.aborted && reply.toolCalls?.length) {
-            if (finalReply.content || finalReply.reasoning) intermediateReplies.push(finalReply);
+            if (finalReply.content || finalReply.reasoning) {
+              intermediateReplies.push(finalReply);
+              publish('workspace:draft', { convId, model: modelLabel, stepComplete: true, ...finalReply });
+            }
             finalReply = {};
-            publish('workspace:draft', { convId, stepComplete: true });
           }
           return reply;
         } catch (error) {
@@ -368,9 +370,11 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       takeUpdates: delegated.takeUpdates,
       ackUpdates: delegated.ackUpdates,
       onUpdateIteration: () => {
-        if (finalReply.content || finalReply.reasoning) intermediateReplies.push(finalReply);
+        if (finalReply.content || finalReply.reasoning) {
+          intermediateReplies.push(finalReply);
+          publish('workspace:draft', { convId, stepComplete: true, model: modelLabel, ...finalReply });
+        }
         finalReply = {};
-        publish('workspace:draft', { convId, stepComplete: true, model: modelLabel });
       },
       autoRaiseBrowserLimit: false,
       redactErrors: remoteSafe,
