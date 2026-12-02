@@ -142,18 +142,23 @@ while ($true) {
 if (!$hasModel) {
     $Model = if ($old -and $old.engine.modelId) { $old.engine.modelId } elseif ($old) { 'none' } else { Choose-Model }
 }
-if ($Model -ne 'none') {
-    if ($Model -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]{0,140}(:[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$') {
-        throw 'Enter a valid Ollama model identifier.'
-    }
-    if ($Model -notlike '*:*') { $Model += ':latest' }
-    $models = (Invoke-RestMethod "$url/api/tags" -TimeoutSec 5).models
-    if ($Model -notin @($models.name)) {
-        Invoke-Checked $script:Docker @('--context','desktop-linux','exec','-e','OLLAMA_HOST=127.0.0.1:11434','lokalai-ollama','ollama','pull',$Model)
+try {
+    if ($Model -ne 'none') {
+        if ($Model -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]{0,140}(:[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$') {
+            throw 'Enter a valid Ollama model identifier.'
+        }
+        if ($Model -notlike '*:*') { $Model += ':latest' }
         $models = (Invoke-RestMethod "$url/api/tags" -TimeoutSec 5).models
-        if ($Model -notin @($models.name)) { throw 'The downloaded model is not listed by Ollama.' }
-    }
-} else { $Model = '' }
+        if ($Model -notin @($models.name)) {
+            Invoke-Checked $script:Docker @('--context','desktop-linux','exec','-e','OLLAMA_HOST=127.0.0.1:11434','lokalai-ollama','ollama','pull',$Model)
+            $models = (Invoke-RestMethod "$url/api/tags" -TimeoutSec 5).models
+            if ($Model -notin @($models.name)) { throw 'The downloaded model is not listed by Ollama.' }
+        }
+    } else { $Model = '' }
+} catch {
+    Write-Warning ('The model was not downloaded. LokalAI setup will continue. Add the model later under Settings. ' + $_.Exception.Message)
+    $Model = if ($old -and $old.engine.modelId) { $old.engine.modelId } else { '' }
+}
 
 $progress.Model = if ($Model) { $Model } else { 'none' }
 Save-SetupProgress $resumeFile $progress
