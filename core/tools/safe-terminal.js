@@ -58,6 +58,7 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
     let git = false;
     let findstr;
     let syntaxFile;
+    let isolatedTest;
     if (platform === 'win32' && /^(?:findstr)(?:\.exe)?$/i.test(name)) {
       const flags = [];
       const paths = [];
@@ -93,6 +94,16 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       const extension = path.extname(syntaxFile).toLowerCase();
       const inputType = extension === '.mjs' ? ['--input-type=module'] : extension === '.cjs' ? ['--input-type=commonjs'] : [];
       argv = ['--check', ...inputType, '-'];
+    } else if (name === 'lokalai-test' && args.length === 2 && /^sha256:[a-f0-9]{64}$/.test(args[0]) &&
+               /\.test\.cjs$/i.test(args[1]) && !/[*?]/.test(args[1])) {
+      const [file] = filesFor(scope, cwd, args[1], false);
+      if (fs.statSync(file).size > 1024 * 1024) return null;
+      const candidates = platform === 'win32' ?
+        [path.join(process.env.ProgramW6432 || 'C:/Program Files', 'Docker/Docker/resources/bin/docker.exe')] :
+        ['/usr/bin/docker', '/usr/local/bin/docker'];
+      executable = candidates.find((candidate) => path.isAbsolute(candidate) && fs.existsSync(candidate));
+      if (!executable) return null;
+      isolatedTest = { image: args[0], file };
     } else if (name === 'git' && args.length === 2 &&
         args[0] === 'ls-files' && args[1] === '--cached') {
       scope.check(cwd, 'git');
@@ -111,7 +122,7 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       argv = ['--no-pager', '--no-optional-locks', '--git-dir=' + dotGit, '--work-tree=' + cwd, '-c', 'core.fsmonitor=false', 'ls-files', '--cached'];
     } else return null;
     const key = createHash('sha256').update(JSON.stringify([cwd, tokens])).digest('hex');
-    return { executable, argv, cwd, key, git, findstr, syntaxFile };
+    return { executable, argv, cwd, key, git, findstr, syntaxFile, isolatedTest };
   } catch {
     return null;
   }

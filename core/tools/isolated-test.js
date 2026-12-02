@@ -1,0 +1,51 @@
+'use strict';
+
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+
+function dockerEndpoint(platform = process.platform) {
+  return platform === 'win32' ? 'npipe:////./pipe/dockerDesktopLinuxEngine' : 'unix:///var/run/docker.sock';
+}
+
+function containerArgs(name, image) {
+  return ['container', 'create', '--name', name, '--pull=never', '--interactive',
+    '--platform=linux', '--no-healthcheck', '--network=none', '--ipc=private', '--read-only', '--log-driver=none',
+    '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=64',
+    '--memory=256m', '--memory-swap=256m', '--cpus=1', '--user=65534:65534',
+    '--workdir=/', '--entrypoint=node', image, '--input-type=commonjs', '-'];
+}
+
+async function runIsolatedTest(docker, image, source, options) {
+  const name = 'lokalai-test-' + randomUUID();
+  const cfg = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalai-docker-'));
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([name]) => ['SYSTEMROOT', 'WINDIR'].includes(name.toUpperCase())));
+  const exec = (args, { signal, timeout, input } = {}) => new Promise((resolve) => {
+    const child = execFile(docker, ['--config', cfg, '--host', dockerEndpoint(), ...args],
+      { cwd: cfg, env, signal, timeout: timeout ?? 10000, maxBuffer: 1024 * 1024, windowsHide: true },
+      (error, stdout, stderr) => resolve({
+        stdout, stderr: stderr || (error && typeof error.code !== 'number' ? 'Не удалось запустить изолированный тест' : ''),
+        exit: error ? (typeof error.code === 'number' ? error.code : null) : 0,
+        timeout: !!error?.killed,
+      }));
+    child.stdin.on('error', () => { /* Child exit reports failed startup. */ });
+    child.stdin.end(input);
+  });
+  const began = Date.now();
+  try {
+    options.signal?.throwIfAborted();
+    const created = await exec(containerArgs(name, image), { signal: options.signal });
+    if (created.exit !== 0) return { ...created, ms: Date.now() - began };
+    const result = await exec(['container', 'start', '--attach', '--interactive', name],
+      { ...options, input: source });
+    return { ...result, ms: Date.now() - began };
+  } finally {
+    try { await exec(['container', 'rm', '--force', '--volumes', name]); }
+    finally { await fs.rm(cfg, { recursive: true, force: true }); }
+  }
+}
+
+module.exports = { runIsolatedTest, containerArgs };

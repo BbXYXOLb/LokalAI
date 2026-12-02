@@ -92,9 +92,10 @@ test('workspace approvals skip only verified commands, even with full automation
     ...(tool.name === 'terminal.run' ? { safeCommand: (args) => safeCommand(args.cmd, args.cwd, scope, 'win32') } : {}),
     run(args, context) { executions.push({ name: tool.name, args, context }); return { exit: 0 }; },
   })));
+  const owner = { isVisible: () => true, isDestroyed: () => false };
   const workspace = createWorkspace({
     emit() {}, getRegistry: () => registry, policyPath,
-    getWindow: () => ({ isVisible: () => true, isDestroyed: () => false }),
+    getWindow: () => owner,
     dialog: { async showMessageBox(_, options) { modals.push(options); return { response: answer }; } },
   });
   const tools = workspace.turn(1).tools(registry, new AbortController().signal, scope, true);
@@ -175,9 +176,10 @@ test('autonomous project replaces a Python edit with fs.edit and uses a persiste
   const policyPath = path.join(temp, 'tool-policy.json');
   fs.writeFileSync(policyPath, JSON.stringify({ '$automatic': true }));
   let modals = 0;
+  const owner = { isVisible: () => true, isDestroyed: () => false };
   const workspace = createWorkspace({
     emit() {}, getRegistry: () => registry, policyPath,
-    getWindow: () => ({ isVisible: () => true, isDestroyed: () => false }),
+    getWindow: () => owner,
     dialog: { async showMessageBox() { modals++; return { response: 0 }; } },
   });
   const tools = workspace.turn(1).tools(registry, new AbortController().signal, reopened, true);
@@ -205,4 +207,68 @@ test('autonomous project replaces a Python edit with fs.edit and uses a persiste
   assert.equal(modals, 0);
   manager.set(id, { read: true, terminal: true });
   assert.equal((await registry.call('fs.edit', { ...edit, before: '// Изменено' })).ok, false);
+});
+
+test('nightly test runs preapproved source in a networkless, read-only Docker container', {
+  skip: !process.env.LOKALAI_TEST_DOCKER_IMAGE,
+}, async (t) => {
+  const { root, scope, manager, id, temp } = fixture(t);
+  const localSource = path.join(root, 'nightly.test.cjs');
+  fs.writeFileSync(localSource, `
+    const { test } = require('node:test');
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const os = require('node:os');
+    test('isolation', () => {
+      assert.equal(process.getuid(), 65534);
+      assert.deepEqual(Object.keys(os.networkInterfaces()), ['lo']);
+      assert.throws(() => fs.writeFileSync('/lokalai-probe', 'x'), { code: 'EROFS' });
+      assert.equal(fs.existsSync('/var/run/docker.sock'), false);
+      assert.equal(fs.existsSync(${JSON.stringify(localSource)}), false);
+    });
+  `);
+  const registry = buildTools({}, { scope });
+  manager.setTerminalPolicy(id, 'approved-only');
+  const cmd = 'lokalai-test ' + process.env.LOKALAI_TEST_DOCKER_IMAGE + ' nightly.test.cjs';
+  const safe = registry.get('terminal.run').safeCommand({ cmd });
+  assert.ok(safe);
+  assert.equal(registry.get('terminal.run').safeCommand({ cmd: cmd + ' --network host' }), null);
+  assert.equal(registry.get('terminal.run').safeCommand({ cmd, cwd: '..' }), null);
+  const workspace = createWorkspace({ emit() {}, getWindow: () => { throw new Error('Unexpected modal'); },
+    getRegistry: () => registry, policyPath: path.join(temp, 'tool-policy.json') });
+  const tools = workspace.turn(1).tools(registry, new AbortController().signal, scope, true, true);
+  assert.equal((await tools.call('terminal.run', { cmd })).code, 'TERMINAL_SCOPE');
+  scope.rememberCommand(safe.key, 'always');
+  const result = await tools.call('terminal.run', { cmd });
+  assert.equal(result.result?.exit, 0, JSON.stringify(result));
+  assert.match(result.result.stdout, /(?:ok 1 -|✔) isolation/);
+  fs.appendFileSync(localSource, '\ntest("fails", () => assert.fail("expected"));');
+  const failed = await tools.call('terminal.run', { cmd });
+  assert.equal(failed.result?.exit, 1, JSON.stringify(failed));
+});
+
+test('one-time file consent stays with its own call across overlapping requests', async (t) => {
+  const { root, manager, id, scope } = fixture(t);
+  fs.writeFileSync(path.join(root, 'a.txt'), 'a');
+  fs.writeFileSync(path.join(root, 'b.txt'), 'b');
+  manager.set(id, {});
+  const entered = Promise.withResolvers();
+  const continueA = Promise.withResolvers();
+  const registry = createRegistry().register({
+    name: 'fs.read',
+    async run({ file, delayed }) {
+      scope.check(file, 'read');
+      if (delayed) {
+        entered.resolve();
+        await continueA.promise;
+      }
+      return fs.readFileSync(scope.check(file, 'read'), 'utf8');
+    },
+  });
+  const a = scope.run(() => registry.call('fs.read', { file: 'a.txt', delayed: true }), () => 'once');
+  await entered.promise;
+  assert.equal((await registry.call('fs.read', { file: 'a.txt' })).code, 'ACCESS_DENIED');
+  assert.equal((await scope.run(() => registry.call('fs.read', { file: 'b.txt' }), () => 'once')).result, 'b');
+  continueA.resolve();
+  assert.equal((await a).result, 'a');
 });

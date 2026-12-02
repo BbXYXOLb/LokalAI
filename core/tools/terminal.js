@@ -4,6 +4,7 @@
 const path = require('path');
 const { exec, execFile } = require('child_process');
 const { safeCommand, runLiteralSearch } = require('./safe-terminal');
+const { runIsolatedTest } = require('./isolated-test');
 const { readCheckedFile } = require('../workspace-permissions');
 
 function isBlocked(cmd, patterns) {
@@ -32,15 +33,25 @@ function createTerminalTools(opts = {}) {
 
   const runCmd = (args, context) =>
     new Promise((resolve) => {
+      const signal = opts.signal || context?.signal;
+      signal?.throwIfAborted();
       const cmd = String((args && args.cmd) || '').trim();
       const safe = context?.safeOnly ? checked(args) : null;
       if (context?.safeOnly && (!safe || safe.key !== context.safeOnly)) throw new Error('Команда или её область изменилась после подтверждения');
+      if (/^lokalai-test(?:\s|$)/i.test(cmd) && !safe?.isolatedTest) throw new Error('Изолированный тест требует предодобренной команды и локального Docker');
+      if (safe?.isolatedTest) {
+        const { image, file } = safe.isolatedTest;
+        const source = readCheckedFile(opts.scope.check, file, 1024 * 1024);
+        resolve(runIsolatedTest(safe.executable, image, source, { timeout: timeoutMs, signal })
+          .then((result) => ({ ...result, stdout: trimOutput(result.stdout), stderr: trimOutput(result.stderr) })));
+        return;
+      }
       const cwd = safe?.cwd || (opts.check ? opts.check(args?.cwd || '.', 'terminal') : args && args.cwd ? path.resolve(args.cwd) : path.resolve(sandboxRoot));
       if (opts.check && !safe) opts.check(cwd, 'git');
       opts.protect?.(cwd, 'terminal');
       const t0 = Date.now();
       if (safe?.findstr) {
-        const result = runLiteralSearch(safe.findstr, opts.scope, maxOutputChars, opts.signal);
+        const result = runLiteralSearch(safe.findstr, opts.scope, maxOutputChars, signal);
         resolve({ ...result, stdout: trimOutput(result.stdout), stderr: '', ms: Date.now() - t0 });
         return;
       }
@@ -56,7 +67,7 @@ function createTerminalTools(opts = {}) {
         timeout: timeoutMs,
         maxBuffer: 8 * 1024 * 1024,
         windowsHide: true,
-        ...(opts.signal ? { signal: opts.signal } : {}),
+        ...(signal ? { signal } : {}),
       };
       const finished = (error, stdout, stderr) => {
         if (error) {
