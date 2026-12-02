@@ -27,9 +27,28 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm test
+      - name: Run regression suites
+        shell: pwsh
+        run: |
+          npm test 2>&1 | Tee-Object -FilePath windows-tests.log
+          $status = $LASTEXITCODE
+          if ($status -ne 0) {
+            Select-String -Path windows-tests.log -Pattern 'FAIL:|AssertionError|^ERROR:' | ForEach-Object {
+              Write-Output ("::error::" + $_.Line.Replace('%','%25'))
+            }
+            exit $status
+          }
       - name: Check workspace, orchestration, IPC and runtime integrations
-        run: node --test tests/workspace-main.cjs tests/workspace-permissions.cjs tests/orchestrator-diagnostics.cjs tests/generation-loop.cjs tests/generation-settings.cjs tests/provider-delegation.cjs tests/remote-control.cjs tests/ollama-backend.cjs
+        shell: pwsh
+        run: |
+          node --test tests/workspace-main.cjs tests/workspace-permissions.cjs tests/orchestrator-diagnostics.cjs tests/generation-loop.cjs tests/generation-settings.cjs tests/provider-delegation.cjs tests/remote-control.cjs tests/ollama-backend.cjs 2>&1 | Tee-Object -FilePath windows-integration.log
+          $status = $LASTEXITCODE
+          if ($status -ne 0) {
+            Select-String -Path windows-integration.log -Pattern 'AssertionError|^✖|^not ok|^Error:' | ForEach-Object {
+              Write-Output ("::error::" + $_.Line.Replace('%','%25'))
+            }
+            exit $status
+          }
       - name: Validate installer syntax
         shell: powershell
         run: |
