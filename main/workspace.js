@@ -261,7 +261,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             selected = individualMode(saved, name);
             if (!saved[name] && scope?.id && ['fs.write', 'fs.edit'].includes(name)) selected = 'allow';
           }
-          const restricted = (hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
+          const restricted = (config.isManagedInstall() || hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
           const approvedOnly = restricted && scope?.terminalPolicy?.() === 'approved-only' &&
             (autonomousProject || (await readPolicy())[AUTOMATION_KEY] === true);
           const safe = !signal.aborted && selected !== 'deny' && restricted && scope?.id ? tool?.safeCommand?.(args) : null;

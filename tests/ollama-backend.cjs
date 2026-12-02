@@ -85,3 +85,11 @@ test('Hugging Face GGUF links select the exact file and stream download progress
     server.closeAllConnections();
   }
 });
+
+test('Ollama Library accepts model tags and rejects third-party URLs or filesystem paths', () => {
+  const { libraryModel } = require('../core/ollama');
+  assert.equal(libraryModel(' qwen2.5:3b-instruct-q4_K_M '), 'qwen2.5:3b-instruct-q4_K_M');
+  for (const invalid of ['https://example.test/model', 'a/b', '../model', 'qwen:tag with spaces']) {
+    assert.throws(() => libraryModel(invalid), /Ollama Library/);
+  }
+});

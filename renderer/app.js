@@ -973,6 +973,7 @@ const loaders = {
     ]);
     if (logging?.ok) $('#diagnostic-verbose').checked = logging.verbose === true;
     if (remoteResult.ok) showRemoteSettings(remoteResult);
+    showUpdates(await invoke('updates:state'));
     await loadOllamaModels();
     if (!result.ok) throw new Error();
     $('#browser-mode').value = result.settings.mode;
@@ -991,6 +992,44 @@ const loaders = {
     $('#agent-limits').value = result.maxAgentSteps;
   },
 };
+
+let noticedUpdate;
+function showUpdates(update) {
+  if (!update?.current) return;
+  const { current, candidate, supported, history, state, progress, error, canRollback } = update;
+  const busy = ['checking', 'downloading', 'waiting', 'installing'].includes(state);
+  $('#updates-current').textContent = 'Текущая версия · ' + current;
+  $('#updates-candidate').textContent = candidate ?
+    [candidate.value, candidate.publishedAt ? new Date(candidate.publishedAt).toLocaleDateString('ru') : '',
+      (candidate.size / 1024).toFixed(0) + ' КБ'].filter(Boolean).join(' · ') : '';
+  $('#updates-notes').hidden = !candidate?.notes;
+  $('#updates-notes-text').textContent = candidate?.notes || '';
+  $('#updates-install').disabled = busy || !supported || !candidate;
+  $('#updates-check').disabled = busy;
+  $('#updates-rollback').disabled = busy || !supported || !canRollback;
+  $('#updates-progress').hidden = !['downloading', 'installing'].includes(state);
+  if (state === 'downloading') $('#updates-progress').value = progress;
+  else $('#updates-progress').removeAttribute('value');
+  const labels = { checking: 'Проверяем GitHub', available: 'Доступно обновление', current: 'Новых версий нет',
+    downloading: 'Скачиваем и проверяем пакет', waiting: 'Ожидаем завершения активных задач', installing: 'Перезапускаем LokalAI для установки' };
+  $('#updates-status').textContent = error || (!supported ? 'Установка обновлений доступна в управляемой версии Windows' : labels[state] || '');
+  const statuses = { installed: 'Установлено', restored: 'Восстановлено после сбоя', failed: 'Сбой обновления' };
+  $('#updates-history').replaceChildren(...history.map((item) => element('li', '', [
+    new Date(item.at).toLocaleString('ru'), statuses[item.status], item.version,
+  ].filter(Boolean).join(' · '))));
+  if (supported && state === 'available' && candidate?.value !== noticedUpdate) {
+    noticedUpdate = candidate.value;
+    notify('Доступно обновление LokalAI ' + candidate.value + ' · Настройки → Обновления');
+  }
+}
+subscribe('updates:state', showUpdates);
+$('#updates-check').onclick = () => run(async () => showUpdates(await invoke('updates:check', $('#updates-channel').value)));
+$('#updates-channel').onchange = $('#updates-check').onclick;
+function applyUpdate(rollback) {
+  return run(async () => showUpdates(await invoke('updates:apply', { rollback, defer: $('#updates-defer').checked })));
+}
+$('#updates-install').onclick = () => applyUpdate(false);
+$('#updates-rollback').onclick = () => applyUpdate(true);
 
 function run(callback) {
   return Promise.resolve().then(callback).catch(async (error) => {
@@ -1261,7 +1300,25 @@ async function loadOllamaModels() {
   const { engine } = await invoke('engine:status');
   $('#ollama-model-label').hidden = engine?.mode !== 'ollama';
   $('#ollama-add').hidden = engine?.mode !== 'ollama';
+  const modelDetails = $('#ollama-model-details');
+  modelDetails.hidden = engine?.mode !== 'ollama';
   if (engine?.mode !== 'ollama') return;
+  const details = await invoke('engine:models-detail');
+  modelDetails.replaceChildren(...(Array.isArray(details) ? details : []).map(({ name, bytes, quantization }) => {
+    const size = bytes ? (bytes / 1024 ** 3).toFixed(2) + ' ГБ' : '';
+    const item = element('li', '', [name, quantization, size].filter(Boolean).join(' · '));
+    const refresh = element('button', '', 'Обновить');
+    const remove = element('button', '', 'Удалить');
+    refresh.type = remove.type = 'button';
+    refresh.onclick = () => pullOllamaModel({ source: 'installed', input: name });
+    remove.onclick = () => run(async () => {
+      const result = await invoke('engine:delete-model', name);
+      $('#engine-note').textContent = result.ok ? 'Модель удалена' : result.error;
+      if (result.ok) await loadOllamaModels();
+    });
+    item.append(' ', refresh, ' ', remove);
+    return item;
+  }));
   const select = $('#ollama-model');
   select.replaceChildren(new Option('Выберите скачанную модель', '', false, !engine.model),
     ...engine.models.map((model) => new Option(model, model, false, model === engine.model)));
@@ -1280,8 +1337,19 @@ subscribe('engine:pull-progress', ({ status, percent }) => {
   else bar.value = percent;
   $('#ollama-pull-status').textContent = percent === null ? status : status + ' · ' + percent + '%';
 });
+$('#ollama-source').onchange = () => {
+  const library = $('#ollama-source').value === 'library';
+  $('#ollama-link-label').textContent = library ? 'Имя и тег модели' : 'Ссылка на Hugging Face';
+  $('#ollama-link').type = library ? 'text' : 'url';
+  $('#ollama-link').placeholder = library ? 'qwen2.5:3b' : 'https://huggingface.co/автор/модель-GGUF';
+};
 $('#ollama-pull').onsubmit = (event) => {
   event.preventDefault();
+  const input = $('#ollama-link').value.trim();
+  if (input) pullOllamaModel($('#ollama-source').value === 'library' ? { source: 'library', input } : input);
+};
+function pullOllamaModel(link) {
+  $('#ollama-pull').hidden = false;
   const button = $('#ollama-download');
   const bar = $('#ollama-progress');
   const cancel = $('#ollama-cancel');
@@ -1293,7 +1361,7 @@ $('#ollama-pull').onsubmit = (event) => {
   status.textContent = 'Подключение к Ollama…';
   run(async () => {
     try {
-      const result = await invoke('engine:pull', $('#ollama-link').value);
+      const result = await invoke('engine:pull', link);
       status.textContent = result.ok ? 'Модель добавлена. Выберите её в списке «Модель Ollama».' : result.error;
       if (result.ok) await loadOllamaModels();
     } finally {
@@ -1302,7 +1370,7 @@ $('#ollama-pull').onsubmit = (event) => {
       bar.hidden = true;
     }
   });
-};
+}
 $('#ollama-model').onchange = () => run(async () => {
   const name = $('#ollama-model').value;
   if (!name) return loadOllamaModels();

@@ -199,6 +199,38 @@ let projectOrchestration;
 let runningProject;
 let lastChatResult = null; // Phase 4: результат последнего chat:send (для --agent-verify)
 let quitting = false;
+let modelDownload;
+let updateRestarting = false;
+let updates;
+
+async function applyUpdateWhenIdle(start, defer) {
+  const gateFile = path.join(config.ROOT, 'data', 'telegram-turn-lock.sqlite');
+  const idle = () => !currentAbort && !runningProject && !modelDownload && !providerTest &&
+    !delegation?.list().some(({ status }) => status === 'queued' || status === 'running') &&
+    !(store && store.listConversations().some(({ id }) => store.getOrchestration(id)?.backgroundActive));
+  const deadline = Date.now() + 24 * 60 * 60 * 1000;
+  while (!quitting) {
+    if (idle()) {
+      try {
+        const started = await telegramGate.gate(async () => {
+          if (!idle()) return false;
+          updateRestarting = true;
+          try { await start(gateFile); }
+          catch (error) { updateRestarting = false; throw error; }
+          quit();
+          return true;
+        }, { file: gateFile, wait: 0 });
+        if (started) return;
+      } catch (error) {
+        if (!/database is (?:locked|busy)/i.test(error.message)) throw error;
+      }
+    }
+    if (!defer || Date.now() >= deadline) throw new Error('Сначала завершите активные задачи или разрешите отложенное обновление');
+    await require('node:timers/promises').setTimeout(3000, undefined, { ref: false });
+  }
+  throw new Error('Приложение завершает работу');
+}
+
 let store = null; // SQLite-хранилище (core/db.js)
 let activeProjectTurn = null;
 let currentConvId = null; // текущий диалог
@@ -613,6 +645,7 @@ function emergencyStop() {
 function registerIpc() {
   const handle = (name, callback) => ipcMain.handle(name, async (evt, ...args) => {
     try {
+      if (updateRestarting && name !== 'updates:state') return { ok: false, error: 'Приложение перезапускается для обновления' };
       diagnosticLog.write('DEBUG', { component: 'IPC', phase: name });
       const result = await callback(evt, ...args);
       if (name === 'workspace:logs') {
@@ -902,6 +935,10 @@ function registerIpc() {
     };
   });
 
+  handle('updates:state', (evt) => fromMainFrame(evt) ? updates.snapshot() : { ok: false });
+  handle('updates:check', (evt, channel) => fromMainFrame(evt) ? updates.check(channel) : { ok: false });
+  handle('updates:apply', (evt, input) => fromMainFrame(evt) ? updates.start(input?.rollback === true, input?.defer === true) : { ok: false });
+
   handle('engine:status', async () => {
     const es = await engine.status();
     const ss = sup.readState();
@@ -915,17 +952,29 @@ function registerIpc() {
     };
   });
 
-  let modelDownload;
   handle('engine:pull', async (evt, link) => {
     if (!fromMainFrame(evt)) return { ok: false };
     const settings = config.getConfig().engine;
-    if (settings.backend !== 'ollama' || modelDownload) return { ok: false, error: 'Загрузка модели уже идёт или Ollama недоступна' };
+    if (settings.backend !== 'ollama' || modelDownload || currentAbort) return { ok: false, error: 'Загрузка модели уже идёт или Ollama недоступна' };
     modelDownload = new AbortController();
     try {
-      const model = await require('../core/ollama').pullHuggingFace(settings, link, {
+      const ollama = require('../core/ollama');
+      const name = typeof link === 'string' ? ollama.huggingFaceModel(link) :
+        link?.source === 'installed' ? (await ollama.tags(settings)).find((model) => model === link.input) :
+          ollama.libraryModel(link?.input);
+      if (!name) throw new Error('Модель уже отсутствует');
+      if (link?.source === 'installed') {
+        const answer = await workspace.confirm({
+          type: 'question', title: 'Обновление модели', message: 'Повторно скачать модель ' + name + '?',
+          buttons: ['Отмена', 'Обновить'], defaultId: 0, cancelId: 0, noLink: true,
+        }, modelDownload.signal);
+        if (answer.response !== 1 || currentAbort) return { ok: false, error: 'Обновление модели отменено' };
+      }
+      const pull = () => ollama.pull(settings, name, {
         signal: modelDownload.signal,
         onProgress: (progress) => publish('engine:pull-progress', progress),
       });
+      const model = link?.source === 'installed' ? await telegramGate.gate(pull, { signal: modelDownload.signal, wait: 0 }) : await pull();
       return { ok: true, model };
     } catch (error) {
       return { ok: false, error: modelDownload.signal.aborted ? 'Загрузка отменена' : error.message };
@@ -937,6 +986,25 @@ function registerIpc() {
     if (fromMainFrame(evt)) modelDownload?.abort();
   });
 
+  handle('engine:models-detail', async (evt) => {
+    if (!fromMainFrame(evt) || config.getConfig().engine.backend !== 'ollama') return [];
+    try { return await require('../core/ollama').modelList(config.getConfig().engine); }
+    catch { return []; }
+  });
+  handle('engine:delete-model', async (evt, name) => {
+    const settings = config.getConfig().engine;
+    if (!fromMainFrame(evt) || currentAbort || modelDownload || settings.backend !== 'ollama' ||
+        typeof name !== 'string' || name === settings.modelId) return { ok: false, error: 'Сначала переключитесь на другую модель и завершите активные задачи' };
+    const ollama = require('../core/ollama');
+    if (!(await ollama.tags(settings)).includes(name)) return { ok: false, error: 'Модель уже отсутствует' };
+    const answer = await workspace.confirm({
+      type: 'warning', title: 'Удаление модели', message: 'Удалить модель ' + name + '?',
+      buttons: ['Отмена', 'Удалить'], defaultId: 0, cancelId: 0, noLink: true,
+    });
+    if (answer.response !== 1 || currentAbort || modelDownload || name === settings.modelId) return { ok: false, error: 'Удаление отменено' };
+    try { await telegramGate.gate(() => ollama.removeModel(settings, name), { wait: 0 }); return { ok: true }; }
+    catch (error) { return { ok: false, error: error.message }; }
+  });
   handle('engine:model', async (evt, name) => {
     if (!fromMainFrame(evt) || currentAbort || typeof name !== 'string') return { ok: false, error: 'Модель сейчас нельзя переключить' };
     const status = await engine.status();
@@ -2581,6 +2649,11 @@ if (!gotLock) {
     await initModelNetwork();
     initDelegation();
     await initRemoteControl();
+    updates = require('./app-updates').createUpdates({
+      root: config.ROOT, current: app.getVersion(), executable: process.execPath,
+      sqliteFile: config.resolvePath(config.getConfig().paths.sqlite),
+      emit: (state) => publish('updates:state', state), applyWhenIdle: applyUpdateWhenIdle,
+    });
     registerIpc();
     initDb();
     const toolsReady = initTools();
@@ -2612,7 +2685,14 @@ if (!gotLock) {
         }
       }
       await toolsReady;
+      const ready = process.env.LOKALAI_UPDATE_READY;
+      const updateHome = path.join(path.dirname(config.ROOT), 'app-updates');
+      if (store && ready && path.dirname(ready) === updateHome && /^ready-[a-f0-9-]+$/.test(path.basename(ready))) {
+        fs.writeFileSync(ready, 'ready', { flag: 'wx' });
+      }
+      delete process.env.LOKALAI_UPDATE_READY;
       await initTelegramAssistant();
+      if (updates.snapshot().supported) void updates.check('stable');
       void restoreBackgroundProject().catch((error) => diagnose(error, 'recovery'));
     }
   }).catch((error) => diagnose(error, 'submission'));

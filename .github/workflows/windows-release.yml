@@ -22,6 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -51,6 +52,15 @@ jobs:
             }
             exit $status
           }
+      - name: Update the actual Electron application from LokalAI 0.3.0
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'lokalai-v030.zip'
+          git archive --format=zip --output=$archive d04d1cb8e85b8f22a9c9a7564501062d4b34bcc8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LOKALAI_UPDATE_FROM = Join-Path $env:RUNNER_TEMP 'lokalai-v030'
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:LOKALAI_UPDATE_FROM
+          node tests/app-update-electron.cjs
       - name: Install with bundled Node and a clean PATH
         shell: powershell
         run: |
@@ -93,9 +103,18 @@ jobs:
       - name: Build installer and checksums
         shell: pwsh
         run: ./installer/Build-Release.ps1
+      - name: Build in-app update asset
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ "$RELEASE_TAG" == v* ]]; then
+            test "$RELEASE_TAG" = "v$(node -p "require('./package.json').version")"
+          fi
+          node core/update-package.js . release/LokalAI-Update-win-x64.json.gz
       - name: Verify the installer archives
         run: |
           cd release
+          sha256sum LokalAI-Update-win-x64.json.gz >> SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
           unzip -tq LokalAI-Setup-win-x64.zip
           cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
@@ -124,7 +143,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]
-          files=(release/LokalAI-Setup-win-x64.exe release/LokalAI-Setup-win-x64.zip release/SHA256SUMS.txt)
+          files=(release/LokalAI-Setup-win-x64.exe release/LokalAI-Setup-win-x64.zip release/SHA256SUMS.txt release/LokalAI-Update-win-x64.json.gz)
           if existing=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); then
             for file in "${files[@]}"; do
               if ! grep -Fxq -- "${file##*/}" <<<"$existing"; then

@@ -6,6 +6,17 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
 
+const { ROOT, isManagedInstall } = require('./config');
+const managedRoot = isManagedInstall();
+
+function protectedUpdatePath(target, operation) {
+  if (!managedRoot || ['read', 'list', 'share'].includes(operation)) return false;
+  const targets = ['main', 'renderer', 'core', 'telegram', 'installer', 'launcher', 'runtime', 'node_modules',
+    'package.json', 'package-lock.json'].map((name) => path.join(ROOT, name));
+  targets.push(path.join(path.dirname(ROOT), 'app-updates'));
+  return targets.some((root) => within(root, target) || within(target, root));
+}
+
 const kinds = ['read', 'list', 'create', 'edit', 'delete', 'terminal', 'git', 'share'];
 
 function within(root, target) {
@@ -132,7 +143,7 @@ function createWorkspacePermissions(file) {
             raw.split(/[\\/]/).some((part) => part !== '.' && /[ .]$/.test(part))))) throw denied(String(raw), requested);
       const target = path.resolve(root, raw);
       const project = get(id);
-      if (!project || !within(root, target)) throw denied(target, requested);
+      if (!project || !within(root, target) || protectedUpdatePath(target, requested)) throw denied(target, requested);
       const identity = probe(root, requested);
       if (!identity?.isDirectory() || identity.dev !== project.device || identity.ino !== project.inode) throw denied(target, requested);
       const stat = probe(target, requested);
@@ -204,7 +215,8 @@ function createWorkspacePermissions(file) {
     hasProjects: () => Object.keys(data.projects).length > 0 || !!data.retiredRoots?.length,
     protect(target, operation) {
       const roots = [...Object.values(data.projects).map(({ root }) => root), ...(data.retiredRoots || [])];
-      if (!roots.length) return target;
+      if (protectedUpdatePath(target, operation)) throw denied(target, operation);
+      if (!roots.length && !managedRoot) return target;
       // Resolve the closest existing ancestor to catch aliases through junctions and links.
       let ancestor = target;
       let info;
@@ -221,6 +233,7 @@ function createWorkspacePermissions(file) {
       let canonical;
       try { canonical = path.join(fs.realpathSync.native(ancestor), path.relative(ancestor, target)); }
       catch { throw denied(target, operation); }
+      if (protectedUpdatePath(canonical, operation)) throw denied(target, operation);
       if (roots.some((root) => within(root, target) || within(root, canonical) ||
           (['delete', 'edit'].includes(operation) && (within(target, root) || within(canonical, root))))) throw denied(target, operation);
       return target;

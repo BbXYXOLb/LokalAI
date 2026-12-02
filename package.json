@@ -1,7 +1,7 @@
 {
   "name": "lokalai",
   "productName": "LokalAI",
-  "version": "0.3.1-rc.1",
+  "version": "0.3.1-rc.2",
   "description": "LokalAI — локальная агентная оболочка для локальной LLM (llama.cpp в WSL2)",
   "main": "main/main.js",
   "private": true,

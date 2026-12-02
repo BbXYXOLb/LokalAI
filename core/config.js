@@ -37,6 +37,11 @@ function resolvePath(p) {
   return path.join(ROOT, p);
 }
 
+function isManagedInstall(root = ROOT) {
+  return process.platform === 'win32' && !!process.env.LOCALAPPDATA &&
+    path.relative(path.join(process.env.LOCALAPPDATA, 'LokalAI', 'app'), root) === '';
+}
+
 function ensureDataDirs() {
   const cfg = getConfig();
   if (!cfg.paths) return;
@@ -45,4 +50,4 @@ function ensureDataDirs() {
   }
 }
 
-module.exports = { ROOT, CONFIG_PATH, getConfig, loadConfig, resetConfig, saveConfig, resolvePath, ensureDataDirs };
+module.exports = { ROOT, CONFIG_PATH, getConfig, loadConfig, resetConfig, saveConfig, resolvePath, ensureDataDirs, isManagedInstall };

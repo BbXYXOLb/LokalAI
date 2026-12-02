@@ -1,0 +1,80 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const { once } = require('node:events');
+const { realpathSync } = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { _electron } = require('playwright');
+const { pack, unpack } = require('../core/update-package');
+const { apply, layout } = require('../installer/update-worker');
+
+async function main() {
+  const previous = process.env.LOKALAI_UPDATE_FROM;
+  if (!previous) throw new Error('Set LOKALAI_UPDATE_FROM to a checkout of the previous release');
+  const current = path.resolve(__dirname, '..');
+  const fixture = await fs.mkdtemp(path.join(realpathSync.native(os.tmpdir()), 'lokalai-update-electron-'));
+  const root = path.join(fixture, 'app');
+  const sqlite = path.join(root, 'data', 'lokalai.sqlite');
+  let electron;
+  async function launch() {
+    electron = await _electron.launch({ args: [root, '--user-data-dir=' + path.join(fixture, 'profile'),
+      ...(process.env.LOKALAI_TEST_NO_SANDBOX === '1' ? ['--no-sandbox'] : [])] });
+    const window = await electron.firstWindow();
+    await window.getByText('Чем помочь?').waitFor();
+    return window;
+  }
+
+  async function close(window) {
+    const process = electron.process();
+    const exited = process.exitCode === null ? once(process, 'exit') : Promise.resolve();
+    await window?.evaluate(() => window.api.invoke('app:quit')).catch(() => {});
+    const timer = setTimeout(() => process.kill(), 5000);
+    try { await exited; } finally { clearTimeout(timer); electron = null; }
+  }
+
+  let window;
+  try {
+    await fs.cp(previous, root, { recursive: true });
+    await fs.symlink(path.join(current, 'node_modules'), path.join(root, 'node_modules'), 'junction');
+    const configFile = path.join(root, 'config', 'config.json');
+    const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+    config.engine.autoStart = false;
+    config.engine.modelId = 'retained-local-model';
+    await fs.writeFile(configFile, JSON.stringify(config));
+    window = await launch();
+    assert.equal((await window.evaluate(() => window.api.invoke('app:ready'))).version, '0.3.0');
+    await window.evaluate(async () => {
+      const entry = await window.api.invoke('conversations:new');
+      await window.api.invoke('conversations:title', { id: entry.current, title: 'Сохраняемый диалог' });
+      await window.api.invoke('memory:add', { text: 'Сохраняемая запись памяти' });
+    });
+    await close(window);
+    const bundle = path.join(fixture, 'update.gz');
+    const loc = layout(root);
+    const stage = path.join(loc.home, 'stage-1');
+    pack(current, bundle);
+    unpack(await fs.readFile(bundle), stage);
+    await apply(root, stage, sqlite, async () => {
+      window = await launch();
+      const state = await window.evaluate(async () => ({
+        app: await window.api.invoke('app:ready'),
+        conversations: await window.api.invoke('conversations:list'),
+        memory: await window.api.invoke('memory:list'),
+      }));
+      assert.equal(state.app.version, require('../package.json').version);
+      assert.equal(state.app.modelId, 'retained-local-model');
+      assert.ok(state.conversations.items.some(({ title }) => title === 'Сохраняемый диалог'));
+      assert.ok(state.memory.some(({ text }) => text === 'Сохраняемая запись памяти'));
+      return true;
+    });
+    assert.equal(JSON.parse(await fs.readFile(path.join(loc.previous, 'package.json'), 'utf8')).version, '0.3.0');
+    console.log('APP UPDATE ELECTRON PASS');
+  } finally {
+    if (electron) await close(window);
+    await fs.rm(fixture, { recursive: true, force: true });
+  }
+}
+
+main().catch((error) => { console.error(error); process.exitCode = 1; });

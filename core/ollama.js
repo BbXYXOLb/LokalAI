@@ -9,10 +9,31 @@ const path = require('node:path');
 function enabled(config) { return config.backend === 'ollama'; }
 function base(config) { return 'http://' + config.host + ':' + config.port; }
 
-async function tags(config) {
+async function modelList(config) {
   const response = await httpJson('GET', base(config) + '/api/tags', { timeoutMs: 4000 });
   if (response.status !== 200 || !Array.isArray(response.data?.models)) throw new Error('Ollama недоступна');
-  return response.data.models.map((item) => item.name || item.model).filter((name) => typeof name === 'string');
+  return response.data.models.flatMap((item) => {
+    const name = item?.name || item?.model;
+    return typeof name === 'string' ? [{ name, bytes: Number.isSafeInteger(item.size) && item.size > 0 ? item.size : null,
+      quantization: typeof item.details?.quantization_level === 'string' ? item.details.quantization_level : null }] : [];
+  });
+}
+
+async function tags(config) { return (await modelList(config)).map(({ name }) => name); }
+
+function libraryModel(input) {
+  if (typeof input !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}(?::[A-Za-z0-9][A-Za-z0-9._-]{0,100})?$/.test(input.trim())) {
+    throw new Error('Укажите имя и тег из Ollama Library, например qwen2.5:3b');
+  }
+  return input.trim();
+}
+
+async function removeModel(config, model) {
+  const response = await fetch(base(config) + '/api/delete', {
+    method: 'DELETE', redirect: 'error', signal: AbortSignal.timeout(15000),
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model }),
+  });
+  if (!response.ok) throw new Error('Ollama не удалила модель: HTTP ' + response.status);
 }
 
 function huggingFaceModel(value) {
@@ -32,8 +53,11 @@ function huggingFaceModel(value) {
   throw new Error('Поддерживаются ссылка на репозиторий или GGUF-файл в корне ветки main');
 }
 
-async function pullHuggingFace(config, link, { signal, onProgress = () => {} } = {}) {
-  const model = huggingFaceModel(link);
+async function pullHuggingFace(config, link, options) {
+  return pull(config, huggingFaceModel(link), options);
+}
+
+async function pull(config, model, { signal, onProgress = () => {} } = {}) {
   const response = await fetch(base(config) + '/api/pull', {
     method: 'POST', redirect: 'error', signal, headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model, stream: true }),
@@ -81,4 +105,4 @@ async function docker(config, action) {
   await run(executable, [...options, action, name], { env, windowsHide: true, timeout: 45000, maxBuffer: 65536 });
 }
 
-module.exports = { enabled, tags, docker, huggingFaceModel, pullHuggingFace };
+module.exports = { enabled, tags, modelList, docker, huggingFaceModel, libraryModel, pull, pullHuggingFace, removeModel };

@@ -167,7 +167,9 @@ try {
         Copy-Item (Join-Path $source $item) -Destination $stage -Recurse
     }
     New-Item -ItemType Directory -Force -Path (Join-Path $stage 'installer') | Out-Null
-    Copy-Item (Join-Path $PSScriptRoot 'Runtime.ps1') (Join-Path $stage 'installer')
+    foreach ($helper in @('Runtime.ps1', 'update-worker.js')) {
+        Copy-Item (Join-Path $PSScriptRoot $helper) (Join-Path $stage 'installer')
+    }
     $cache = Join-Path $root 'cache'
     Install-Node $stage $downloads -Cache $cache
     Remove-SetupDirectory $downloads
