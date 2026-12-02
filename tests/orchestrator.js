@@ -301,7 +301,7 @@ test('Progress Guard прекращает уникальное длинное р
 
 test('этап с артефактом блокируется до вызова агента при доступе только на чтение', async (t) => {
   const { createWorkspacePermissions } = require('../core/workspace-permissions');
-  const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'lokalai-orchestration-workspace-'));
+  const temp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'lokalai-orchestration-workspace-'));
   const root = path.join(temp, 'Рабочая директория');
   fs.mkdirSync(root);
   const permissions = createWorkspacePermissions(path.join(temp, 'permissions.json'));
@@ -402,7 +402,7 @@ test('бюджет проекта сохраняется после переза
 
 test('аудит читает, перечисляет и ищет вне списка этапа, сохраняя область записи', async (t) => {
   const { createWorkspacePermissions } = require('../core/workspace-permissions');
-  const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'lokalai-audit-'));
+  const temp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'lokalai-audit-'));
   const root = path.join(temp, 'Проект аудита');
   fs.mkdirSync(path.join(root, 'backend', 'app'), { recursive: true });
   fs.writeFileSync(path.join(root, 'PROJECT_MAP.md'), 'обзор');
@@ -440,4 +440,35 @@ test('аудит читает, перечисляет и ищет вне спи�
   assert.equal((await service.resume(convId)).status, 'done');
   assert.equal(fs.readFileSync(path.join(root, 'backend', 'app', 'models.py'), 'utf8'), 'class Lecture');
   assert.match(fs.readFileSync(path.join(root, 'audit.txt'), 'utf8'), /PROJECT_MAP/);
+});
+
+test('пользователь может дополнить заблокированный этап, сохраняя исходные контрольные точки', async (t) => {
+  const store = createStore(':memory:');
+  t.after(() => store.close());
+  const convId = store.createConversation();
+  const config = settings({ attempts: 1 });
+  let baselineCalls = 0;
+  const service = createOrchestrator({
+    store, plan: async () => ({ tasks: [step('t1')] }),
+    baseline: async (_, task) => Object.fromEntries(task.files.map((file) => [file, ++baselineCalls])),
+    execute: async (_, task) => ({ expanded: task.artifacts.includes('extra.txt') }),
+    verify: async (_, task, response) => {
+      if (!response.expanded) throw new Error('Для результата нужен ещё один артефакт');
+      assert.equal(task.baseline['t1.txt'], 1);
+      assert.equal(task.baseline['extra.txt'], 3);
+      return { checks: [] };
+    },
+  });
+  await service.start({ convId, goal: 'Выполни этап', config, providers: [] });
+  assert.equal((await service.resume(convId)).status, 'blocked');
+  const extra = step('t1', [], {
+    files: ['t1.txt', 'extra.txt'],
+    artifacts: ['t1.txt', 'extra.txt'],
+    criteria: [{ type: 'changed', path: 't1.txt' }, { type: 'changed', path: 'extra.txt' }],
+  });
+  assert.throws(() => service.edit(convId, { tasks: [{ ...extra, goal: 'Подменить цель' }] }), /начатого этапа/);
+  const updated = service.edit(convId, { tasks: [extra] });
+  assert.deepEqual(updated.tasks[0].artifacts, ['t1.txt', 'extra.txt']);
+  service.modify(convId, 't1', 'retry');
+  assert.equal((await service.resume(convId)).status, 'done');
 });

@@ -12,7 +12,7 @@ const { buildTools } = require('../core/tools');
 const { createWorkspace } = require('../main/workspace');
 
 function fixture(t) {
-  const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'lokalai-terminal-'));
+  const temp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'lokalai-terminal-'));
   t.after(() => fs.rmSync(temp, { force: true, recursive: true }));
   const root = path.join(temp, 'Рабочий проект');
   const nested = path.join(root, 'src');

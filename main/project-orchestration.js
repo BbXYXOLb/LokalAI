@@ -20,7 +20,7 @@ const maxFile = 1024 * 1024;
 function projectRoot(project) {
   if (!validId(project)) throw new Error('Выберите существующий проект');
   const cfg = config.getConfig();
-  const base = fs.realpathSync(config.resolvePath(cfg.paths?.projectsDir || 'data/projects'));
+  const base = fs.realpathSync.native(config.resolvePath(cfg.paths?.projectsDir || 'data/projects'));
   const root = path.join(base, project);
   const info = fs.lstatSync(root);
   if (!info.isDirectory() || info.isSymbolicLink() || path.relative(root, fs.realpathSync(root)) !== '') {

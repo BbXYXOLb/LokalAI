@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const { realpathSync } = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const configuration = require('../core/config');
@@ -34,7 +35,7 @@ async function main() {
   const context = props.default_generation_settings?.n_ctx;
   cfg.engine = { ...cfg.engine, host: url.hostname, port: Number(url.port || 80), backend: 'llama',
     apiKey: key, modelId: model, ...(Number.isInteger(context) ? { contextSize: context } : {}) };
-  const temp = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'lokalai-live-'));
+  const temp = await fs.mkdtemp(path.join(realpathSync.native(os.tmpdir()), 'lokalai-live-'));
   const root = path.join(temp, 'Демонстрационный проект');
   await fs.mkdir(path.join(root, 'backend'), { recursive: true });
   await fs.writeFile(path.join(root, 'PROJECT_MAP.md'), 'Идентификатор проверки: lecture-audit-6217\n');
@@ -74,6 +75,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error('LIVE ORCHESTRATOR FAIL: ' + error.message);
+  console.error('LIVE ORCHESTRATOR FAIL: ' + error.message + (error.cause?.code ? ' (' + error.cause.code + ')' : ''));
   process.exitCode = 1;
 });
