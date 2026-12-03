@@ -1,11 +1,12 @@
 'use strict';
 // Electron main process: окно, трей, IPC к модулям core/.
 // Smoke-тест: electron . --smoke-test  (сам завершается, печатает SMOKE OK / SMOKE FAIL)
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, dialog, shell, nativeTheme } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
 const config = require('../core/config');
+const { migrate, windowSettings, windowDefaults } = require('../core/settings-center');
 const { settings: orchestrationSettings, projectBudget, shouldPlan, validId } = require('../core/orchestrator');
 const { createProjectOrchestration, projectRoot, access: projectAccess } = require('./project-orchestration');
 const engine = require('../core/engine');
@@ -754,6 +755,17 @@ function registerIpc() {
       actual: currentSlotContext, configured: cfg.engine.contextSize, backend: cfg.engine.backend || 'llama.cpp',
       effective: generation.resolve(cfg, settings.profile, currentSlotContext) };
   }
+  handle('settings:window', (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const cfg = config.getConfig();
+    if (input) {
+      const previous = cfg.window;
+      cfg.window = windowSettings(input.reset === true ? windowDefaults : input);
+      try { config.saveConfig(); } catch (error) { cfg.window = previous; throw error; }
+      applyWindowSettings(cfg.window);
+    }
+    return { ok: true, settings: windowSettings(cfg.window), loginSupported: process.platform === 'win32' };
+  });
   handle('generation:get', (evt) => fromMainFrame(evt) ? generationState() : { ok: false });
   handle('generation:save', (evt, input) => {
     if (!fromMainFrame(evt) || !Object.hasOwn(generation.presets, input?.profile)) return { ok: false };
@@ -1690,9 +1702,18 @@ function createWindow() {
   win.on('close', (e) => {
     if (!quitting) {
       e.preventDefault();
-      win.hide();
+      if (windowSettings(config.getConfig().window).close === 'exit') quit();
+      else win.hide();
     }
   });
+}
+
+function applyWindowSettings(settings) {
+  nativeTheme.themeSource = settings.theme;
+  if (process.platform === 'win32') {
+    app.setLoginItemSettings({ openAtLogin: settings.autoStart, path: process.execPath,
+      ...(process.defaultApp ? { args: [config.ROOT] } : {}) });
+  }
 }
 
 function createTray() {
@@ -1715,6 +1736,10 @@ function updateTrayMenu(statusText) {
     { label: 'Загрузить модель', click: () => { sup.desiredOn().catch(() => {}); } },
     { label: 'Выгрузить модель', click: () => { sup.desiredOff().catch(() => {}); } },
     { type: 'separator' },
+    { label: 'Приостановить агента', enabled: Boolean(runningProject || currentAbort), click: () => {
+      if (runningProject) runningProject.controller.abort();
+      else currentAbort?.abort();
+    } },
     { label: 'Экстренный стоп', click: () => {
       const result = emergencyStop();
       if (!result.ok) console.error(result.error);
@@ -2765,6 +2790,11 @@ if (!gotLock) {
   });
   process.on('unhandledRejection', (error) => diagnose(error, 'ipc'));
   app.whenReady().then(async () => {
+    try {
+      if (migrate(config.CONFIG_PATH)) config.resetConfig();
+      const savedWindow = config.getConfig().window;
+      if (savedWindow) applyWindowSettings(windowSettings(savedWindow));
+    } catch (error) { diagnose(error, 'settings-migration'); }
     browserSettings = loadBrowserSettings();
     await initModelNetwork();
     initDelegation();

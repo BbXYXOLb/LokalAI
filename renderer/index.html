@@ -14,6 +14,7 @@
   <script defer src="chat-view.js"></script>
   <script defer src="telemetry.js"></script>
   <script defer src="task-progress.js"></script>
+  <script defer src="settings-center.js"></script>
   <script defer src="app.js"></script>
   <script defer src="telegram-panel.js"></script>
 </head>
@@ -255,8 +256,23 @@
         </div>
       </section>
       <section id="page-settings" class="page collection-page" hidden>
-        <div class="section-heading"><h1>Настройки</h1><div class="button-row"><button data-page="generation">Контекст и генерация</button><button data-page="project-permissions">Рабочие директории</button></div></div>
-        <div class="page-content">
+        <div class="section-heading"><h1>Настройки</h1></div>
+        <div id="settings-center" class="page-content">
+          <div class="settings-navigation">
+            <label for="settings-search">Поиск настроек</label>
+            <input id="settings-search" type="search" placeholder="Например, контекст">
+            <nav id="settings-categories" aria-label="Категории настроек"></nav>
+          </div>
+          <div id="settings-content">
+          <form id="window-settings" class="card settings-card">
+            <h2>Оформление и запуск</h2>
+            <label>Тема <select name="theme"><option value="dark">Тёмная</option><option value="light">Светлая</option><option value="system">Системная</option></select></label>
+            <label>При закрытии окна <select name="close"><option value="tray">Скрыть в трей</option><option value="exit">Выйти</option></select></label>
+            <label id="login-setting"><input name="autoStart" type="checkbox"> Запускать вместе с Windows</label>
+            <button type="submit">Сохранить</button>
+            <button type="button" id="window-settings-reset">Сбросить категорию</button>
+            <p id="window-settings-status" role="status"></p>
+          </form>
           <article class="card settings-card">
             <h2>Обновления</h2>
             <p id="updates-current"></p>
@@ -338,6 +354,7 @@
             <p id="browser-settings-status" role="status"></p>
           </form>
           <article class="card settings-card"><h2>Окно LokalAI</h2><div class="button-row"><button id="win-min">Свернуть</button><button id="win-close">Скрыть в трей</button><button id="quit">Выйти</button></div></article>
+          </div>
         </div>
       </section>
     </section>

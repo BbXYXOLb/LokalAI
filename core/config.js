@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const { writeAtomic } = require('./settings-center');
 
 const ROOT = path.resolve(__dirname, '..');
 const CONFIG_PATH = path.join(ROOT, 'config', 'config.json');
@@ -26,7 +27,7 @@ function resetConfig() {
 function saveConfig() {
   const cfg = _config || loadConfig();
   _config = cfg;
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+  writeAtomic(CONFIG_PATH, JSON.stringify(cfg, null, 2) + '\n');
   return true;
 }
 

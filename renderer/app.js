@@ -269,6 +269,31 @@ function retrySubmission(fallback) {
 $('#diagnostic-retry').onclick = () => retrySubmission(false);
 $('#diagnostic-agent').onclick = () => retrySubmission(true);
 
+const windowForm = $('#window-settings');
+function showWindowSettings(result) {
+  if (!result?.settings) return;
+  const { theme, close, autoStart } = result.settings;
+  windowForm.elements.theme.value = theme;
+  windowForm.elements.close.value = close;
+  windowForm.elements.autoStart.checked = autoStart;
+  $('#login-setting').hidden = !result.loginSupported;
+  document.documentElement.dataset.theme = theme;
+}
+windowForm.onsubmit = (event) => {
+  event.preventDefault();
+  run(async () => {
+    const result = await invoke('settings:window', { theme: windowForm.elements.theme.value, close: windowForm.elements.close.value,
+      autoStart: windowForm.elements.autoStart.checked });
+    showWindowSettings(result);
+    $('#window-settings-status').textContent = result.ok ? 'Настройки сохранены' : result.error || 'Ошибка сохранения';
+  });
+};
+$('#window-settings-reset').onclick = () => run(async () => {
+  if (await ask('Сбросить настройки окна?', 'Будут сброшены тема, автозапуск и действие при закрытии.', { confirm: 'Сбросить' })) {
+    showWindowSettings(await invoke('settings:window', { reset: true }));
+  }
+});
+
 async function send(continuation = false, retry) {
   if (activeTurn || switching || readingFiles || (remote && remoteReadOnly)) return;
   const input = $('#input');
@@ -1588,6 +1613,8 @@ run(async () => {
     $('#document-setup-status').textContent = result.ok ? 'Продолжите в окне установки компонентов.' : result.error || 'Установка недоступна.';
   });
   $('#app-version').textContent = ready.version ? 'v' + ready.version : '';
+  window.SettingsCenter.mount({ navigate: show, version: ready.version });
+  showWindowSettings(await invoke('settings:window'));
   displayHistory(ready);
   switching = false;
   syncControls();
