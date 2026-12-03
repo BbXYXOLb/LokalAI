@@ -49,6 +49,7 @@ const layouts = {
   a: {
     title: '#MiddleColumn .chat-info .title, #MiddleColumn .ChatInfo .title, #MiddleColumn header .peer-title',
     preview: '.modal-dialog:has([data-testid="attachment-send"]), .AttachmentModal:not(:has(.modal-dialog [data-testid="attachment-send"]))',
+    previewTitle: '.modal-title',
     caption: '#editable-message-text-modal, textarea',
     send: '[data-testid="attachment-send"]',
     cancel: 'button[title="Close"], button[aria-label="Close"], button[title="Закрыть"], button[aria-label="Закрыть"], button.close-button',
@@ -57,6 +58,7 @@ const layouts = {
   k: {
     title: '.chat .topbar .peer-title, .chat .topbar .chat-info .title',
     preview: '.popup-send-photo',
+    previewTitle: '.popup-title',
     caption: '[contenteditable="true"], textarea',
     send: 'button.btn-primary.btn-color-primary, button.btn-send, button[title="Send"], button[aria-label="Send"], button[title="Отправить"], button[aria-label="Отправить"]',
     cancel: 'button.popup-close, button.btn-close, button[title="Close"], button[aria-label="Close"], button[title="Закрыть"], button[aria-label="Закрыть"]',
@@ -86,7 +88,16 @@ function createAttachmentSession(page, profileDir, getLayout = telegramLayout) {
   async function recipient(layout) {
     return (await (await one(page, layout.title, 'получателя Telegram')).innerText({ timeout: 5000 })).trim();
   }
-  const summary = (item) => ({ recipient: item.recipient, files: item.files, caption: item.caption, mode: item.mode });
+  const summary = (item) => ({ recipient: item.recipient, files: item.files, caption: item.caption, mode: item.mode, ...(item.previewTitle ? { previewTitle: item.previewTitle } : {}) });
+  async function checkMode(preview, item) {
+    if (!item.layout.previewTitle) return;
+    const title = (await (await one(preview, item.layout.previewTitle, 'заголовок предпросмотра')).innerText({ timeout: 5000 })).trim();
+    const matches = item.mode === 'file' ? /\b(?:files?|documents?|audio)\b|файл|документ|аудио/iu :
+      /\b(?:photos?|videos?|media|images?)\b|фото|видео|медиа|изображени/iu;
+    if (!matches.test(title)) throw new Error('Предпросмотр не подтверждает выбранный режим. Отмените черновик и выберите нужный пункт меню.');
+    if (item.previewTitle && item.previewTitle !== title) throw new Error('Режим предпросмотра изменился');
+    item.previewTitle = title;
+  }
   const journal = path.join(profileDir, 'telegram-attachment-attempts.log');
   function claim(keys) {
     fs.mkdirSync(profileDir, { recursive: true });
@@ -144,6 +155,7 @@ function createAttachmentSession(page, profileDir, getLayout = telegramLayout) {
         await preview.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {
           throw new Error('Предпросмотр не подтверждён. Используйте browser.telegram_cancel или проверьте вкладку вручную.');
         });
+        await checkMode(preview, item);
         if (item.caption) await (await one(preview, layout.caption, 'поле подписи')).fill(item.caption, { timeout: 5000 });
         return { attached: item.files, preview: true, ...summary(item) };
       });
@@ -157,6 +169,7 @@ function createAttachmentSession(page, profileDir, getLayout = telegramLayout) {
         async function controls() {
           if (page.url() !== url || await recipient(layout) !== item.recipient) throw new Error('Получатель изменился');
           const preview = await one(page, layout.preview, 'предпросмотр вложений');
+          await checkMode(preview, item);
           const caption = visible(preview, layout.caption);
           const count = await caption.count();
           if (count > 1) throw new Error('Не удалось однозначно определить подпись');

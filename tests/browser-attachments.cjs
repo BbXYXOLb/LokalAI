@@ -21,7 +21,7 @@ test('local Playwright fixture exercises hidden input, chooser, confirmations an
     <h1>Test Contact</h1>
     <input id="hidden" type="file" multiple hidden onchange="stage(this)">
     <button id="chooser" onclick="const input = document.createElement('input'); input.type='file'; input.multiple=true; input.onchange=()=>stage(input); input.click()">Attach</button>
-    <section id="preview" hidden><textarea></textarea><button id="send">Send</button><button id="cancel">Cancel</button></section>
+    <section id="preview" hidden><h2>Send files</h2><textarea></textarea><button id="send">Send</button><button id="cancel">Cancel</button></section>
     <div id="messages"></div>
     <script>
       let fileNames;
@@ -50,7 +50,7 @@ test('local Playwright fixture exercises hidden input, chooser, confirmations an
   assert.throws(() => checkedFiles(['../outside.jpg'], scope), /Недопустимый путь/);
   const [a, k] = ['a', 'k'].map((version) => telegramLayout('https://web.telegram.org/' + version + '/'));
   assert.ok(a && k && a !== k);
-  const layout = { title: 'h1', preview: '#preview', caption: 'textarea', send: '#send', cancel: '#cancel', outgoing: 'article' };
+  const layout = { title: 'h1', preview: '#preview', previewTitle: 'h2', caption: 'textarea', send: '#send', cancel: '#cancel', outgoing: 'article' };
   const generic = createAttachmentSession(page, root);
   const basic = checkedFiles(['photo.jpg'], scope);
   assert.deepEqual((await generic.upload({ selector: '#hidden' }, basic, async () => true)).attached, ['photo.jpg']);
@@ -72,7 +72,7 @@ test('local Playwright fixture exercises hidden input, chooser, confirmations an
   assert.deepEqual(pending.files, ['photo.jpg', 'document.pdf']);
   const result = await upload.send((phase, data) => {
     assert.equal(phase, 'send');
-    assert.deepEqual(data, { recipient: 'Test Contact', files: ['photo.jpg', 'document.pdf'], caption: 'Fixture', mode: 'file' });
+    assert.deepEqual(data, { recipient: 'Test Contact', files: ['photo.jpg', 'document.pdf'], caption: 'Fixture', mode: 'file', previewTitle: 'Send files' });
     return true;
   });
   assert.equal(result.status, 'outgoing-visible');
@@ -83,6 +83,8 @@ test('local Playwright fixture exercises hidden input, chooser, confirmations an
 
   await fs.writeFile(path.join(root, 'later.jpg'), 'another-fixture');
   const later = checkedFiles(['later.jpg'], scope);
+  await assert.rejects(upload.upload({ ...args, mode: 'media' }, later, approve), /Предпросмотр не подтверждает/);
+  await upload.cancel();
   await upload.upload({ ...args, caption: 'Uncertain' }, later, approve);
   await page.evaluate(() => { window.hold = true; });
   assert.equal((await upload.send(approve)).status, 'uncertain');
