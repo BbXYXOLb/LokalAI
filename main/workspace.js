@@ -12,7 +12,7 @@ const { createApprovalQueue } = require('./approval');
 
 // read-only инструменты авто-одобряются (mode «allow»), если пользователь не
 // выбрал для них другой режим вручную (data/workspace-tool-policy.json).
-const READ_ONLY = new Set(['system.which', 'system.environment', 'system.version', 'fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'document.read', 'document.ocr']);
+const READ_ONLY = new Set(['android.discover', 'android.project', 'system.which', 'system.environment', 'system.version', 'fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'document.read', 'document.ocr']);
 const DEFAULT_ALLOW = new Set([...READ_ONLY, 'delegate.list', 'delegate.list_tasks', 'delegate.status', 'delegate.result',
   'delegate.cancel', 'delegate.ask', 'delegate.review', 'delegate.submit']);
 const AUTOMATION_KEY = '$automatic';
@@ -153,12 +153,13 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     return save.catch(() => ({ ok: false, error: 'Не удалось сохранить разрешение' }));
   }
 
-  async function previewScreenshot(file) {
+  async function previewScreenshot(file, android = false) {
     if (typeof file !== 'string') return null;
     try {
-      const root = await fs.realpath(config.resolvePath(config.getConfig().paths?.browserProfile || 'data/browser'));
+      const root = await fs.realpath(config.resolvePath(android ? 'data/android' : config.getConfig().paths?.browserProfile || 'data/browser'));
       const target = await fs.realpath(file);
-      if (path.dirname(target) !== root || !/^shot-\d+\.png$/.test(path.basename(target))) return null;
+      if (android ? path.dirname(path.dirname(target)) !== root || !/^[a-f0-9-]{36}\.png$/.test(path.basename(target)) :
+        path.dirname(target) !== root || !/^shot-\d+\.png$/.test(path.basename(target))) return null;
       const handle = await fs.open(target, 'r');
       try {
         const stat = await handle.stat();
@@ -275,6 +276,14 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             if (scope?.id && ['fs.delete', 'fs.move'].includes(name)) selected = 'confirm';
           }
           if (tool?.selfApproval && selected !== 'deny') selected = unattended ? 'confirm' : 'allow';
+          if (tool?.projectPolicy && selected !== 'deny') {
+            if (!tool.projectPolicy(args)) {
+              const error = 'Действие Android не разрешено политикой проекта';
+              event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
+              return { ok: false, code: 'APPROVAL_REQUIRED', error };
+            }
+            selected = tool.manualOnly ? 'confirm' : 'allow';
+          }
           if (!signal.aborted && unattended && selected === 'confirm') {
             const error = 'Действие требует предварительно согласованных прав проекта';
             event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
@@ -349,8 +358,8 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           }
           const ms = performance.now() - start;
           let image = null;
-          if (response.ok && name === 'browser.screenshot' && !args?.path && previews < 4) {
-            image = await previewScreenshot(response.result?.path);
+          if (response.ok && ['browser.screenshot', 'android.screenshot'].includes(name) && !args?.path && previews < 4) {
+            image = await previewScreenshot(response.result?.path, name === 'android.screenshot');
             if (image) previews++;
           }
           event('tool', { id, state, name, provider: provider || response.result?.provider, step: calls, limit, ms, result: redactSecrets(inspect(response.ok ? response.result : response.error).text), image });

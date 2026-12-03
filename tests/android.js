@@ -1,0 +1,114 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createAndroidTools, detect, discover, planBuild } = require('../core/tools/android');
+const { createWorkspacePermissions } = require('../core/workspace-permissions');
+const { containerArgs } = require('../core/tools/isolated-test');
+
+const image = 'sha256:' + 'a'.repeat(64);
+
+function fixture(t) {
+  const temp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'lokalai-android-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const root = path.join(temp, 'project');
+  fs.mkdirSync(path.join(root, 'app', 'src', 'main'), { recursive: true });
+  const fixtures = { 'settings.gradle.kts': 'include(":app")', 'app/build.gradle.kts': 'buildFeatures { compose = true }',
+    'app/src/main/AndroidManifest.xml': '<manifest/>' };
+  for (const [file, contents] of Object.entries(fixtures)) fs.writeFileSync(path.join(root, file), contents);
+  const permissions = path.join(temp, 'permissions.json');
+  const manager = createWorkspacePermissions(permissions);
+  const id = manager.add(root);
+  manager.set(id, { read: true, list: true, terminal: true, create: true });
+  return { temp, root, permissions, manager, id, scope: manager.scope(id), files: Object.keys(fixtures) };
+}
+
+test('Android discovery identifies a Compose project without launching Gradle or ADB', (t) => {
+  const { scope } = fixture(t);
+  assert.equal(detect(scope).android, true);
+  assert.equal(detect(scope).composeHint, true);
+  assert.equal(typeof discover().java, 'boolean');
+  assert.match(detect(scope).script, /build.gradle.kts/);
+});
+
+test('project policy keeps physical installation and APK export separate from emulator consent', (t) => {
+  const { scope, manager, id, permissions, temp } = fixture(t);
+  const tools = createAndroidTools({ scope, root: path.join(temp, 'artifacts') });
+  const tool = (name) => tools.find((entry) => entry.name === 'android.' + name);
+  assert.equal(tool('emulator_start').projectPolicy(), false);
+  assert.throws(() => manager.setAndroidPolicy(id, { image: 'mutable:latest', emulator: true,
+    physicalInstall: false, exportApk: false }), /ID образа/);
+  manager.setAndroidPolicy(id, { image, emulator: true, physicalInstall: false, exportApk: false });
+  assert.equal(createWorkspacePermissions(permissions).scope(id).androidPolicy().emulator, true);
+  assert.equal(tool('emulator_start').projectPolicy(), true);
+  assert.equal(tool('physical_install').projectPolicy(), false);
+  assert.equal(tool('export').projectPolicy(), false);
+  assert.equal(tool('physical_install').manualOnly, true);
+});
+
+test('Gradle recipe fixes tasks and limits resources without sharing host paths or the network', () => {
+  const args = containerArgs('fixture', image, undefined, 'android-instrumentation');
+  assert.ok(args.includes('--network=none'));
+  assert.ok(args.includes('--read-only'));
+  assert.ok(args.includes('--pull=never'));
+  assert.ok(args.includes('--memory=4g'));
+  assert.ok(!args.includes('--mount'));
+  assert.match(args.at(-1), /:app:assembleDebugAndroidTest/);
+  assert.match(args.at(-1), /--offline/);
+});
+
+test('approved isolated build snapshots only selected source and retains the APK by hash', {
+  skip: !discover().docker,
+}, async (t) => {
+  const { scope, manager, id, temp, root, files } = fixture(t);
+  const artifactDir = path.join(temp, 'artifacts');
+  const bytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x41]);
+  const tools = createAndroidTools({ scope, root: artifactDir, runBuild: async (_executable, _image, source, opts) => {
+    assert.equal(opts.recipe, 'android-build');
+    assert.deepEqual(JSON.parse(source).map(([name]) => name), files);
+    return { exit: 0, stdout: 'LOKALAI_ANDROID_APK:' + bytes.toString('base64') + '\n', stderr: '' };
+  } });
+  const tool = (name) => tools.find((entry) => entry.name === 'android.' + name);
+  const { createRegistry } = require('../core/tools/registry');
+  const { createWorkspace } = require('../main/workspace');
+  const registry = createRegistry().addMany(tools);
+  const wrapped = createWorkspace({ emit() {}, getRegistry: () => registry, getWindow: () => assert.fail('Unexpected modal'),
+    policyPath: path.join(temp, 'tool-policy.json') }).turn(1).tools(registry, new AbortController().signal, scope, true, true, true);
+  const args = { image, task: 'apk', files };
+  assert.equal(tool('gradle').projectPolicy(args), false);
+  assert.equal((await wrapped.call('android.gradle', args)).code, 'APPROVAL_REQUIRED');
+  for (const name of ['../extra', 'local.properties', 'app/private.jks', 'app/key.p12']) {
+    assert.equal(planBuild({ ...args, files: [...files, name] }, scope), null);
+  }
+  const plan = planBuild(args, scope);
+  assert.ok(plan.exact);
+  scope.rememberCommand(plan.key, 'always');
+  assert.equal(tool('gradle').projectPolicy(args), true);
+  const { result } = await wrapped.call('android.gradle', args);
+  assert.equal(result.exit, 0);
+  assert.match(result.apk, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(result.stdout, /LOKALAI_ANDROID_APK/);
+  manager.setAndroidPolicy(id, { image, emulator: false, physicalInstall: false, exportApk: true });
+  assert.equal(tool('export').projectPolicy(), true);
+  assert.equal((await wrapped.call('android.export', { apk: result.apk, path: 'example.apk' })).code, 'APPROVAL_REQUIRED');
+  tool('export').run({ apk: result.apk, path: 'example.apk' });
+  assert.deepEqual(fs.readFileSync(path.join(root, 'example.apk')), bytes);
+  assert.throws(() => tool('export').run({ apk: result.apk, path: 'example.apk' }));
+});
+
+test('Android Gradle wrapper runs in an actual Docker container with a fixture Gradle', {
+  skip: !process.env.LOKALAI_ANDROID_TEST_IMAGE,
+}, async (t) => {
+  const { scope, temp, files } = fixture(t);
+  const tool = createAndroidTools({ scope, root: path.join(temp, 'apk') }).find((item) => item.name === 'android.gradle');
+  const args = { image: process.env.LOKALAI_ANDROID_TEST_IMAGE, task: 'apk', files };
+  const safe = planBuild(args, scope);
+  scope.rememberCommand(safe.key, 'always');
+  const response = await tool.run(args, {});
+  assert.equal(response.exit, 0, JSON.stringify(response));
+  assert.match(response.apk, /^[a-f0-9]{64}$/);
+  assert.match(response.stdout, /fixture Gradle/);
+});

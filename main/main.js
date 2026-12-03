@@ -349,6 +349,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       { ...modelSettings, workers: modelSettings.workers.filter((worker) => !worker.provider) };
     const delegate = !canShare ? null : modelNetwork.delegationTool(legacySettings, controller.signal, delegated.sendWorker);
     const extra = [delegate, ...delegated.tools].filter(Boolean);
+    if (provider) localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => !name.startsWith('android.')));
     const registry = remoteSafe ? safeTools() : extra.length
       ? createRegistry().addMany([...localRegistry.list(), ...extra]) : localRegistry;
     const intermediateReplies = [];
@@ -692,6 +693,10 @@ function registerIpc() {
       if (input.action === 'bind') {
         if (!convId || remoteConversation(convId) || currentAbort) throw new Error('Выбор проекта доступен в локальном чате без активной задачи');
         projectPermissions.bind(convId, input.id);
+      }
+      if (input.action === 'android-policy') {
+        projectPermissions.setAndroidPolicy(input.id, input.policy);
+        if (projectPermissions.chat(activeProjectTurn ?? runningProject?.convId).active === input.id) currentAbort?.abort();
       }
       if (input.action === 'diagnostics-policy') {
         projectPermissions.setDiagnostics(input.id, input.enabled);

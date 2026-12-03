@@ -919,7 +919,29 @@ async function refreshProjectPermissions(input) {
     approve.onclick = () => run(() => refreshProjectPermissions({
       action: 'approve-command', id: dir.id, cmd: command.value, cwd: cwd.value || '.',
     }));
-    card.append(fields, save, open, remove, trust, reset, terminalLabel, commandLabel, cwdLabel, approve);
+    const androidPanel = element('details');
+    androidPanel.append(element('summary', '', 'Разрешения Android'));
+    const androidInputs = {};
+    for (const [key, title] of Object.entries({ emulator: 'Изолированный эмулятор', physicalInstall: 'Установка на физическое устройство с подтверждением',
+      exportApk: 'Экспорт APK в проект' })) {
+      const field = element('label', '', title);
+      const input = element('input');
+      input.type = 'checkbox';
+      input.checked = dir.androidPolicy?.[key] === true;
+      androidInputs[key] = input;
+      field.append(input);
+      androidPanel.append(field);
+    }
+    const imageLabel = element('label', '', 'Локальный образ Android (sha256)');
+    const image = element('input');
+    image.value = dir.androidPolicy?.image || '';
+    imageLabel.append(image);
+    const saveAndroid = element('button', '', 'Сохранить разрешения Android');
+    saveAndroid.type = 'button';
+    saveAndroid.onclick = () => run(() => refreshProjectPermissions({ action: 'android-policy', id: dir.id,
+      policy: { image: image.value.trim(), ...Object.fromEntries(Object.entries(androidInputs).map(([key, input]) => [key, input.checked])) } }));
+    androidPanel.append(imageLabel, saveAndroid);
+    card.append(fields, save, open, remove, trust, reset, terminalLabel, commandLabel, cwdLabel, approve, androidPanel);
     return card;
   }));
   projectControls();

@@ -70,8 +70,8 @@ function createTerminalTools(opts = {}) {
       if (safe?.isolatedTest) {
         const { image, file, runner, recipe, files } = safe.isolatedTest;
         const source = recipe ? snapshot(files, opts.scope) : readCheckedFile(opts.scope.check, file, 1024 * 1024);
-        resolve(runIsolatedTest(safe.executable, image, source, { timeout: timeoutMs, signal, runner, recipe })
-          .then((result) => ({ ...result, stdout: trimOutput(result.stdout), stderr: trimOutput(result.stderr) })));
+        resolve(runIsolatedTest(safe.executable, image, source, { timeout: recipe?.startsWith('android-') ? 300000 : timeoutMs, signal, runner, recipe })
+          .then((result) => ({ ...result, stdout: trimOutput(recipe?.startsWith('android-') ? result.stdout.replace(/^LOKALAI_ANDROID_APK:.*$/gm, '') : result.stdout), stderr: trimOutput(result.stderr) })));
         return;
       }
       const cwd = safe?.cwd || (opts.check ? opts.check(args?.cwd || '.', 'terminal') : args && args.cwd ? path.resolve(args.cwd) : path.resolve(sandboxRoot));
