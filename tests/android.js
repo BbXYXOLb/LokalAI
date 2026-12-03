@@ -66,7 +66,7 @@ test('approved isolated build snapshots only selected source and retains the APK
   const { scope, manager, id, temp, root, files } = fixture(t);
   const artifactDir = path.join(temp, 'artifacts');
   const bytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x41]);
-  const tools = createAndroidTools({ scope, root: artifactDir, runBuild: async (_executable, _image, source, opts) => {
+  const tools = createAndroidTools({ scope, root: artifactDir, probeImage: async () => null, runBuild: async (_executable, _image, source, opts) => {
     assert.equal(opts.recipe, 'android-build');
     assert.deepEqual(JSON.parse(source).map(([name]) => name), files);
     return { exit: 0, stdout: 'LOKALAI_ANDROID_APK:' + bytes.toString('base64') + '\n', stderr: '' };
@@ -78,6 +78,8 @@ test('approved isolated build snapshots only selected source and retains the APK
   const wrapped = createWorkspace({ emit() {}, getRegistry: () => registry, getWindow: () => assert.fail('Unexpected modal'),
     policyPath: path.join(temp, 'tool-policy.json') }).turn(1).tools(registry, new AbortController().signal, scope, true, true, true);
   const args = { image, task: 'apk', files };
+  assert.equal((await wrapped.call('android.local_gradle', { task: 'apk' })).code, 'APPROVAL_REQUIRED');
+  assert.equal((await registry.call('android.local_gradle', { task: 'apk' })).code, 'APPROVAL_REQUIRED');
   assert.equal(tool('gradle').projectPolicy(args), false);
   assert.equal((await wrapped.call('android.gradle', args)).code, 'APPROVAL_REQUIRED');
   for (const name of ['../extra', 'local.properties', 'app/private.jks', 'app/key.p12']) {
@@ -111,4 +113,41 @@ test('Android Gradle wrapper runs in an actual Docker container with a fixture G
   assert.equal(response.exit, 0, JSON.stringify(response));
   assert.match(response.apk, /^[a-f0-9]{64}$/);
   assert.match(response.stdout, /fixture Gradle/);
+});
+
+test('readiness explains missing approval, wrong hash and oversized inputs before running Docker', {
+  skip: !discover().docker,
+}, async (t) => {
+  const { scope, root, temp, files } = fixture(t);
+  let inspections = 0;
+  const { blocker } = require('../core/task-blockers');
+  const tool = createAndroidTools({ scope, root: path.join(temp, 'apk'), probeImage: async () => {
+    inspections++;
+    return blocker('missingImage', 'Локальный образ отсутствует');
+  } }).find(({ name }) => name === 'android.readiness');
+  const args = { image, task: 'apk', files };
+  assert.equal((await tool.run({ ...args, image: image.slice(7) }, {})).blocker.code, 'ANDROID_IMAGE_REQUIRED');
+  assert.equal((await tool.run(args, {})).blocker.code, 'APPROVAL_REQUIRED');
+  const approved = planBuild(args, scope);
+  scope.rememberCommand(approved.key, 'always');
+  assert.equal((await tool.run(args, {})).blocker.code, 'DOCKER_IMAGE_MISSING');
+  assert.equal(inspections, 1);
+  fs.truncateSync(path.join(root, files[0]), 16 * 1024 * 1024 + 1);
+  assert.equal((await tool.run(args, {})).blocker.code, 'ANDROID_PROJECT_INPUT');
+  assert.equal(inspections, 1);
+});
+
+test('Docker readiness distinguishes failed engine, nonexistent image and Linux image without SDK', {
+  skip: !process.env.LOKALAI_TEST_DOCKER_IMAGE,
+}, async () => {
+  const { inspectImage, inspectAndroidImage } = require('../core/tools/isolated-test');
+  const { dockerExecutable } = require('../core/tools/safe-terminal');
+  assert.equal((await inspectImage(process.execPath, image)).code, 'DOCKER_UNAVAILABLE');
+  const docker = dockerExecutable(process.platform);
+  assert.equal((await inspectImage(docker, image)).code, 'DOCKER_IMAGE_MISSING');
+  const local = process.env.LOKALAI_TEST_DOCKER_IMAGE;
+  assert.equal(await inspectImage(docker, local), null);
+  const mismatch = await inspectAndroidImage(docker, local);
+  assert.equal(mismatch.code, 'DOCKER_IMAGE_INCOMPATIBLE');
+  assert.match(mismatch.component, /Android SDK/);
 });

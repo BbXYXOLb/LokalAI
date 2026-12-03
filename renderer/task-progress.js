@@ -78,7 +78,7 @@ window.TaskProgress = (() => {
     return detail;
   }
 
-  function panel(root, progress, openPlan) {
+  function panel(root, progress, openPlan, controls) {
     if (!progress) {
       root.replaceChildren(node('p', 'Здесь появится прогресс проектной задачи.', 'muted'));
       return;
@@ -127,6 +127,36 @@ window.TaskProgress = (() => {
     const button = node('button', 'Открыть план проекта');
     button.onclick = openPlan;
     const elements = [base];
+    const blocked = progress.stages.filter(({ blocker }) => blocker);
+    if (progress.integration?.blocker) blocked.push({ title: 'Итоговая проверка', blocker: progress.integration.blocker });
+    if ((blocked.length || progress.readinessResolved) && controls) {
+      const box = node('section', null, 'task-blockers');
+      box.append(node('h3', blocked.length ? 'Требуется действие пользователя' : 'Можно продолжить выполнение'));
+      for (const { id, title, blocker } of blocked) {
+        const card = node('article');
+        card.append(node('strong', title), node('p', blocker.reason));
+        if (blocker.component) card.append(node('p', 'Компонент · ' + blocker.component));
+        if (blocker.permission) card.append(node('p', 'Разрешение · ' + blocker.permission));
+        card.append(node('p', blocker.action));
+        const settings = node('button', 'Открыть настройку');
+        settings.onclick = () => controls.navigate(blocker.settings);
+        card.append(settings);
+        if (id && !['running', 'planning'].includes(progress.status)) {
+          const retry = node('button', 'Разблокировать этап для повторного запуска');
+          retry.onclick = () => controls.retry(id);
+          card.append(retry);
+        }
+        box.append(card);
+      }
+      if (!['running', 'planning'].includes(progress.status)) {
+        const check = node('button', 'Повторить проверку готовности');
+        check.onclick = controls.check;
+        const resume = node('button', 'Продолжить с контрольной точки');
+        resume.onclick = controls.resume;
+        box.append(check, resume);
+      }
+      elements.push(box);
+    }
     if (progress.stages.length) elements.push(stages);
     if (openPlan) elements.push(button);
     if (progress.errors.length) {

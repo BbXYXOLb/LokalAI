@@ -17,7 +17,7 @@ const settingsRanges = {
 function settings(input = {}) {
   const clean = { ...defaults, ...input };
   if (!['agent', 'auto', 'project', 'autonomous'].includes(clean.mode) || typeof clean.autoContinue !== 'boolean' || typeof clean.constraints !== 'string' || clean.constraints.length > 4000 ||
-      typeof clean.testCommand !== 'string' || clean.testCommand.length > 300 || /[\r\n\0]/.test(clean.testCommand) ||
+      typeof clean.testCommand !== 'string' || clean.testCommand.length > (/^lokalai-project sha256:[a-f0-9]{64} android-/.test(clean.testCommand) ? 96 * 1024 : 300) || /[\r\n\0]/.test(clean.testCommand) ||
       (clean.project !== '' && !validId(clean.project)) || !validId(clean.planner)) throw new Error('Проверьте режим, проект и планировщик');
   for (const [key, [min, max]] of Object.entries(settingsRanges)) {
     if (!Number.isInteger(clean[key]) || clean[key] < min || clean[key] > max) throw new Error('Недопустимый параметр ' + key);
@@ -212,7 +212,7 @@ function taskInput(run, task) {
   };
 }
 
-function createOrchestrator({ store, plan, execute, verify, baseline, revalidate, integrate, failure = (error) => ({ message: String(error.message), code: error.code }), changed = () => {} }) {
+function createOrchestrator({ store, plan, execute, verify, baseline, revalidate, integrate, prepare, failure = (error) => ({ message: String(error.message), code: error.code }), changed = () => {} }) {
   const active = new Map();
   const save = (run) => {
     run.lastActivityAt = Date.now();
@@ -237,6 +237,11 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     if (!run || active.has(convId)) return run;
     let interrupted = run.status === 'running' || run.status === 'planning';
     for (const task of run.tasks) {
+      if (task.status === 'blocked' && !task.blocker && awaitingApproval(task.diagnostic?.code)) {
+        task.blocker = require('./task-blockers').blocker(
+          task.diagnostic.code === 'TERMINAL_SCOPE' ? 'terminal' : 'approval',
+          task.error || 'Действие требует разрешения проекта');
+      }
       if (!['running', 'verifying'].includes(task.status)) continue;
       interrupted = true;
       pause(task, true);
@@ -327,6 +332,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       task.result = result;
       task.error = null;
       delete task.diagnostic;
+      delete task.blocker;
       task.status = 'done';
       delete task.verificationPending;
       task.completedAt = Date.now();
@@ -337,11 +343,12 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         if (detail.tokens) task.tokens += detail.tokens;
       }
       if (!cancelled()) {
+        if (error.blocker) task.blocker = error.blocker;
         task.diagnostic = failure(error, phase, run);
         task.error = task.diagnostic.message;
         run.errors.push({ task: task.id, error: task.error, at: Date.now() });
         if (run.errors.length > 100) run.errors.shift();
-        task.status = !awaitingApproval(error.code) && !['ACCESS_DENIED', 'PROJECT_BUDGET'].includes(error.code) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
+        task.status = !error.blocker && !awaitingApproval(error.code) && !['ACCESS_DENIED', 'PROJECT_BUDGET'].includes(error.code) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
       }
     } finally {
       if (cancelled()) pause(task, projectSignal?.aborted);
@@ -351,11 +358,65 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     }
   }
 
+  async function checkBlocked(run, task, signal, probes) {
+    if (!prepare) return null;
+    try {
+      return await prepare(run, task, signal, probes);
+    } catch (error) {
+      signal?.throwIfAborted();
+      return error.blocker || require('./task-blockers').blocker('approval',
+        'Рабочая директория или разрешения проекта недоступны', { permission: error.operation || 'read' });
+    }
+  }
+
+  async function recheck(convId, signal) {
+    if (active.has(convId)) throw new Error('Проверка уже выполняется или проект активен');
+    const run = get(convId);
+    if (!run?.tasks.length || run.status === 'cancelled') throw new Error('Нет плана для проверки');
+    active.set(convId, new Map());
+    try {
+      const probes = new Map();
+      let resolved = false;
+      for (const task of run.tasks) {
+        signal?.throwIfAborted();
+        if (task.status !== 'pending' && !(task.status === 'blocked' && task.blocker)) continue;
+        const problem = await checkBlocked(run, task, signal, probes);
+        if (problem) {
+          task.status = 'blocked';
+          task.error = problem.reason;
+          task.blocker = problem;
+          task.preflightBlocked = true;
+        } else if (task.preflightBlocked) {
+          resolved = true;
+          task.status = 'pending';
+          task.error = null;
+          delete task.blocker;
+          delete task.preflightBlocked;
+          delete task.diagnostic;
+        }
+      }
+      if (prepare && run.config.mode === 'autonomous' && run.integration?.blocker) {
+        const problem = await checkBlocked(run, null, signal, probes);
+        if (problem) run.integration = { status: 'blocked', code: problem.code, error: problem.reason, blocker: problem };
+        else {
+          resolved = true;
+          delete run.integration;
+        }
+      }
+      if (resolved) run.readinessResolved = true;
+      save(run);
+      return run;
+    } finally { active.delete(convId); }
+  }
+
   async function resume(convId, signal) {
     if (active.has(convId)) throw new Error('Проект уже выполняется');
     const run = get(convId);
     if (!run?.tasks.length || run.status === 'cancelled') throw new Error('Нет плана для продолжения');
+    await recheck(convId, signal);
+    if (active.has(convId)) throw new Error('Проект уже выполняется');
     const running = new Map();
+    Object.assign(run, get(convId));
     const autonomous = run.config.mode === 'autonomous';
     const deadlineAt = autonomous && (run.backgroundDeadlineAt ?? Date.now() + (run.config.wallMinutes ?? defaults.wallMinutes) * 60000);
     const remaining = deadlineAt ? deadlineAt - Date.now() : 0;
@@ -397,12 +458,14 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           task.completedAt = Date.now();
           task.error = null;
         } catch (error) {
+          if (error.blocker) task.blocker = error.blocker;
           task.diagnostic = failure(error, 'stage-verification', run);
           task.error = task.diagnostic.message;
-          if (!signal?.aborted) task.status = !awaitingApproval(error.code) && error.code !== 'ACCESS_DENIED' && canRetry(run, task) ? 'pending' : 'blocked';
+          if (!signal?.aborted) task.status = !error.blocker && !awaitingApproval(error.code) && error.code !== 'ACCESS_DENIED' && canRetry(run, task) ? 'pending' : 'blocked';
         }
       }
       run.status = 'running';
+      delete run.readinessResolved;
       delete run.activity;
       run.activeSince = Date.now();
       run.startedAt ??= run.activeSince;
@@ -432,7 +495,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           save(run);
           run.integration = { status: 'done', ...await integrate(run, signal, () => save(run)) };
         } catch (error) {
-          run.integration = { status: 'blocked', code: error.code, error: String(error.message).slice(0, 400) };
+          run.integration = { status: 'blocked', code: error.code, blocker: error.blocker, error: String(error.message).slice(0, 400) };
         }
       }
     } catch (error) {
@@ -489,7 +552,8 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   function setIntegrationCommand(convId, command) {
     if (active.has(convId)) return;
     const run = get(convId);
-    if (run?.status !== 'blocked' || run.integration?.code !== 'INTEGRATION_TEST_REQUIRED') return;
+    if (!run || !['blocked', 'paused'].includes(run.status) ||
+        !(run.integration?.status === 'blocked' || run.tasks.some(({ blocker }) => blocker))) return;
     run.config.testCommand = settings({ ...run.config, testCommand: command }).testCommand;
     save(run);
   }
@@ -533,13 +597,16 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         if (!['paused', 'blocked'].includes(task.status)) throw new Error('Этап не требует повторного запуска');
         task.status = 'pending';
         task.retryFrom = task.attempts;
+        if (task.blocker) run.readinessResolved = true;
+        delete task.blocker;
+        delete task.preflightBlocked;
       }
       run.status = 'paused';
     }
     save(run);
   }
 
-  return { get, start, resume, edit, modify, increaseBudget, setIntegrationCommand };
+  return { get, start, resume, edit, modify, increaseBudget, setIntegrationCommand, recheck };
 }
 
 module.exports = { settings, projectBudget, defaults, settingsRanges, relative, validId, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };

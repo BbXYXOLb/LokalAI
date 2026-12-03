@@ -24,6 +24,56 @@ function containerArgs(name, image, runner = 'node', recipe) {
     '--workdir=/', ...(recipe ? ['--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=' + tmp + ',mode=1777'] : []), ...command];
 }
 
+async function inspectImage(docker, image, signal) {
+  const { blocker } = require('../task-blockers');
+  const component = 'Docker Engine';
+  if (!docker) return blocker('docker', 'Исполняемый файл Docker недоступен', { component });
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalai-docker-probe-'));
+  const invoke = (args) => new Promise((resolve) => execFile(docker,
+    ['--config', dir, '--host', dockerEndpoint(), ...args],
+    { cwd: dir, env: Object.fromEntries(Object.entries(process.env)
+      .filter(([name]) => ['SYSTEMROOT', 'WINDIR'].includes(name.toUpperCase()))),
+      windowsHide: true, signal, timeout: 5000, maxBuffer: 32768 },
+    (error, stdout) => resolve(error ? null : stdout.trim())));
+  try {
+    const engine = await invoke(['info', '--format', '{{.OSType}}']);
+    signal?.throwIfAborted();
+    if (engine !== 'linux') return blocker('docker', 'Linux Docker Engine не готов', { component });
+    const details = await invoke(['image', 'inspect', '--format', '{{.Id}} {{.Os}}', image]);
+    signal?.throwIfAborted();
+    if (!details) return blocker('missingImage', 'В Docker отсутствует согласованный образ', { component: image });
+    if (details !== image + ' linux') return blocker('incompatible', 'Указанный ID не соответствует локальному Linux-образу', { component: image });
+    return null;
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
+}
+
+async function inspectAndroidImage(docker, image, signal) {
+  const prerequisite = await inspectImage(docker, image, signal);
+  if (prerequisite) return prerequisite;
+  const source = Buffer.from(`
+    const fs = require('node:fs'), path = require('node:path');
+    const executable = (name) => {
+      try { fs.accessSync(name, fs.constants.X_OK); return fs.statSync(name).isFile(); }
+      catch { return false; }
+    };
+    const gradle = (process.env.PATH || '').split(':').some((dir) => executable(path.join(dir, 'gradle')));
+    const java = executable(path.join(process.env.JAVA_HOME || '/opt/jdk', 'bin', 'java'));
+    const sdk = fs.existsSync('/opt/android-sdk/platforms') && fs.existsSync('/opt/android-sdk/build-tools');
+    console.log(JSON.stringify({ gradle, java, sdk }));
+  `);
+  const result = await runIsolatedTest(docker, image, source, { signal, timeout: 8000 });
+  signal?.throwIfAborted();
+  let capabilities;
+  try { capabilities = JSON.parse(result.stdout.trim()); } catch { /* Missing Node or unreadable image. */ }
+  const missing = ['gradle', 'java', 'sdk'].filter((key) => capabilities?.[key] !== true);
+  if (result.exit !== 0 || missing.length) {
+    return require('../task-blockers').blocker('incompatible', 'Образ не прошёл проверку Android-среды', {
+      component: result.exit !== 0 ? 'Node.js / запуск образа' : missing.map((key) => ({ gradle: 'Gradle', java: 'JDK', sdk: 'Android SDK' })[key]).join(', '),
+    });
+  }
+  return null;
+}
+
 async function runIsolatedTest(docker, image, source, options) {
   const name = 'lokalai-test-' + randomUUID();
   const cfg = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalai-docker-'));
@@ -31,7 +81,7 @@ async function runIsolatedTest(docker, image, source, options) {
     .filter(([name]) => ['SYSTEMROOT', 'WINDIR'].includes(name.toUpperCase())));
   const exec = (args, { signal, timeout, input } = {}) => new Promise((resolve) => {
     const child = execFile(docker, ['--config', cfg, '--host', dockerEndpoint(), ...args],
-      { cwd: cfg, env, signal, timeout: timeout ?? 10000, maxBuffer: options.recipe?.startsWith('android-') ? 18 * 1024 * 1024 : 1024 * 1024, windowsHide: true },
+      { cwd: cfg, env, signal, timeout: timeout ?? 10000, maxBuffer: options.recipe?.startsWith('android-') ? 68 * 1024 * 1024 : 1024 * 1024, windowsHide: true },
       (error, stdout, stderr) => resolve({
         stdout, stderr: stderr || (error && typeof error.code !== 'number' ? 'Не удалось запустить изолированный тест' : ''),
         exit: error ? (typeof error.code === 'number' ? error.code : null) : 0,
@@ -54,4 +104,4 @@ async function runIsolatedTest(docker, image, source, options) {
   }
 }
 
-module.exports = { runIsolatedTest, containerArgs, dockerEndpoint };
+module.exports = { runIsolatedTest, containerArgs, dockerEndpoint, inspectImage, inspectAndroidImage };

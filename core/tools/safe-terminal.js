@@ -9,15 +9,19 @@ const { readCheckedFile } = require('../workspace-permissions');
 
 // The approved subset executes explicit arguments or a bounded literal search.
 // The original shell command is never executed on this path.
+function commandLimit(command) {
+  return /^lokalai-project sha256:[a-f0-9]{64} android-/.test(command) ? 96 * 1024 : 2000;
+}
+
 function words(command) {
-  if (typeof command !== 'string' || command.length > 2000 || /[\x00-\x1f&|<>^%!`$;'()]/.test(command)) return null;
+  if (typeof command !== 'string' || command.length > commandLimit(command) || /[\x00-\x1f&|<>^%!`$;'()]/.test(command)) return null;
   const tokens = command.trim().match(/(?:[^\s"]|"[^"]*")+/g);
   if (!tokens || tokens.join('').replace(/\s/g, '') !== command.replace(/\s/g, '')) return null;
   return tokens.map((token) => token.replace(/"/g, ''));
 }
 
 function splitDiagnostics(command) {
-  if (typeof command !== 'string' || command.length > 2000) return null;
+  if (typeof command !== 'string' || command.length > commandLimit(command)) return null;
   let quoted = false;
   let from = 0;
   let when = 'always';
@@ -180,7 +184,7 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
                Object.hasOwn(recipes, args[1])) {
       const inputs = args.slice(2);
       if (args[1].startsWith('android-') && inputs.some((file) => /(?:^|\/)(?:local\.properties|.*\.(?:jks|keystore|p12|pfx))$/i.test(file))) return null;
-      const files = projectFiles(inputs, cwd, scope);
+      const files = projectFiles(inputs, cwd, scope, args[1]);
       executable = dockerExecutable(platform);
       if (!files || !executable) return null;
       isolatedTest = { image: args[0], recipe: args[1], files };

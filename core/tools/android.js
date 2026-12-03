@@ -8,9 +8,10 @@ const { execFile } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { promisify } = require('node:util');
 const { safeCommand, dockerExecutable } = require('./safe-terminal');
-const { snapshot } = require('./isolated-project');
-const { runIsolatedTest, dockerEndpoint } = require('./isolated-test');
+const { snapshot, limits, checkSize } = require('./isolated-project');
+const { runIsolatedTest, dockerEndpoint, inspectAndroidImage } = require('./isolated-test');
 
+const { blocker, blocked } = require('../task-blockers');
 const run = promisify(execFile);
 const lease = new Map();
 const imagePattern = /^sha256:[a-f0-9]{64}$/;
@@ -83,7 +84,22 @@ function planBuild(args, scope) {
 const runtimeEnv = () => Object.fromEntries(Object.entries(process.env)
   .filter(([name]) => ['SYSTEMROOT', 'WINDIR'].includes(name.toUpperCase())));
 
-function createAndroidTools({ scope, root, runBuild = runIsolatedTest }) {
+function explainBuild(args, scope) {
+  const tool = 'android.gradle';
+  if (!imagePattern.test(args?.image || '')) return blocker('image', 'Нужен ID Docker-образа с префиксом sha256:', { tool, component: 'Docker image' });
+  if (!dockerExecutable(process.platform)) return blocker('docker', 'Исполняемый файл Docker недоступен', { tool, component: 'Docker' });
+  const plan = planBuild(args, scope);
+  if (!plan) return blocker('size', 'Недопустимый сценарий Gradle, список файлов или область чтения', { tool, permission: 'read' });
+  if (!scope.commandAllowed(plan.key, true)) return blocker('approval', 'Точная команда Gradle и её список файлов ещё не согласованы',
+    { tool, permission: 'terminal + точная команда lokalai-project', alternatives: ['android.readiness'] });
+  return null;
+}
+
+function localGradleArgs(task) {
+  return ['--offline', '--no-daemon', task === 'apk' ? ':app:assembleDebug' : ':app:testDebugUnitTest'];
+}
+
+function createAndroidTools({ scope, root, runBuild = runIsolatedTest, probeImage = inspectAndroidImage }) {
   const prop = { type: 'string' };
   const schema = (properties = {}, required = Object.keys(properties)) => ({ type: 'object', properties, required });
   const result = (name, description, inputSchema, handler, extra = {}) => ({ name: 'android.' + name, description,
@@ -158,17 +174,36 @@ function createAndroidTools({ scope, root, runBuild = runIsolatedTest }) {
     setTimeout(() => process.exit(124), 30 * 60 * 1000).unref();
     p.on('exit', code => process.exit(code ?? 1));
   `;
+  async function readiness(args, signal) {
+    const details = explainBuild(args, scope);
+    if (details) return { ready: false, blocker: details, limits: limits('android-build') };
+    const plan = planBuild(args, scope);
+    const { image, files, recipe } = plan.isolatedTest;
+    try { checkSize(files, scope, recipe); }
+    catch {
+      return { ready: false, blocker: blocker('size', 'Файлы отсутствуют, превышают лимиты или являются ссылками',
+        { tool: 'android.gradle', permission: 'read' }), limits: limits(recipe) };
+    }
+    const blocked = await probeImage(plan.executable, image, signal);
+    return { ready: !blocked, blocker: blocked, limits: limits(recipe), image, task: args.task };
+  }
+
+  const gradleArgs = schema({ image: prop, task: prop, files: { type: 'array', items: prop } });
   tools.push(
+    result('readiness', 'Проверить точную изолированную сборку Android. Используй ID из настроек проекта, никогда не SHA дистрибутива Wrapper.',
+      gradleArgs, (args, context) => readiness(args, context.signal)),
     result('project', 'Распознать Android-проект с модулем app, Gradle и манифестом.', schema(), () => detect(scope)),
-    result('gradle', 'Запустить Gradle без сети: task apk, unit или instrumentation. Укажите предодобренный образ sha256 и список файлов проекта.',
-      schema({ image: prop, task: prop, files: { type: 'array', items: prop } }), async (args, context) => {
+    result('gradle', 'Запустить Gradle без сети: task apk, unit или instrumentation. Только точный согласованный набор image/task/files. SHA дистрибутива Gradle не является ID образа.',
+      gradleArgs, async (args, context) => {
+        const state = await readiness(args, context.signal);
+        if (!state.ready) throw blocked(state.blocker);
         const plan = planBuild(args, scope);
-        if (!plan || !scope.commandAllowed(plan.key, true)) throw new Error('Сначала предодобрите точную команду Android для этого проекта');
+        if (!plan || !scope.commandAllowed(plan.key, true)) throw blocked(blocker('approval', 'Разрешение сборки изменилось', { permission: 'terminal' }));
         const { image, files, recipe } = plan.isolatedTest;
-        const reply = await runBuild(plan.executable, image, snapshot(files, scope), { recipe, signal: context.signal, timeout: 300000 });
+        const reply = await runBuild(plan.executable, image, snapshot(files, scope, recipe), { recipe, signal: context.signal, timeout: 300000 });
         const apks = [];
         if (reply.exit === 0) for (const match of reply.stdout.matchAll(/^LOKALAI_ANDROID_APK:([A-Za-z0-9+/=]+)$/gm)) {
-          if (apks.length >= 2 || match[1].length > 8 * 1024 * 1024) throw new Error('Недопустимый артефакт Android');
+          if (apks.length >= 2 || match[1].length > 32 * 1024 * 1024) throw new Error('Недопустимый артефакт Android');
           const bytes = Buffer.from(match[1], 'base64');
           if (bytes.length < 4 || bytes.readUInt32LE(0) !== 0x04034b50) throw new Error('Gradle не вернул APK');
           apks.push(persist(root, scope, bytes));
@@ -178,6 +213,37 @@ function createAndroidTools({ scope, root, runBuild = runIsolatedTest }) {
           stdout: reply.stdout.replace(/^LOKALAI_ANDROID_APK:.*$/gm, '').slice(-12000), stderr: reply.stderr.slice(-8000),
           apk: apks[0], testApk: apks[1] };
       }),
+    result('local_gradle', 'Запустить Gradle Wrapper проекта на этом компьютере после ручного подтверждения. Без изоляции Docker. Task: apk или unit, только offline.',
+      schema({ task: { type: 'string', enum: ['apk', 'unit'] } }), async ({ task }, context) => {
+        if (!['apk', 'unit'].includes(task)) throw new Error('Недопустимая команда Gradle');
+        if (context.manualApproved !== true) throw blocked(blocker('approval', 'Локальная сборка требует ручного подтверждения точной команды',
+          { tool: 'android.local_gradle', permission: 'ручное подтверждение', alternatives: ['android.gradle'] }));
+        scope.check('.', 'terminal');
+        const host = discover();
+        if (!host.java || !host.sdk) throw blocked(blocker('incompatible', 'Для локальной сборки нужны JDK и Android SDK',
+          { tool: 'android.local_gradle', component: !host.java ? 'JDK' : 'Android SDK' }));
+        const win = process.platform === 'win32';
+        const launcher = win ? 'gradlew.bat' : 'gradlew';
+        for (const name of [launcher, 'gradle/wrapper/gradle-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties']) {
+          const stat = fs.lstatSync(scope.check(name, 'read'));
+          if (!stat.isFile() || stat.nlink !== 1) throw new Error('Gradle Wrapper отсутствует или является ссылкой');
+        }
+        const args = localGradleArgs(task);
+        const binary = win ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe') : scope.check(launcher, 'read');
+        const argv = win ? ['/d', '/c', '.\\gradlew.bat', ...args] : args;
+        const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+          /^(?:PATH|JAVA_HOME|ANDROID_HOME|ANDROID_SDK_ROOT|GRADLE_USER_HOME|USERPROFILE|HOME|TEMP|TMP|SYSTEMROOT|WINDIR)$/i.test(key)));
+        try {
+          const { stdout, stderr } = await run(binary, argv, { cwd: scope.root, env, windowsHide: true,
+            signal: context.signal, timeout: 300000, maxBuffer: 2 * 1024 * 1024 });
+          return { exit: 0, stdout: stdout.slice(-12000), stderr: stderr.slice(-8000) };
+        } catch (error) {
+          context.signal?.throwIfAborted();
+          return { exit: typeof error.code === 'number' ? error.code : null, stderr: String(error.stderr || error.message).slice(-8000) };
+        }
+      }, { manualOnly: true, approvalDetail: (args) =>
+        'Рабочая директория: ' + scope.root + '\nКоманда: ' + (process.platform === 'win32' ? 'gradlew.bat' : './gradlew') +
+        ' ' + localGradleArgs(args?.task).join(' ') + '\nGradle запустит код проекта с правами текущего пользователя.\n\n' }),
     result('emulator_start', 'Запустить изолированный Android Emulator из одобренного образа проекта.', schema(), async () => {
       const policy = scope.androidPolicy?.();
       if (!policy?.emulator || !imagePattern.test(policy.image)) throw new Error('Согласуйте образ эмулятора в карточке проекта');
@@ -282,13 +348,16 @@ function createAndroidTools({ scope, root, runBuild = runIsolatedTest }) {
       return { path: target };
     }),
   );
-  for (const tool of tools) if (!['android.discover', 'android.project'].includes(tool.name)) {
+  const gradle = tools.find(({ name }) => name === 'android.gradle');
+  gradle.projectBlocker = (args) => explainBuild(args, scope);
+  for (const tool of tools) if (!['android.discover', 'android.project', 'android.readiness'].includes(tool.name)) {
     tool.projectPolicy = (args) => {
       if (tool.name === 'android.gradle') {
         const plan = planBuild(args, scope);
         return !!plan && scope.commandAllowed(plan.key, true);
       }
       if (['android.devices', 'android.physical_install'].includes(tool.name)) return scope.androidPolicy?.().physicalInstall === true;
+      if (tool.name === 'android.local_gradle') return scope.permissions().includes('terminal') && scope.permissions().includes('read');
       if (tool.name === 'android.export') return scope.androidPolicy?.().exportApk === true;
       return allowed();
     };
@@ -296,4 +365,4 @@ function createAndroidTools({ scope, root, runBuild = runIsolatedTest }) {
   return tools;
 }
 
-module.exports = { createAndroidTools, discover, detect, planBuild };
+module.exports = { createAndroidTools, discover, detect, planBuild, explainBuild };

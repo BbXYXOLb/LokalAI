@@ -318,10 +318,12 @@ function showIntent(draft) {
   intentDraft = draft;
   $('#intent-card').hidden = !draft;
   $('#intent-card').open = !!draft;
-  $('#intent-question').textContent = draft?.spec.question || '';
+  $('#intent-question').textContent = [draft?.spec.question, draft?.blocker?.reason, draft?.blocker?.action].filter(Boolean).join(' · ');
+  $('#intent-readiness').hidden = !draft?.blocker;
+  $('#intent-fix-settings').hidden = !draft?.blocker;
   $('#intent-spec').value = draft ? describeSpec(draft.spec) : '';
   $('#intent-context').textContent = draft ? JSON.stringify(draft.spec.context, null, 2) : '';
-  $('#intent-accept').hidden = !!draft?.spec.question;
+  $('#intent-accept').hidden = !!(draft?.spec.question || draft?.blocker);
 }
 
 async function restoreIntent() {
@@ -352,7 +354,7 @@ async function compileIntent(command) {
       if (voiceTurn) window.LokalVoice.speak(result.draft.spec.question);
       return false;
     }
-    if (result.mode !== 'auto') {
+    if (result.mode !== 'auto' || result.draft.blocker) {
       field.value = '';
       if (voiceTurn) window.LokalVoice.speak(result.draft.spec.goal);
       return false;
@@ -380,6 +382,11 @@ $('#intent-settings').onsubmit = (event) => {
     if (result.ok) { await restoreIntent(); await intentSettings(); }
   });
 };
+$('#intent-fix-settings').onclick = () => { if (intentDraft?.blocker?.settings) show(intentDraft.blocker.settings); };
+$('#intent-readiness').onclick = () => run(async () => {
+  const result = await invoke('intent:compile', { action: 'readiness' });
+  if (result.ok) showIntent(result.draft);
+});
 $('#intent-accept').onclick = () => run(() => send(false, null, true));
 $('#intent-reset').onclick = () => run(async () => {
   await invoke('intent:compile', { action: 'clear' });
@@ -458,7 +465,7 @@ async function send(continuation = false, retry, approvedIntent = false) {
     if (!approvedIntent && !await compileIntent(draft)) return;
     if (intentDraft) {
       draft = $('#intent-spec').value.trim();
-      if (!draft || draft.length > 12000 || intentDraft.spec.question) return;
+      if (!draft || draft.length > 12000 || intentDraft.spec.question || intentDraft.blocker) return;
       intentKind = intentDraft.spec.kind;
       await invoke('intent:compile', { action: 'clear' });
       $('#intent-card').open = false;
@@ -1061,7 +1068,16 @@ function scheduleTaskProgress() {
         const chatProgress = $('#chat-task-progress');
         chatProgress.hidden = !current;
         chatProgress.replaceChildren(...(current ? [window.TaskProgress.compact(current)] : []));
-        window.TaskProgress.panel($('#task-progress-panel'), current, current?.id ? () => show('project-plan') : null);
+        window.TaskProgress.panel($('#task-progress-panel'), current, current?.id ? () => show('project-plan') : null, {
+          navigate: show,
+          check: () => run(async () => {
+            const result = await invoke('project:control', { action: 'recheck' });
+            notify(result.ok ? 'Проверка завершена. Состояние этапов обновлено.' : result.error || 'Проверка недоступна');
+            scheduleTaskProgress();
+          }),
+          retry: (id) => run(() => projectControl('retry', { id })),
+          resume: () => run(() => projectControl('resume')),
+        });
         const list = $('#background-progress');
         const items = view.background || [];
         list.hidden = !items.length;

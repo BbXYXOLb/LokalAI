@@ -118,6 +118,7 @@ function attachmentPreviews(value) {
 function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindow, getContext = () => null, redactSecrets = (text) => text, dialog, shell,
   policyPath = path.join(config.ROOT, 'data', 'workspace-tool-policy.json') }) {
   const confirm = createApprovalQueue(getWindow, dialog);
+  const { blocker } = require('../core/task-blockers');
   let policy;
   let writes = Promise.resolve();
   async function readPolicy() {
@@ -277,31 +278,33 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             if (scope?.id && ['fs.delete', 'fs.move'].includes(name)) selected = 'confirm';
           }
           if (tool?.selfApproval && selected !== 'deny') selected = unattended ? 'confirm' : 'allow';
+          const fail = (details) => {
+            event('tool', { id, name, state: 'denied', step: calls, limit, result: details.reason });
+            return { ok: false, code: details.code, error: details.reason, blocker: details };
+          };
           if (tool?.projectPolicy && selected !== 'deny') {
             if (!tool.projectPolicy(args)) {
-              const error = 'Действие Android не разрешено политикой проекта';
-              event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
-              return { ok: false, code: 'APPROVAL_REQUIRED', error };
+              return fail(tool.projectBlocker?.(args) || blocker('approval', 'Действие Android не разрешено политикой проекта',
+                { tool: name, permission: name, alternatives: ['android.readiness'] }));
             }
             selected = tool.manualOnly ? 'confirm' : 'allow';
           }
           if (!signal.aborted && unattended && selected === 'confirm') {
-            const error = 'Действие требует предварительно согласованных прав проекта';
-            event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
-            return { ok: false, code: 'APPROVAL_REQUIRED', error,
-              ...(restricted ? { alternatives: ['system.which', 'system.version', 'system.environment', 'fs.edit',
-                'предодобренный lokalai-project'] } : {}) };
+            const alternatives = restricted ? ['system.which', 'system.version', 'system.environment', 'fs.edit', 'lokalai-project'] : [];
+            const details = blocker('approval', 'Действие требует предварительно согласованных прав проекта',
+              { tool: name, permission: restricted ? 'terminal' : name, alternatives });
+            return { ...fail(details), ...(restricted ? { alternatives } : {}) };
           }
           if (!signal.aborted && selected !== 'deny' && ((tool?.restrictedToSafe && !safe) ||
               (approvedOnly && selected === 'confirm'))) {
             const error = 'Команда недоступна без подтверждения. Для диагностики используйте system.which/system.version, для правок fs.edit, для чтения fs.read/fs.search. Пропущенную проверку укажите в результате.';
-            event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
-            return { ok: false, code: 'TERMINAL_SCOPE', error };
+            return fail(blocker('terminal', error, { tool: name, permission: 'terminal', alternatives: ['system.which', 'fs.edit'] }));
           }
           let response;
           let state;
           let denial;
           let denialCode;
+          let manualApproved = false;
           if (signal.aborted) state = 'stopped';
           else if (selected === 'deny') {
             state = 'denied';
@@ -319,7 +322,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
                 type: 'warning',
                 title: 'Подтверждение действия',
                 message: name,
-                detail: (safe ? 'Проверенная команда в папке ' + safe.cwd + '\n\n' : restricted
+                detail: (tool.approvalDetail?.(args) || '') + (safe ? 'Проверенная команда в папке ' + safe.cwd + '\n\n' : restricted
                   ? 'Команда получает права процесса LokalAI и может читать, изменять и передавать данные за пределами проекта. Проверьте команду и её скрипты.\n\n' : '') +
                   description + '\n\n' + exact.text,
                 buttons: safe ? ['Отклонить', 'Разрешить один раз', 'На текущую сессию', 'Всегда для проекта'] :
@@ -331,7 +334,10 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
                 state = 'denied';
                 denialCode = answer.code || 'APPROVAL_DENIED';
                 denial = answer.code === 'APPROVAL_UNAVAILABLE' ? 'Окно подтверждения недоступно' : 'Пользователь не подтвердил действие';
-              } else if (safe && !signal.aborted) scope.rememberCommand(safe.key, choice);
+              } else if (!signal.aborted) {
+                manualApproved = true;
+                if (safe) scope.rememberCommand(safe.key, choice);
+              }
             }
           }
           if (signal.aborted) state = 'stopped';
@@ -339,7 +345,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             const call = () => {
               if (signal.aborted) return { ok: false, code: 'ABORTED', error: 'Действие остановлено' };
               observe?.('tool', { id, name, state: 'executing' });
-              return registry.call(name, args, { signal, scope, convId, ...(safe ? { safeOnly: safe.key } : {}) });
+              return registry.call(name, args, { signal, scope, convId, manualApproved, ...(safe ? { safeOnly: safe.key } : {}) });
             };
             response = scope ? await scope.run(call, async (request) => {
               if (unattended) return { code: 'APPROVAL_REQUIRED', error: 'Действие требует предварительно согласованных прав проекта' };
@@ -437,7 +443,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     });
   }
 
-  return { register, turn, confirm };
+  return { register, turn, confirm, mode };
 }
 
 function cpuCounters() {

@@ -15,6 +15,7 @@ async function main() {
   const root = path.resolve(__dirname, '..');
   const sent = [];
   const approvalGoal = 'Исправь файл при недоступном окне подтверждения';
+  const androidGoal = 'Собери APK проекта NarodnyVPN и подготовь независимый отчёт';
   const waitingGoal = 'Измени файл без доступного окна и сохрани контрольную точку';
   let approvalRequests = 0;
   let rejectPlan = false;
@@ -50,6 +51,10 @@ async function main() {
       const first = { ...tasks[0], files: [path.join(workspaceRoot, 'исходники', 'ocr.txt')], artifacts: [firstFile],
         criteria: [{ type: 'changed', path: broken ? 'исходники/другой.txt' : 'исходники\\ocr.txt' }] };
       delta = { content: rejectPlan ? '{"token":"DO_NOT_COPY_THIS_SECRET",' : JSON.stringify({ tasks: [user.content.includes('Проект: LectureNotes\n') ? tasks[0] : first, tasks[1]], decisions: ['Один формат файла'] }) };
+      if (user.content.includes(androidGoal)) delta = { content: JSON.stringify({ tasks: [
+        { ...tasks[0], title: 'Собери APK Android', goal: 'Запусти Android Gradle', },
+        { ...tasks[1], dependencies: [] },
+      ] }) };
       finish = 'stop';
     } else if (user.content === waitingGoal) {
       const n = msg.messages.filter(({ role }) => role === 'tool').length;
@@ -286,6 +291,35 @@ async function main() {
     assert.equal(checkpoint.reason, 'approval-required');
     assert.equal(checkpoint.history.at(-1).tool_call_id, 'waiting-1');
     assert.equal((await page.evaluate(() => window.api.invoke('agent:continue'))).ok, true);
+
+    await page.locator('#btn-conv-new').click();
+    await page.getByText('Чем помочь?').waitFor();
+    const vpn = path.join(copy, 'NarodnyVPN');
+    await fs.mkdir(vpn);
+    assert.ok(await page.evaluate(async (root) => {
+      const project = await window.api.invoke('project:permissions', { action: 'add', root, activate: true });
+      if (!project.ok) return false;
+      const permissions = await window.api.invoke('project:permissions', {
+        action: 'save', id: project.active, permissions: { read: true, list: true, terminal: true, create: true, edit: true },
+      });
+      const preferences = await window.api.invoke('project:settings', { mode: 'autonomous', testCommand: '' });
+      return permissions.ok && preferences.ok;
+    }, vpn));
+    const offset = sent.length;
+    await page.evaluate((content) => window.api.invoke('chat:send', {
+      profile: 'long', messages: [{ role: 'user', content }],
+    }), androidGoal);
+    const planState = await page.evaluate(() => window.api.invoke('project:plan'));
+    assert.equal(planState.run.tasks[0].attempts, 0);
+    assert.equal(planState.run.tasks[0].blocker.code, 'INTEGRATION_TEST_REQUIRED');
+    assert.equal(planState.run.tasks[1].status, 'done');
+    assert.equal(sent.slice(offset).some(({ messages }) => messages.some(({ content }) => content.startsWith('{') &&
+      content.includes('"task":{"id":"ocr"'))), false);
+    await page.getByRole('button', { name: 'Прогресс', exact: true }).click();
+    await page.getByText('Требуется действие пользователя', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Повторить проверку готовности', exact: true }).click();
+    await page.getByText('Проверка завершена. Состояние этапов обновлено.', { exact: true }).waitFor();
+    assert.equal((await page.evaluate(() => window.api.invoke('project:plan'))).run.tasks[0].attempts, 0);
 
     // Break the bridge for one handler to verify that rejected invokes use a separate diagnostic channel.
     await app.evaluate(({ ipcMain }) => ipcMain.removeHandler('chat:send'));

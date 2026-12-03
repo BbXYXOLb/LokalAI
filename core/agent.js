@@ -171,6 +171,7 @@ function createAgent(opts = {}) {
     let loopStops = 0;
     let loopChannel;
     let lastCompressionAttempt = -Infinity;
+    const { refusalKey } = require('./task-blockers');
     const refusedApprovals = new Set();
     let pendingApproval;
     let lastContent = ''; // последний текст модели (передаётся при max-steps)
@@ -198,6 +199,7 @@ function createAgent(opts = {}) {
         limit: maxAgentSteps, // фактический (учитывая подъём для browser)
         partial: resumable && !!(content || lastContent),
         compression,
+        ...(error?.blocker ? { blocker: error.blocker } : {}),
       };
       if (resumable) r.history = messages.slice(); // для «Продолжить выполнение»
       sendStep({ kind: 'final', reason, ok: r.ok, steps: steps.length, limit: maxAgentSteps });
@@ -342,7 +344,7 @@ function createAgent(opts = {}) {
           opts.onUpdateIteration?.();
           continue;
         }
-        if (pendingApproval) return finish(res.content, 'approval-required', new Error(pendingApproval));
+        if (pendingApproval) return finish(res.content, 'approval-required', pendingApproval);
         return finish(res.content || '', 'done');
       }
 
@@ -394,6 +396,10 @@ function createAgent(opts = {}) {
         } catch (e) {
           call = { ok: false, error: String((e && e.message) || e) };
         }
+        if (name === 'android.readiness' && call.ok && call.result?.ready === false && call.result.blocker) {
+          const blocker = call.result.blocker;
+          call = { ok: false, code: blocker.code, error: blocker.reason, blocker };
+        }
         let content = truncateForModel(JSON.stringify(call), maxToolResultChars);
 
         // loop-guard: проверяем действие СО ВСЕМ РЕЗУЛЬТАТОМ (жесткие лимиты +
@@ -419,12 +425,12 @@ function createAgent(opts = {}) {
 
         // Tool-сообщение для модели (OpenAI-формат, tool_call_id — тот же,
         // что в tool_calls ассистента выше).
-        const needsApproval = ['APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE'].includes(call.code);
-        const key = needsApproval ? JSON.stringify([name, args]) : null;
-        const waiting = needsApproval && refusedApprovals.has(key) ? call.error : null;
-        if (needsApproval) refusedApprovals.add(key);
+        const key = refusalKey(name, call);
+        const failure = key ? Object.assign(new Error(call.error), { blocker: call.blocker }) : null;
+        const waiting = key && refusedApprovals.has(key) ? failure : null;
+        if (key) refusedApprovals.add(key);
         return {
-          v, waiting, approval: needsApproval ? call.error : null,
+          v, waiting, approval: failure,
           succeeded: call.ok && (call.result?.exit === undefined || call.result.exit === 0),
           denied: call.code === 'ACCESS_DENIED' ? call.error : null,
           message: { role: 'tool', tool_call_id: modelToolCalls[ti].id, content },
@@ -443,7 +449,7 @@ function createAgent(opts = {}) {
         if (approval) pendingApproval = approval.approval;
         else if (verdicts.some((verdict) => verdict.succeeded)) pendingApproval = null;
         const waiting = verdicts.find((verdict) => verdict.waiting);
-        if (waiting) return finish(lastContent, 'approval-required', new Error(waiting.waiting));
+        if (waiting) return finish(lastContent, 'approval-required', waiting.waiting);
         const denied = verdicts.find((verdict) => verdict.denied);
         if (denied) return finish(lastContent, 'workspace-permission', new Error(denied.denied));
         const failed = verdicts.find(({ v }) => !v.ok);
@@ -461,7 +467,7 @@ function createAgent(opts = {}) {
               messages.push({ role: 'tool', tool_call_id: skipped.id, content: (denied || waiting) ? 'Вызов пропущен: доступ отклонён.' : 'Вызов пропущен защитой от повторов.' });
             }
             if (opts.onCheckpoint && ti !== toolCalls.length - 1) opts.onCheckpoint(messages);
-            if (waiting) return finish(lastContent, 'approval-required', new Error(waiting));
+            if (waiting) return finish(lastContent, 'approval-required', waiting);
             if (denied) return finish(lastContent, 'workspace-permission', new Error(denied));
             return finish(lastContent || null, v.reason); // частичный результат
           }

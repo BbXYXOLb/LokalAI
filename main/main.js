@@ -10,7 +10,7 @@ const { migrate, windowSettings, windowDefaults, catalog } = require('../core/se
 const voiceService = require('./voice');
 const intent = require('../core/intent');
 const { settings: orchestrationSettings, projectBudget, shouldPlan, validId } = require('../core/orchestrator');
-const { createProjectOrchestration, projectRoot, access: projectAccess } = require('./project-orchestration');
+const { createProjectOrchestration, projectRoot, access: projectAccess, checkReadiness, androidBuildRequested, discover: discoverAndroid } = require('./project-orchestration');
 const engine = require('../core/engine');
 const sup = require('../core/supervisor');
 const llm = require('../core/llm');
@@ -796,6 +796,13 @@ function registerIpc() {
     const mode = cfg.intent?.projects?.[workspaceId] || cfg.intent?.mode || 'direct';
     const saved = store.getIntent(convId);
     if (input.action === 'restore') return { ok: true, mode, draft: saved?.workspaceId === workspaceId ? saved : null };
+    if (input.action === 'readiness' && saved?.workspaceId === workspaceId && saved?.spec) {
+      if (currentAbort || runningProject) return { ok: false, error: 'Дождитесь окончания активной задачи' };
+      const scope = projectPermissions.scope(workspaceId);
+      saved.blocker = await checkReadiness(scope, readProjectSettings().testCommand, { android: true, skipPendingFiles: true });
+      store.saveIntent(convId, saved);
+      return { ok: true, mode, draft: saved };
+    }
     if (input.action === 'clear') { store.clearIntent(convId); return { ok: true, mode }; }
     if (mode === 'direct') return { ok: true, mode };
     if (currentAbort || runningProject || engineSwitching || ollamaUpdating) return { ok: false, error: 'Дождитесь окончания активной задачи' };
@@ -831,7 +838,13 @@ function registerIpc() {
       if (spec.question && answers.some(({ question }) => question.toLocaleLowerCase('ru').trim() === spec.question.toLocaleLowerCase('ru').trim())) {
         throw new Error('Вопрос уже был задан');
       }
-      const draft = { workspaceId, answers, spec };
+      const scope = projectPermissions.scope(workspaceId);
+      const mandatoryAndroid = ['auto', 'project', 'autonomous'].includes(policy.mode) &&
+        androidBuildRequested(scope, original + ' ' + spec.goal);
+      const blocker = mandatoryAndroid ? await checkReadiness(scope, policy.testCommand, {
+        android: true, signal: controller.signal, skipPendingFiles: true,
+      }) : null;
+      const draft = { workspaceId, answers, spec, blocker };
       store.saveIntent(convId, draft);
       return { ok: true, mode, draft };
     } catch (error) {
@@ -1516,6 +1529,10 @@ function registerIpc() {
       if (['pause-project', 'cancel-project'].includes(input?.action) && runningProject?.convId === convId) {
         if (input.action === 'cancel-project') runningProject.cancel = true;
         runningProject.controller.abort();
+      } else if (input?.action === 'recheck') {
+        if (currentAbort || runningProject) return { ok: false, error: 'Дождитесь остановки проекта' };
+        const run = await projectOrchestration.recheck(convId);
+        return { ok: true, progress: progressSnapshot(run), environment: discoverAndroid() };
       } else if (input?.action === 'resume') {
         const saved = projectOrchestration.get(convId);
         if (saved) {
@@ -2060,7 +2077,7 @@ function initDb() {
     const file = config.resolvePath(cfg.paths && cfg.paths.sqlite);
     store = db.createStore(file);
     projectOrchestration = createProjectOrchestration({
-      store, workspacePermissions: projectPermissions, providers: () => modelSettings, context: () => currentSlotContext, reasoningSupport: () => nativeReasoningBudget,
+      store, workspacePermissions: projectPermissions, toolMode: workspace.mode, providers: () => modelSettings, context: () => currentSlotContext, reasoningSupport: () => nativeReasoningBudget,
       changed: (convId) => publish('project:changed', { convId }),
       failure: (error, phase, run) => diagnose(error, phase, { convId: run.convId, taskId: run.id }),
       redact: (value) => delegation?.redact(value) ?? value,

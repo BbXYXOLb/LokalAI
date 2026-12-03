@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('node:path');
+const fs = require('node:fs');
 const { readCheckedFile } = require('../workspace-permissions');
 
 const recipes = Object.freeze({
@@ -15,18 +16,34 @@ const recipes = Object.freeze({
   'cmake-build': [['cmake', '-S', '.', '-B', '.lokalai-build'], ['cmake', '--build', '.lokalai-build']],
 });
 
-function projectFiles(names, cwd, scope) {
-  if (!names.length || names.length > 32 || new Set(names).size !== names.length) return null;
+const limits = (recipe) => recipe?.startsWith('android-') ?
+  { count: 512, file: 16 * 1024 * 1024, total: 48 * 1024 * 1024 } :
+  { count: 32, file: 1024 * 1024, total: 4 * 1024 * 1024 };
+
+function projectFiles(names, cwd, scope, recipe) {
+  if (!names.length || names.length > limits(recipe).count || new Set(names).size !== names.length) return null;
   if (names.some((name) => name.length > 160 || !name.split('/').every((part) =>
     /^[\p{L}\p{N}_][\p{L}\p{N}_. -]*$/u.test(part) && !/[. ]$/.test(part) &&
     !/^(?:node_modules|.*\.pem|.*\.key|.*sqlite)$/i.test(part)))) return null;
-  return names.map((name) => ({ name, file: scope.check(path.join(cwd, name), 'read') }));
+  const files = names.map((name) => ({ name, file: scope.check(path.join(cwd, name), 'read') }));
+  return files;
 }
 
-function snapshot(files, scope) {
-  let remain = 4 * 1024 * 1024;
+function checkSize(files, scope, recipe) {
+  const max = limits(recipe);
+  let total = 0;
+  for (const { file } of files) {
+    const stat = fs.lstatSync(scope.check(file, 'read'));
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > max.file || (total += stat.size) > max.total) {
+      throw new Error('Входные файлы превышают лимиты снимка или содержат ссылку');
+    }
+  }
+}
+
+function snapshot(files, scope, recipe) {
+  let remain = limits(recipe).total;
   return Buffer.from(JSON.stringify(files.map(({ name, file }) => {
-    const bytes = readCheckedFile(scope.check, file, Math.min(1024 * 1024, remain));
+    const bytes = readCheckedFile(scope.check, file, Math.min(limits(recipe).file, remain));
     remain -= bytes.length;
     return [name, bytes.toString('base64')];
   })));
@@ -81,10 +98,10 @@ function bootstrap(recipe) {
     for (const relative of ${JSON.stringify(artifacts)}) {
       const file = path.join(root, 'app/build/outputs', relative);
       const stat = fs.lstatSync(file);
-      if (!stat.isFile() || stat.size > 6 * 1024 * 1024) process.exit(1);
+      if (!stat.isFile() || stat.size > 24 * 1024 * 1024) process.exit(1);
       console.log('LOKALAI_ANDROID_APK:' + fs.readFileSync(file).toString('base64'));
     }
   `;
 }
 
-module.exports = { recipes, projectFiles, snapshot, bootstrap };
+module.exports = { checkSize, recipes, projectFiles, snapshot, bootstrap, limits };

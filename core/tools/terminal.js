@@ -69,7 +69,7 @@ function createTerminalTools(opts = {}) {
       if (/^lokalai-(?:test|project)(?:\s|$)/i.test(cmd) && !safe?.isolatedTest) throw new Error('Изолированный тест требует предодобренной команды и локального Docker');
       if (safe?.isolatedTest) {
         const { image, file, runner, recipe, files } = safe.isolatedTest;
-        const source = recipe ? snapshot(files, opts.scope) : readCheckedFile(opts.scope.check, file, 1024 * 1024);
+        const source = recipe ? snapshot(files, opts.scope, recipe) : readCheckedFile(opts.scope.check, file, 1024 * 1024);
         resolve(runIsolatedTest(safe.executable, image, source, { timeout: recipe?.startsWith('android-') ? 300000 : timeoutMs, signal, runner, recipe })
           .then((result) => ({ ...result, stdout: trimOutput(recipe?.startsWith('android-') ? result.stdout.replace(/^LOKALAI_ANDROID_APK:.*$/gm, '') : result.stdout), stderr: trimOutput(result.stderr) })));
         return;

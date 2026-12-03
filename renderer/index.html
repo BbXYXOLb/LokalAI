@@ -94,6 +94,8 @@
               <details><summary>Использованный контекст</summary><pre id="intent-context"></pre></details>
               <div class="button-row">
                 <button type="button" id="intent-accept">Запустить по заданию</button>
+                <button type="button" id="intent-fix-settings" hidden>Открыть настройку</button>
+                <button type="button" id="intent-readiness" hidden>Повторить проверку готовности</button>
                 <button type="button" id="intent-reset">Отменить интерпретацию</button>
               </div>
             </details>
@@ -154,7 +156,7 @@
             <p id="orchestration-workspace" hidden></p><label for="orchestration-project">Проект</label><select id="orchestration-project" name="project"></select>
             <label for="orchestration-planner">Планировщик</label><select id="orchestration-planner" name="planner"></select>
             <label>Ограничения проекта <textarea name="constraints" rows="2" maxlength="4000"></textarea></label>
-            <label>Команда для критерия «тест» <input name="testCommand" type="text" maxlength="300"></label>
+            <label>Команда для критерия «тест» <input name="testCommand" type="text" maxlength="98304"></label>
             <details><summary>Бюджеты и запуск</summary>
               <label>Общий бюджет локальных токенов проекта <input name="tokenBudget" type="number" min="30000" max="10000000" step="1" required></label>
               <label>Лимит одного автономного запуска, минуты <input name="wallMinutes" type="number" min="1" max="1440" required></label>
