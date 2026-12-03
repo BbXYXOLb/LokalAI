@@ -25,7 +25,7 @@ async function main() {
   const firstFile = 'исходники/ocr.txt';
   const goal = 'Заверши разработку приложения для создания конспектов лекций';
   const tasks = ['ocr', 'export'].map((id, i) => ({
-    id, title: 'Проверяемый этап ' + id, goal: 'Запиши результат ' + id, priority: 3, model: 'local',
+    id, title: 'Проверяемый этап ' + id, goal: 'Запиши результат ' + id, priority: 3, weight: i === 0 ? 1 : 3, model: 'local',
     dependencies: i ? ['ocr'] : [], files: [id + '.txt'], artifacts: [id + '.txt'],
     criteria: [{ type: 'changed', path: id + '.txt' }],
   }));
@@ -129,6 +129,12 @@ async function main() {
     await page.getByRole('button', { name: 'План проекта', exact: true }).click();
     await page.getByText(/Заблокирован · 1 из 2 этапов/).waitFor();
     assert.deepEqual(writes, ['ocr']);
+    await page.getByRole('button', { name: 'Прогресс', exact: true }).click();
+    await page.locator('#task-progress-panel .task-progress-number').filter({ hasText: /^25%$/ }).waitFor();
+    assert.equal(await page.locator('#chat-task-progress progress').getAttribute('value'), '25');
+    await page.locator('#task-progress-panel').getByText('Этапы и проверки').click();
+    await page.locator('#task-progress-panel summary').filter({ hasText: 'Проверяемый этап ocr' }).click();
+    await page.locator('#task-progress-panel').getByText(/✓ Файл изменён/).waitFor();
     assert.match(await page.locator('#orchestration-budget').innerText(), /остаток 1/);
     await page.getByLabel('Новый бюджет текущего плана').fill('40000');
     await page.getByRole('button', { name: 'Увеличить бюджет' }).click();
@@ -136,6 +142,8 @@ async function main() {
     await page.getByRole('button', { name: 'Продолжить план' }).click();
     await page.getByText(/Завершён · 2 из 2 этапов/).waitFor();
     assert.deepEqual(writes, ['ocr', 'export']);
+    await page.locator('#task-progress-panel .task-progress-number').filter({ hasText: /^100%$/ }).waitFor();
+    assert.equal(await page.locator('#chat-task-progress progress').getAttribute('value'), '100');
     const recovered = await page.evaluate(async (goal) => {
       const { run } = await window.api.invoke('project:plan');
       return window.api.invoke('chat:send', { requestId: run.submissionId, messages: [{ role: 'user', content: goal }] });

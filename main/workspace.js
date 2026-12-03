@@ -176,7 +176,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     }
   }
 
-  function turn(convId) {
+  function turn(convId, observe) {
     const journal = [];
     const stats = [];
     const started = Date.now();
@@ -187,6 +187,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     let previews = 0;
     let lastLive = 0;
     function event(kind, payload) {
+      observe?.(kind, payload);
       const entry = { kind, ...payload, seq: ++seq, at: Date.now() };
       journal.push(entry);
       if (journal.length > 240) journal.shift();
@@ -335,7 +336,11 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           }
           if (signal.aborted) state = 'stopped';
           if (!state) {
-            const call = () => signal.aborted ? { ok: false, code: 'ABORTED', error: 'Действие остановлено' } : registry.call(name, args, { signal, scope, convId, ...(safe ? { safeOnly: safe.key } : {}) });
+            const call = () => {
+              if (signal.aborted) return { ok: false, code: 'ABORTED', error: 'Действие остановлено' };
+              observe?.('tool', { id, name, state: 'executing' });
+              return registry.call(name, args, { signal, scope, convId, ...(safe ? { safeOnly: safe.key } : {}) });
+            };
             response = scope ? await scope.run(call, async (request) => {
               if (unattended) return { code: 'APPROVAL_REQUIRED', error: 'Действие требует предварительно согласованных прав проекта' };
               if (approvedOnly) return { code: 'TERMINAL_SCOPE', error: 'Права проекта для команды изменились' };

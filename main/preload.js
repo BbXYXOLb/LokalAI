@@ -46,6 +46,7 @@ const INVOKE_CHANNELS = [
   'chat:send',
   'project:settings',
   'project:plan',
+  'project:progress',
   'diagnostics:record',
   'diagnostics:settings',
   'project:control',

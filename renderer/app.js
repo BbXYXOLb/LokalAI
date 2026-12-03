@@ -109,6 +109,8 @@ function displayHistory(data) {
   });
   messages = chatHistory.filter((m) => m.content).map(({ role, content }) => ({ role, content }));
   chat.replace(rows);
+  clearTaskProgress();
+  scheduleTaskProgress();
   telemetry.load(history, data.delegationEvents);
   for (const report of data.diagnostics || []) telemetry.diagnostic(report);
   showDiagnostic(data.diagnostics?.at(-1));
@@ -204,6 +206,7 @@ subscribe('workspace:draft', ({ convId, stepComplete, discard, content, reasonin
 subscribe('workspace:event', ({ convId, entry }) => {
   if (!activeTurn || convId !== conversation) return;
   telemetry.ingest(entry);
+  trackOrdinaryProgress(entry);
   if (activeTurn.stopping) return;
   if (entry.kind === 'retry') status(entry.error + ' · повтор ' + (entry.attempt ?? '—'));
   else if (entry.kind === 'tool' && entry.state === 'approval') status('Ожидается подтверждение');
@@ -279,9 +282,13 @@ async function send(continuation = false, retry) {
       'Вложение «' + file.name + '» (данные пользователя)\n' + file.text),
   ].filter(Boolean).join('\n\n');
   const previews = files.filter((file) => file.src).map(({ name, src }) => ({ name, src }));
-  const started = { message: null, stopping: false };
+  const started = { message: null, stopping: false,
+    progress: { status: 'running', stages: [], percent: null, errors: [], steps: 0, calls: 0, retries: 0,
+      startedAt: Date.now(), activity: { kind: 'preparing' } },
+  };
   activeTurn = started;
   telemetry.begin();
+  scheduleTaskProgress();
   status('Подготовка запроса…');
   resumable = false;
   if (!continuation) {
@@ -337,6 +344,7 @@ async function send(continuation = false, retry) {
   if (started.message?.content) messages.push({ role: 'assistant', content: started.message.content });
   telemetry.finish(result);
   activeTurn = null;
+  scheduleTaskProgress();
   resumable = !!result.resumable;
   syncControls();
   const loopSources = { content: 'ответ', reasoning: 'рассуждение' };
@@ -788,6 +796,70 @@ async function projectControl(action, payload = {}) {
   await refreshProjectPlan();
   return result.ok;
 }
+let progressTimer;
+let progressLoading = false;
+let progressDirty = false;
+const progressClock = setInterval(() => {
+  if (!$('#inspect-progress').hidden && !$('#inspector').hidden) window.TaskProgress.tick($('#task-progress-panel'));
+}, 1000);
+
+function trackOrdinaryProgress(entry) {
+  const view = activeTurn.progress;
+  if (!view) return;
+  if (entry.kind === 'model') {
+    if (entry.state === 'running' && !entry.summary) view.steps++;
+    view.activity = { kind: entry.state === 'running' ? 'generation' : entry.state === 'error' ? 'model-error' : 'analysis' };
+  } else if (entry.kind === 'tool') {
+    if (entry.state === 'running') view.calls++;
+    view.activity = { kind: entry.state === 'approval' ? 'approval' : entry.state === 'running' ? 'tool' : 'analysis', name: entry.name };
+  } else if (entry.kind === 'retry') {
+    view.retries++;
+    view.activity = { kind: 'retry' };
+  } else return;
+  view.lastActivityAt = entry.at;
+  scheduleTaskProgress();
+}
+
+function clearTaskProgress() {
+  $('#chat-task-progress').hidden = true;
+  $('#background-progress').hidden = true;
+  window.TaskProgress.panel($('#task-progress-panel'), null);
+}
+
+function scheduleTaskProgress() {
+  progressDirty = true;
+  if (progressTimer || progressLoading) return;
+  progressTimer = setTimeout(() => {
+    progressTimer = null;
+    run(async () => {
+      progressDirty = false;
+      progressLoading = true;
+      const requested = conversation;
+      const background = !$('#page-tasks').hidden;
+      try {
+        const view = remote ? {} : await invoke('project:progress', { background });
+        if (requested !== conversation || remote) return;
+        const project = view.current;
+        const live = activeTurn?.progress;
+        const current = live && (!project || ['done', 'cancelled'].includes(project.status))
+          ? { ...live, elapsedMs: Date.now() - live.startedAt } : project;
+        const chatProgress = $('#chat-task-progress');
+        chatProgress.hidden = !current;
+        chatProgress.replaceChildren(...(current ? [window.TaskProgress.compact(current)] : []));
+        window.TaskProgress.panel($('#task-progress-panel'), current, current?.id ? () => show('project-plan') : null);
+        const list = $('#background-progress');
+        const items = view.background || [];
+        list.hidden = !items.length;
+        list.replaceChildren(...items.map((item) => window.TaskProgress.compact(item, true)));
+      } finally {
+        progressLoading = false;
+        if (progressDirty) scheduleTaskProgress();
+      }
+    });
+  }, 250);
+}
+
+subscribe('project:changed', () => scheduleTaskProgress());
 subscribe('project:changed', ({ convId }) => { if (convId === conversation) run(refreshProjectPlan); });
 $('#orchestration-settings').onsubmit = (event) => {
   event.preventDefault();
@@ -964,6 +1036,7 @@ const loaders = {
   },
   async generation() { showGeneration(await invoke('generation:get')); },
   async tasks() {
+    scheduleTaskProgress();
     const tasks = await invoke('tasks:list');
     renderList('#tasks-list', tasks.map((task) => {
       const handler = options(Object.entries(providerTaskLabels), task.status, 'Статус · ' + task.title);
@@ -1498,6 +1571,8 @@ $('#quit').onclick = () => run(async () => {
 
 window.addEventListener('pagehide', () => {
   clearTimeout(noticeTimer);
+  clearTimeout(progressTimer);
+  clearInterval(progressClock);
   for (const dispose of subscriptions) dispose();
   chat.destroy();
   telemetry.destroy();

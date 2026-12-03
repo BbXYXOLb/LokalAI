@@ -204,3 +204,21 @@ dialog .button-row { justify-content: flex-end; margin: 10px 0 0; }
 
 #diagnostic-dialog { max-width: min(760px, 90vw); color: var(--text); background: var(--panel); }
 #diagnostic-report { max-height: 48vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.inspector-tabs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.inspector-tabs button { padding-inline: 2px; }
+.task-progress-compact { padding: 8px clamp(12px, 3vw, 36px); border-bottom: 1px solid var(--line); }
+.task-progress-meter { min-width: 0; overflow-wrap: anywhere; }
+.task-progress-meter > span { color: var(--muted); font-size: 12px; }
+.task-progress-meter p, #task-progress-panel details p { margin-block: 6px; }
+.task-progress-number { display: block; font-size: 30px; }
+.task-progress-meter progress, #task-progress-panel details progress { display: block; width: 100%; height: 7px; accent-color: var(--accent); margin-block: 5px; }
+progress::-webkit-progress-value { transition: width 180ms ease-out; }
+@media (prefers-reduced-motion: reduce) { progress::-webkit-progress-value { transition: none; } }
+#task-progress-panel details { padding: 6px; border-left: 1px solid var(--line); overflow-wrap: anywhere; }
+#task-progress-panel > button { margin-block: 8px; }
+#background-progress:not([hidden]) { margin-bottom: 14px; }
+.progress-status-done { color: var(--accent); }
+.progress-status-running, .progress-status-verifying, .progress-status-retrying { color: #90b4ff; }
+.progress-status-blocked, .progress-status-error { color: #f79696; }
+.progress-status-approval, .progress-status-paused { color: #edc484; }

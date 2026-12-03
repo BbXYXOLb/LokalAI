@@ -19,6 +19,7 @@ const { createDelegation, route } = require('../core/provider-delegation');
 const remoteControl = require('../core/remote-control');
 const { createRegistry } = require('../core/tools/registry');
 const monitor = require('../core/monitor');
+const { progressSnapshot } = require('../core/task-progress');
 const db = require('../core/db');
 const compress = require('../core/compress');
 const loopguard = require('../core/loop-guard');
@@ -1407,6 +1408,18 @@ function registerIpc() {
       return { ok: false, error: diagnostic.message, diagnostic };
     }
   });
+  handle('project:progress', (evt, input) => {
+    if (!fromMainFrame(evt) || remoteConversation(currentConvId) || !projectOrchestration) return {};
+    return {
+      convId: currentConvId,
+      current: progressSnapshot(projectOrchestration.get(currentConvId)),
+      background: input?.background ? (store?.listConversations() || [])
+        .filter(({ id }) => !remoteConversation(id))
+        .map(({ id }) => store.getOrchestration(id))
+        .filter((run) => run?.config.mode === 'autonomous' && !['done', 'cancelled'].includes(run.status))
+        .map(progressSnapshot) : [],
+    };
+  });
   handle('project:plan', (evt) => {
     if (!fromMainFrame(evt) || remoteConversation(currentConvId)) return { ok: false };
     const run = projectOrchestration?.get(currentConvId);
@@ -1948,7 +1961,7 @@ function initDb() {
       changed: (convId) => publish('project:changed', { convId }),
       failure: (error, phase, run) => diagnose(error, phase, { convId: run.convId, taskId: run.id }),
       redact: (value) => delegation?.redact(value) ?? value,
-      tools: (convId, registry, signal, scope, unattended) => workspace.turn(convId).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects(), true, unattended),
+      tools: (convId, registry, signal, scope, unattended, observe) => workspace.turn(convId, observe).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects(), true, unattended),
       model: {
         providerReady: (id) => delegation?.providers().find((provider) => provider.id === id)?.ready ?? false,
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),

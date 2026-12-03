@@ -97,6 +97,10 @@ function validatePlan(input, config, providers = [], root) {
     if (!entry || !validId(entry.id) || !['local', ...providers].includes(entry.model) ||
         !Number.isInteger(entry.priority) || entry.priority < 1 || entry.priority > 5) throw new Error('Проверьте ID, модель и приоритет этапа');
     const local = entry.model === 'local';
+    const weight = entry.weight ?? 1;
+    if (!Number.isInteger(weight) || weight < 1 || weight > 100) {
+      throw new PlanValidationError(field + '.weight', 'Вес этапа должен быть целым числом от 1 до 100');
+    }
     const files = [...new Map(list(entry.files, 12, (value) => typeof value === 'string', 'файлы')
       .map((value, i) => normalizeField(value, root, field + '.files[' + i + ']')).map((file) => [key(file), file])).values()];
     const byPath = new Map(files.map((file) => [key(file), file]));
@@ -148,7 +152,7 @@ function validatePlan(input, config, providers = [], root) {
     }
     return {
       id: entry.id, title: requiredText(entry.title, 120, 'название'), goal: requiredText(entry.goal, 800, 'цель этапа'),
-      model: entry.model, priority: entry.priority, dependencies: list(entry.dependencies, config.maxTasks, validId, 'зависимости'),
+      model: entry.model, weight, priority: entry.priority, dependencies: list(entry.dependencies, config.maxTasks, validId, 'зависимости'),
       files, artifacts, criteria: checks, ...(normalizedContracts.length ? { contracts: normalizedContracts } : {}), inputs: list(entry.inputs || [], 8, (value) => typeof value === 'string' && value.length <= 300, 'входные данные'),
       ...budgets,
     };
@@ -182,7 +186,8 @@ function shouldPlan(mode, goal) {
 function plannerPrompt(project, providerIds, hasTestCommand) {
   return [
     'Разбей исходную цель на небольшие действия с независимыми проверками. Верни только JSON.',
-    'Форма: {"decisions":[],"tasks":[{"id":"id","title":"...","goal":"...","priority":3,"model":"local","dependencies":[],"inputs":[],"files":["file.txt"],"artifacts":["file.txt"],"criteria":[{"type":"changed","path":"file.txt"}]}]}',
+    'Форма: {"decisions":[],"tasks":[{"id":"id","title":"...","goal":"...","priority":3,"weight":1,"model":"local","dependencies":[],"inputs":[],"files":["file.txt"],"artifacts":["file.txt"],"criteria":[{"type":"changed","path":"file.txt"}]}]}',
+    'weight — относительный вес результата от 1 до 100. Используй больший вес для этапов с более существенным результатом.',
     'Локальные инструменты читают рабочую папку проекта и записывают только перечисленные артефакты. Поддерживаемые проверки: exists, changed, contains (text), json, javascript (синтаксис скрипта). Для создания или изменения используй changed. ',
     hasTestCommand ? 'Используй {"type":"test"} для проверки командой, заданной пользователем. Перечисляй в files входы тестирования.' : '',
     'files и artifacts — массивы строк. Каждый путь artifacts и файлового criteria должен совпадать с элементом files того же этапа. Используй относительные пути с /, без .., абсолютных путей, шаблонов и каталогов. criteria — массив объектов type/path, а для contains добавь text.',
@@ -209,7 +214,16 @@ function taskInput(run, task) {
 
 function createOrchestrator({ store, plan, execute, verify, baseline, revalidate, integrate, failure = (error) => ({ message: String(error.message), code: error.code }), changed = () => {} }) {
   const active = new Map();
-  const save = (run) => { store.saveOrchestration(run); changed(run.convId); };
+  const save = (run) => {
+    run.lastActivityAt = Date.now();
+    store.saveOrchestration(run);
+    changed(run.convId);
+  };
+  function stopClock(run, now = Date.now()) {
+    if (!run.activeSince) return;
+    run.elapsedMs = (run.elapsedMs || 0) + Math.max(0, now - run.activeSince);
+    delete run.activeSince;
+  }
 
   const canRetry = (run, task) => task.attempts - (task.retryFrom || 0) < run.config.attempts;
   function pause(task, recoverable) {
@@ -228,6 +242,9 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       pause(task, true);
     }
     if (interrupted) {
+      stopClock(run, run.lastActivityAt || run.activeSince);
+      if (run.integration?.status === 'verifying') delete run.integration;
+      delete run.activity;
       run.status = 'paused';
       save(run);
     }
@@ -244,7 +261,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     const run = { id: taskId || randomUUID(), convId, workspaceId, root, goal: requiredText(goal, 12000, 'цель'),
       constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project,
       thinking: ['on', 'off'].includes(thinking) ? thinking : 'auto',
-      config, providers, status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
+      config, providers, startedAt: Date.now(), activeSince: Date.now(), status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
       localTokens: submissionId && previous?.submissionId === submissionId ? previous.localTokens || 0 : 0,
       providerRequests: submissionId && previous?.submissionId === submissionId ? previous.providerRequests || 0 : 0,
       providerTokens: submissionId && previous?.submissionId === submissionId ? previous.providerTokens || 0 : 0,
@@ -272,6 +289,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       }
     } finally {
       active.delete(convId);
+      stopClock(run);
       save(run);
     }
     return run;
@@ -279,6 +297,10 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
 
   async function work(run, task, signal, projectSignal) {
     task.startedAt = Date.now();
+    task.firstStartedAt ??= task.startedAt;
+    delete task.activity;
+    if (task.verifiedChecks?.length) run.progressRevision = 'Этап повторяется. Результаты промежуточных проверок будут подтверждены заново.';
+    delete task.verifiedChecks;
     task.status = 'running';
     task.attempts++;
     delete task.recoverable;
@@ -300,7 +322,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       task.verificationPending = response.progress === true;
       save(run);
       phase = 'stage-verification';
-      const result = await verify(run, task, response, signal);
+      const result = await verify(run, task, response, signal, () => save(run));
       if (cancelled()) return;
       task.result = result;
       task.error = null;
@@ -323,6 +345,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       }
     } finally {
       if (cancelled()) pause(task, projectSignal?.aborted);
+      delete task.activity;
       task.durationMs += Date.now() - task.startedAt;
       save(run);
     }
@@ -350,6 +373,8 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         try { await revalidate(run, task); }
         catch (error) {
           task.status = 'blocked';
+          delete task.verifiedChecks;
+          run.progressRevision = 'Подтверждённый результат изменился. Этап требует повторной проверки.';
           task.diagnostic = failure(error, 'recovery', run);
           task.error = task.diagnostic.message;
         }
@@ -361,11 +386,13 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
             task.status = canRetry(run, task) ? 'pending' : 'blocked';
             continue;
           }
-          const result = await verify(run, task, { progress: true }, signal);
+          const result = await verify(run, task, { progress: true }, signal, () => save(run));
           if (signal?.aborted) break;
           task.result = result;
           delete task.diagnostic;
           task.status = 'done';
+          task.error = null;
+          delete task.activity;
           delete task.verificationPending;
           task.completedAt = Date.now();
           task.error = null;
@@ -376,6 +403,9 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         }
       }
       run.status = 'running';
+      delete run.activity;
+      run.activeSince = Date.now();
+      run.startedAt ??= run.activeSince;
       save(run);
       while (!signal?.aborted) {
         const ready = run.tasks.filter((task) => task.status === 'pending' &&
@@ -397,7 +427,10 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       }
       if (!signal?.aborted && integrate && run.tasks.every((task) => task.status === 'done')) {
         try {
-          run.integration = { status: 'done', ...await integrate(run, signal) };
+          const previousIntegration = run.integration;
+          run.integration = { ...previousIntegration, status: 'verifying' };
+          save(run);
+          run.integration = { status: 'done', ...await integrate(run, signal, () => save(run)) };
         } catch (error) {
           run.integration = { status: 'blocked', code: error.code, error: String(error.message).slice(0, 400) };
         }
@@ -408,6 +441,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     } finally {
       await Promise.allSettled([...running.values()].map(({ promise }) => promise));
       active.delete(convId);
+      stopClock(run);
       delete run.backgroundActive;
       delete run.backgroundDeadlineAt;
       if (deadline?.aborted) run.stopReason = 'time-limit';
@@ -429,7 +463,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       const task = plan.tasks.find(({ id }) => id === previous.id);
       if (!task) throw new Error('Начатый этап нельзя удалить');
       for (const key of Object.keys(task)) {
-        if (key === 'priority' || JSON.stringify(task[key]) === JSON.stringify(previous[key])) continue;
+        if (['priority', 'weight'].includes(key) || JSON.stringify(task[key]) === JSON.stringify(previous[key])) continue;
         if (previous.status === 'blocked' && previous.model === 'local' && ['files', 'artifacts', 'criteria'].includes(key) &&
             previous[key].length < task[key].length &&
             JSON.stringify(previous[key]) === JSON.stringify(task[key].slice(0, previous[key].length))) {
@@ -442,10 +476,11 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     run.tasks = plan.tasks.map((task) => {
       const previous = run.tasks.find(({ id }) => id === task.id);
       if (appended.has(task.id)) return { ...previous, ...task, scopeExpanded: true };
-      return previous?.attempts ? { ...previous, priority: task.priority } :
+      return previous?.attempts ? { ...previous, priority: task.priority, weight: task.weight } :
         { ...task, status: 'pending', attempts: 0, tokens: 0, durationMs: 0 };
     });
     run.decisions = plan.decisions;
+    run.progressRevision = 'План изменён. Прогресс пересчитан с учётом этапов и их весов.';
     run.status = 'paused';
     save(run);
     return run;

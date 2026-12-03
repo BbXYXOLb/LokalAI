@@ -13,6 +13,7 @@
   <script defer src="../node_modules/@highlightjs/cdn-assets/highlight.min.js"></script>
   <script defer src="chat-view.js"></script>
   <script defer src="telemetry.js"></script>
+  <script defer src="task-progress.js"></script>
   <script defer src="app.js"></script>
   <script defer src="telegram-panel.js"></script>
 </head>
@@ -61,6 +62,7 @@
             <button id="jump-end" class="icon-button" title="К последнему сообщению" aria-label="К последнему сообщению" data-icon="down"></button>
           </div>
         </div>
+        <div id="chat-task-progress" class="task-progress-compact" hidden></div>
         <div id="messages" tabindex="0" aria-label="История сообщений"></div>
         <div id="chat-empty" hidden>
           <span class="empty-mark" aria-hidden="true">✳</span>
@@ -93,7 +95,7 @@
       </section>
       <section id="page-tasks" class="page collection-page" hidden>
         <div class="section-heading"><h1>Задачи</h1></div>
-        <div class="page-content"><form id="task-add" class="inline-form"><input id="task-title" required placeholder="Название задачи" aria-label="Название задачи"><button class="primary">Добавить</button></form><div id="tasks-list" class="collection"></div></div>
+        <div class="page-content"><form id="task-add" class="inline-form"><input id="task-title" required placeholder="Название задачи" aria-label="Название задачи"><button class="primary">Добавить</button></form><div id="background-progress" class="collection" hidden></div><div id="tasks-list" class="collection"></div></div>
       </section>
       <section id="page-projects" class="page collection-page" hidden>
         <div class="section-heading"><h1>Проекты</h1><button data-refresh="projects" data-icon="refresh">Обновить</button></div>
@@ -342,10 +344,14 @@
     <aside id="inspector" aria-label="Мониторинг">
       <div class="inspector-heading"><span data-icon="activity"></span><h2>Мониторинг</h2></div>
       <div class="inspector-tabs" role="group" aria-label="Виды мониторинга">
+        <button data-inspect="progress" aria-pressed="false">Прогресс</button>
         <button data-inspect="activity" aria-pressed="true">Агент</button>
         <button data-inspect="model" aria-pressed="false">Модель</button>
         <button data-inspect="host" aria-pressed="false">Система</button>
       </div>
+      <section id="inspect-progress" class="inspector-content" hidden>
+        <div id="task-progress-panel"></div>
+      </section>
       <section id="inspect-activity" class="inspector-content">
         <div class="panel-heading"><h3>Хронология</h3><span id="agent-progress" class="metric-chip">—</span></div>
         <div id="activity-list"><p class="muted">Действия появятся после запуска задачи.</p></div>
