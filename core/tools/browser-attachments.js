@@ -14,33 +14,98 @@ const within = (base, target) => {
 const mime = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp',
   '.gif': 'image/gif', '.mp4': 'video/mp4', '.mp3': 'audio/mpeg', '.pdf': 'application/pdf', '.zip': 'application/zip' };
 
+function identity(location) {
+  return fs.lstatSync(location, { bigint: true });
+}
+
+function sameEntry(a, b) { return a.dev === b.dev && a.ino === b.ino; }
+
+function withoutLinks(file) {
+  const base = path.parse(file).root;
+  let parent = fs.realpathSync.native(base);
+  for (const component of path.relative(base, file).split(path.sep).filter(Boolean)) {
+    const candidate = path.join(parent, component);
+    const info = identity(candidate);
+    if (info.isSymbolicLink() || (info.isFile() && info.nlink !== 1n)) {
+      throw new Error('Вложения через ссылки запрещены');
+    }
+    const canonical = fs.realpathSync.native(candidate);
+    // NTFS short names may expand, but the entry and its canonical parent must stay the same.
+    if (!sameEntry(info, identity(canonical)) ||
+        !sameEntry(identity(parent), identity(path.dirname(canonical))) ||
+        (process.platform !== 'win32' && canonical !== candidate)) {
+      throw new Error('Вложения через ссылки запрещены');
+    }
+    parent = canonical;
+  }
+  return parent;
+}
+
+function allowedRoot(root, file) {
+  if (!within(root, file)) return false;
+  const components = path.relative(root, file).split(path.sep).filter(Boolean);
+  if (!components.length) return false;
+  let ancestor = file;
+  for (const _ of components) ancestor = path.dirname(ancestor);
+  // Windows can host case-sensitive directories. Do not rely on path.win32's case folding alone.
+  return sameEntry(identity(root), identity(ancestor));
+}
+
 function checkedFiles(names, { scope, sandboxRoot, allowedReadPaths = [], protect }) {
   if (!Array.isArray(names) || names.length < 1 || names.length > 10 || new Set(names).size !== names.length) {
     throw new Error('Укажите от 1 до 10 разных файлов');
   }
   if (scope && !scope.permissions().includes('share')) throw new Error('Включите передачу данных для этой рабочей директории');
-  const roots = [sandboxRoot, ...allowedReadPaths].map((root) => path.resolve(root));
+  const roots = (scope ? [scope.root] : [sandboxRoot, ...allowedReadPaths]).map((root) => path.resolve(root));
   const check = (file) => {
-    if (scope) return scope.check(file, 'read');
-    if (!roots.some((root) => within(root, file)) || path.relative(file, fs.realpathSync.native(file))) {
-      throw new Error('Файл вне разрешённых папок или является ссылкой');
+    const volume = path.parse(file).root;
+    const components = path.relative(volume, file).split(path.sep).filter(Boolean);
+    let authorized;
+    for (const root of roots) {
+      const rootVolume = path.parse(root).root;
+      if (path.relative(rootVolume, volume) || (process.platform !== 'win32' && !within(root, file))) continue;
+      const depth = path.relative(rootVolume, root).split(path.sep).filter(Boolean).length;
+      if (components.length <= depth) continue;
+      try {
+        const canonical = withoutLinks(root);
+        // Verify the requested alias of the allowed root before touching the file itself.
+        const prefix = withoutLinks(path.join(volume, ...components.slice(0, depth)));
+        if (sameEntry(identity(canonical), identity(prefix))) {
+          authorized = canonical;
+          break;
+        }
+      } catch { /* Missing root or path through a link is not an allowed root. */ }
     }
-    protect?.(file, 'read');
-    return file;
+    const error = 'Файл вне разрешённых папок или является ссылкой';
+    if (!authorized) throw new Error(error);
+    const canonical = withoutLinks(file);
+    if (!allowedRoot(authorized, canonical)) throw new Error(error);
+    if (scope) return scope.check(canonical, 'read');
+    protect?.(canonical, 'read');
+    return canonical;
   };
   let remaining = maxBytes;
   return names.map((name) => {
     if (typeof name !== 'string' || name.includes('\0') || /[\u0000-\u001f]/.test(name) ||
-        name.split(/[\\/]/).includes('..')) throw new Error('Недопустимый путь к вложению');
+        name.split(/[\\/]/).includes('..') ||
+        (process.platform === 'win32' && (name.replace(/^[a-z]:[\\/]/i, '').includes(':') ||
+          /^[\\/]{2}[?.][\\/]/.test(name) ||
+          name.split(/[\\/]/).some((part) => part !== '.' && /[ .]$/.test(part))))) throw new Error('Недопустимый путь к вложению');
     const file = path.resolve(scope?.root || sandboxRoot, name);
     let buffer;
-    try { buffer = readCheckedFile(check, file, remaining); }
+    let canonical;
+    try {
+      buffer = readCheckedFile((target) => {
+        canonical = check(target);
+        return canonical;
+      }, file, remaining);
+    }
     catch (error) {
       if (error.code === 'ENOENT') throw new Error('Файл не найден. Проверьте путь через fs.list.');
       throw error;
     }
     remaining -= buffer.length;
-    return { name: path.basename(file), mimeType: mime[path.extname(file).toLowerCase()] || 'application/octet-stream',
+    return { name: path.basename(canonical), mimeType: mime[path.extname(canonical).toLowerCase()] || 'application/octet-stream',
       buffer, hash: digest(buffer) };
   });
 }

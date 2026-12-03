@@ -2,7 +2,7 @@
   "app": {
     "name": "LokalAI",
     "lang": "ru",
-    "version": "0.3.1-rc.5"
+    "version": "0.3.1-rc.6"
   },
   "engine": {
     "distro": "Ubuntu-24.04",
