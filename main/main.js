@@ -335,6 +335,12 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     const scope = remoteSafe ? null : projectFallback || projectPermissions.scope(projectPermissions.chat(convId).active);
     const canShare = !projectFallback && !remoteSafe && projectPermissions.canShare(convId);
     let localRegistry = scope ? toolsIndex.buildTools(cfg, { scope }) : toolRegistry;
+    if (scope?.permissions?.().includes('share') && !provider && !projectFallback) {
+      localRegistry.addMany(toolRegistry.list().filter(({ name }) => name.startsWith('browser.')));
+    }
+    if (provider) {
+      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => !/^browser\.(?:upload_|handle_file_chooser$|telegram_)/.test(name)));
+    }
     if (projectFallback && !projectFallback.id) {
       localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => ['fs.read', 'fs.write', 'fs.edit', 'fs.list', 'system.which', 'system.version', 'system.environment'].includes(name)));
     }
@@ -1970,7 +1976,19 @@ function initDb() {
 async function initTools() {
   try {
     const cfg = config.getConfig();
-    const reg = toolsIndex.buildTools(cfg, { getBrowserSession: () => browserSettings, protect: projectPermissions.protect, hasProjects: projectPermissions.hasProjects });
+    const reg = toolsIndex.buildTools(cfg, {
+      async approveUpload(action, details, signal) {
+        const payload = JSON.stringify(details, null, 2);
+        if (payload.length > 6000) return false;
+        const answer = await workspace.confirm({
+          type: 'warning',
+          title: action === 'send' ? 'Отправка вложений Telegram' : 'Доступ сайта к локальным файлам',
+          message: action === 'send' ? 'Отправить вложения?' : 'Передать файлы открытой странице?',
+          detail: payload, buttons: ['Отклонить', 'Подтвердить'], defaultId: 0, cancelId: 0, noLink: true,
+        }, signal);
+        return answer.response === 1;
+      },
+      getBrowserSession: () => browserSettings, protect: projectPermissions.protect, hasProjects: projectPermissions.hasProjects });
     closeMcp = await toolsIndex.addMcpTools(
       reg,
       (cfg.mcp && cfg.mcp.servers) || [],

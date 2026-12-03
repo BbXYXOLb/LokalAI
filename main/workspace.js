@@ -274,6 +274,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             if (scope?.diagnosticsAllowed?.() === false && (name.startsWith('system.') || safe?.diagnostic)) selected = 'deny';
             if (scope?.id && ['fs.delete', 'fs.move'].includes(name)) selected = 'confirm';
           }
+          if (tool?.selfApproval && selected !== 'deny') selected = unattended ? 'confirm' : 'allow';
           if (!signal.aborted && unattended && selected === 'confirm') {
             const error = 'Действие требует предварительно согласованных прав проекта';
             event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
@@ -325,7 +326,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           }
           if (signal.aborted) state = 'stopped';
           if (!state) {
-            const call = () => signal.aborted ? { ok: false, code: 'ABORTED', error: 'Действие остановлено' } : registry.call(name, args, { signal, ...(safe ? { safeOnly: safe.key } : {}) });
+            const call = () => signal.aborted ? { ok: false, code: 'ABORTED', error: 'Действие остановлено' } : registry.call(name, args, { signal, scope, convId, ...(safe ? { safeOnly: safe.key } : {}) });
             response = scope ? await scope.run(call, async (request) => {
               if (unattended) return { code: 'APPROVAL_REQUIRED', error: 'Действие требует предварительно согласованных прав проекта' };
               if (approvedOnly) return { code: 'TERMINAL_SCOPE', error: 'Права проекта для команды изменились' };

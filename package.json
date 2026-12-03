@@ -13,6 +13,7 @@
     "engine:stop": "node core/engine-cli.js stop",
     "engine:chat": "node core/llm-cli.js",
     "test": "node tests/run-all.js",
+    "test:browser-attachments": "node --test tests/browser-attachments.cjs",
     "test:workspace": "node --test tests/workspace-main.cjs && node tests/workspace-ui.cjs",
     "test:orchestrator-live": "node tests/orchestrator-live.cjs"
   },

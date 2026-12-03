@@ -28,7 +28,8 @@ function buildTools(cfg, opts = {}) {
   const registry = registryMod.createRegistry();
 
   const browser = opts.scope ? { tools: [] } : browserTools.createBrowserTools({
-    profileDir, protect, hasProjects: opts.hasProjects, createAdapter: opts.createBrowserAdapter, getSession: opts.getBrowserSession,
+    profileDir, protect, sandboxRoot, allowedReadPaths: (safety.allowedReadPaths || []).map(config.resolvePath),
+    approveUpload: opts.approveUpload, hasProjects: opts.hasProjects, createAdapter: opts.createBrowserAdapter, getSession: opts.getBrowserSession,
   });
 
   const fsList = fsTools.createFsTools({
