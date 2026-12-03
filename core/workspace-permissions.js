@@ -110,6 +110,14 @@ function createWorkspacePermissions(file) {
     if (!get(id) || !['confirm', 'approved-only'].includes(policy)) throw new Error('Недопустимая политика терминала');
     update(() => { get(id).terminalPolicy = policy; });
   }
+  function setAndroidPolicy(id, value) {
+    if (!get(id) || !value || (value.image !== '' && !/^sha256:[a-f0-9]{64}$/.test(value.image || '')) ||
+        ['emulator', 'physicalInstall', 'exportApk'].some((key) => typeof value[key] !== 'boolean') ||
+        (value.emulator && !value.image)) throw new Error('Проверьте разрешения Android и ID образа');
+    update(() => { get(id).androidPolicy = { image: value.image, emulator: value.emulator,
+      physicalInstall: value.physicalInstall, exportApk: value.exportApk }; });
+  }
+
   function setDiagnostics(id, enabled) {
     if (!get(id) || typeof enabled !== 'boolean') throw new Error('Недопустимая политика диагностики');
     update(() => { get(id).diagnosticsAllowed = enabled; });
@@ -159,6 +167,7 @@ function createWorkspacePermissions(file) {
     }
     return {
       id, root, check,
+      androidPolicy: () => get(id)?.androidPolicy || {},
       diagnosticsAllowed: () => get(id)?.diagnosticsAllowed !== false,
       terminalPolicy: () => get(id)?.terminalPolicy || 'confirm',
       commandAllowed(key, exact = false) {
@@ -216,7 +225,7 @@ function createWorkspacePermissions(file) {
     };
   }
   return {
-    add, bind, set, remove, get, chat, scope, trustCommands, setTerminalPolicy, setDiagnostics,
+    add, bind, set, remove, get, chat, scope, trustCommands, setTerminalPolicy, setDiagnostics, setAndroidPolicy,
     chatsFor: (id) => Object.entries(data.chats).filter(([, state]) => state.used.includes(id)).map(([chatId]) => chatId),
     hasProjects: () => Object.keys(data.projects).length > 0 || !!data.retiredRoots?.length,
     protect(target, operation) {

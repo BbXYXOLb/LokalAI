@@ -9,6 +9,9 @@ const recipes = Object.freeze({
   'npm-build': [['npm', 'run', 'build']],
   'python-unittest': [['python', '-B', '-m', 'unittest', 'discover']],
   'pytest': [['python', '-B', '-m', 'pytest', '-p', 'no:cacheprovider']],
+  'android-build': [['gradle', '--offline', '--no-daemon', ':app:assembleDebug']],
+  'android-unit': [['gradle', '--offline', '--no-daemon', ':app:testDebugUnitTest']],
+  'android-instrumentation': [['gradle', '--offline', '--no-daemon', ':app:assembleDebug', ':app:assembleDebugAndroidTest']],
   'cmake-build': [['cmake', '-S', '.', '-B', '.lokalai-build'], ['cmake', '--build', '.lokalai-build']],
 });
 
@@ -32,6 +35,10 @@ function snapshot(files, scope) {
 function bootstrap(recipe) {
   const command = recipes[recipe];
   if (!command) throw new Error('Недопустимый сценарий проверки');
+  const android = recipe.startsWith('android-');
+  const artifacts = recipe === 'android-unit' ? [] : recipe === 'android-build' ?
+    ['apk/debug/app-debug.apk'] : recipe === 'android-instrumentation' ?
+      ['apk/debug/app-debug.apk', 'apk/androidTest/debug/app-debug-androidTest.apk'] : [];
   return `
     const fs = require('node:fs'), path = require('node:path'), cp = require('node:child_process');
     const root = '/tmp/project';
@@ -43,10 +50,39 @@ function bootstrap(recipe) {
     }
     const env = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/tmp', NODE_ENV: 'test',
       CI: 'true', npm_config_offline: 'true', npm_config_update_notifier: 'false' };
+    if (${android}) {
+      env.ANDROID_HOME = '/opt/android-sdk';
+      env.ANDROID_SDK_ROOT = env.ANDROID_HOME;
+      env.JAVA_HOME = process.env.JAVA_HOME || '/opt/jdk';
+      env.PATH = (process.env.PATH || env.PATH);
+      env.GRADLE_USER_HOME = '/tmp/gradle';
+      env.GRADLE_OPTS = '-Xmx1g -Dorg.gradle.workers.max=2';
+      if (fs.existsSync('/opt/gradle-cache')) fs.cpSync('/opt/gradle-cache', env.GRADLE_USER_HOME, { recursive: true });
+    }
     for (const [executable, ...args] of ${JSON.stringify(command)}) {
       const result = cp.spawnSync(executable, args, { cwd: root, stdio: ['ignore', 'inherit', 'inherit'], env });
       if (result.error) console.error(result.error.message);
       if (result.status !== 0) process.exit(result.status ?? 1);
+    }
+    if (${recipe === 'android-unit'}) {
+      const reports = path.join(root, 'app/build/test-results/testDebugUnitTest');
+      let tests = 0;
+      if (fs.existsSync(reports)) for (const name of fs.readdirSync(reports)) {
+        if (!/^TEST-.*\\.xml$/.test(name)) continue;
+        const file = path.join(reports, name);
+        if (!fs.lstatSync(file).isFile() || fs.statSync(file).size > 1024 * 1024) process.exit(1);
+        const summary = /<testsuite\\b[^>]*>/.exec(fs.readFileSync(file, 'utf8'))?.[0] || '';
+        tests += Number(/\\btests="(\\d+)"/.exec(summary)?.[1] || 0);
+        if (/\\b(?:errors|failures)="[1-9]\\d*"/.test(summary)) process.exit(1);
+      }
+      if (!tests) { console.error('Gradle: no unit tests reported'); process.exit(1); }
+      console.log('Android unit tests: ' + tests);
+    }
+    for (const relative of ${JSON.stringify(artifacts)}) {
+      const file = path.join(root, 'app/build/outputs', relative);
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.size > 6 * 1024 * 1024) process.exit(1);
+      console.log('LOKALAI_ANDROID_APK:' + fs.readFileSync(file).toString('base64'));
     }
   `;
 }

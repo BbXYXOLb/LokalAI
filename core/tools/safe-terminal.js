@@ -178,7 +178,9 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       isolatedTest = { image: args[0], file, runner: /\.py$/i.test(file) ? 'python' : 'node' };
     } else if (name === 'lokalai-project' && args.length >= 3 && /^sha256:[a-f0-9]{64}$/.test(args[0]) &&
                Object.hasOwn(recipes, args[1])) {
-      const files = projectFiles(args.slice(2), cwd, scope);
+      const inputs = args.slice(2);
+      if (args[1].startsWith('android-') && inputs.some((file) => /(?:^|\/)(?:local\.properties|.*\.(?:jks|keystore|p12|pfx))$/i.test(file))) return null;
+      const files = projectFiles(inputs, cwd, scope);
       executable = dockerExecutable(platform);
       if (!files || !executable) return null;
       isolatedTest = { image: args[0], recipe: args[1], files };
@@ -231,4 +233,4 @@ function runLiteralSearch(request, scope, limit, signal) {
   return { stdout, exit: matched ? 0 : 1 };
 }
 
-module.exports = { safeCommand, runLiteralSearch };
+module.exports = { safeCommand, runLiteralSearch, dockerExecutable };

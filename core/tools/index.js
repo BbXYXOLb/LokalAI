@@ -5,6 +5,7 @@
 const config = require('../config');
 const registryMod = require('./registry');
 const fsTools = require('./fs');
+const { createAndroidTools } = require('./android');
 const { createSystemTools } = require('./system');
 const terminalTools = require('./terminal');
 const browserTools = require('./browser');
@@ -66,7 +67,7 @@ function buildTools(cfg, opts = {}) {
     });
   }
 
-  for (const t of fsList.concat(createSystemTools(), termList, projList, browserList, webList, documents)) registry.register(opts.scope ? { ...t, parallel: false } : t);
+  for (const t of fsList.concat(createSystemTools(), createAndroidTools({ scope: opts.scope, root: config.resolvePath('data/android') }), termList, projList, browserList, webList, documents)) registry.register(opts.scope ? { ...t, parallel: false } : t);
   if (browser.close) {
     // Браузер (playwright) закрывается вместе с реестром инструментов.
     const origClose = registry.close.bind(registry);

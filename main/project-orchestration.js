@@ -6,6 +6,7 @@ const vm = require('node:vm');
 const { createHash } = require('node:crypto');
 const { createOrchestrator, projectBudget, validId, relative, plannerPrompt, validatePlan, parseModelJson, planPath } = require('../core/orchestrator');
 const { readCheckedFile } = require('../core/workspace-permissions');
+const { createAndroidTools } = require('../core/tools/android');
 const { createTerminalTools } = require('../core/tools/terminal');
 const { createFsTools } = require('../core/tools/fs');
 const { createRegistry } = require('../core/tools/registry');
@@ -189,6 +190,29 @@ function toolSet(run, task, signal, observed, manager, reads) {
       return tool.run(args, context);
     } });
   }
+  for (const tool of createAndroidTools({ scope, root: config.resolvePath('data/android') })) {
+    if (tool.name === 'android.export' || tool.manualOnly) continue;
+    registry.register({ ...tool, async run(args, context) {
+      current();
+      const reply = await tool.run(args, context || { signal });
+      if (tool.name === 'android.gradle' && reply.exit === 0) {
+        for (const [type, hash] of [['android.apk', reply.apk], ['android.testApk', reply.testApk]]) {
+          if (hash) observed({ type, path: type, hash });
+        }
+      }
+      const evidence = {
+        'android.gradle': reply.exit === 0 && (reply.apk || args.task),
+        'android.emulator_status': reply.ready && 'ready',
+        'android.install': reply.apk,
+        'android.launch': reply.package,
+        'android.ui': reply.xml,
+        'android.logcat': reply.log,
+        'android.instrument': reply.exit === 0 && reply.output,
+      }[tool.name];
+      if (evidence) observed({ type: tool.name, path: tool.name, hash: createHash('sha256').update(evidence).digest('hex') });
+      return reply;
+    } });
+  }
   if (scope.id && scope.permissions().includes('terminal')) {
     const tool = createTerminalTools({ sandboxRoot: root, scope, check: scope.check, signal, maxOutputChars: 2000,
       blockedPatterns: config.getConfig().safety?.blockedCommandPatterns })[0];
@@ -308,7 +332,9 @@ function verify(run, task, response, manager) {
   if (!response.progress && !changedFiles.length && !task.criteria.every(({ type }) => type !== 'changed')) {
     throw new Error('Нет проверяемого прогресса');
   }
-  return { checks, changedFiles };
+  const android = Object.fromEntries((task.checkpoint || []).filter(({ type }) =>
+    type === 'android.apk' || type === 'android.testApk').map(({ type, hash }) => [type.split('.')[1], hash]));
+  return { checks, changedFiles, ...(Object.keys(android).length ? { android } : {}) };
 }
 
 function revalidate(run, task, manager) {
@@ -386,7 +412,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       }
       for (const task of run.tasks) verifyContracts(scope, task.contracts);
       const cmd = run.config.testCommand.trim();
-      const executable = artifacts.some((file) => /\.(?:py|[cm]?jsx?|tsx?|html?|php|rb|go|rs|java|cs|cpp|sh)$/i.test(file));
+      const executable = artifacts.some((file) => /\.(?:py|[cm]?jsx?|tsx?|html?|php|rb|go|rs|java|kt|kts|xml|gradle|cs|cpp|sh)$/i.test(file));
       if (executable && ((run.config.mode === 'autonomous' && !/^lokalai-(?:test|project)\s/.test(cmd)) || (run.tasks.length > 1 && !cmd))) {
         const message = run.config.mode === 'autonomous' ? 'Укажите изолированный итоговый тест lokalai-test в настройках проекта' :
           'Укажите команду итоговой интеграционной проверки в настройках проекта';
