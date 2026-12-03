@@ -156,6 +156,13 @@ test('Git uses an approved executable and rejects external repo configuration', 
   assert.ok(safe);
   const result = await registry.call('terminal.run', { cmd }, { safeOnly: safe.key });
   assert.match(result.result.stdout, /src\/example.js/);
+  execFileSync('/usr/bin/git', ['-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'fixture'], cleanGit);
+  for (const [command, expected] of [['git rev-parse HEAD', /^[a-f0-9]{40}/], ['git branch --list', /\S/],
+    ['git symbolic-ref --short HEAD', /\S/]]) {
+    const checked = registry.get('terminal.run').safeCommand({ cmd: command });
+    assert.ok(checked?.diagnostic, command);
+    assert.match((await registry.call('terminal.run', { cmd: command }, { safeOnly: checked.key })).result.stdout, expected);
+  }
   fs.appendFileSync(path.join(root, '.git', 'config'), '\n[include]\npath = ../other.cfg\n');
   assert.equal(registry.get('terminal.run').safeCommand({ cmd }), null);
 });
@@ -307,4 +314,100 @@ test('preapproved Python unittest runs without host files in a real container', 
   const result = await registry.call('terminal.run', { cmd }, { safeOnly: safe.key });
   assert.equal(result.result?.exit, 0, JSON.stringify(result));
   assert.match(result.result.stderr, /Ran 1 test/);
+});
+
+test('compiler checks and diagnostic sequences are noninteractive and never execute PATH programs', async (t) => {
+  const { root, state, temp, manager, id, scope } = fixture(t);
+  const old = process.env.PATH;
+  const secret = 'fixture-secret-must-not-leak';
+  process.env.LOKALAI_FIXTURE_TOKEN = secret;
+  process.env.PATH = root + path.delimiter + old;
+  t.after(() => { process.env.PATH = old; delete process.env.LOKALAI_FIXTURE_TOKEN; });
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  for (const name of ['g++', 'cl', 'gcc']) fs.writeFileSync(path.join(root, name + suffix), 'this is intentionally not an executable format', { mode: 0o700 });
+  const registry = buildTools({}, { scope });
+  const workspace = createWorkspace({ emit() {}, getRegistry: () => registry,
+    getWindow: () => assert.fail('Unexpected modal'), policyPath: path.join(temp, 'tool-policy.json') });
+  const tools = workspace.turn(1).tools(registry, new AbortController().signal, scope, true, true, true);
+  const cmd = 'where g++ & where cl & where gcc';
+  const diagnostics = await tools.call('terminal.run', { cmd });
+  assert.equal(diagnostics.ok, true);
+  assert.equal(diagnostics.result.exit, 0);
+  for (const name of ['g++', 'cl', 'gcc']) assert.ok(diagnostics.result.stdout.includes(path.join(root, name + suffix)));
+  assert.equal((await tools.call('system.which', { program: 'cl' })).result.locations[0], path.join(root, 'cl' + suffix));
+  const trace = (await tools.call('system.environment', {})).result;
+  assert.equal(trace.compilers.gcc, true);
+  assert.ok(!JSON.stringify(trace).includes(secret));
+  assert.ok(!JSON.stringify(trace).includes(root));
+  const version = (await tools.call('system.version', { program: 'gcc' })).result;
+  assert.ok(!String(version.version).includes('intentionally'));
+  assert.equal((await tools.call('terminal.run', { cmd: 'where missing-fixture-executable && where gcc' })).result.stdout, '');
+  for (const bad of [cmd + ' & dir', 'where cl || echo x', 'where cl > output', 'where cl & gcc -o x x.c', 'where cl & npm test']) {
+    assert.equal((await tools.call('terminal.run', { cmd: bad })).code, 'APPROVAL_REQUIRED');
+  }
+  manager.setDiagnostics(id, false);
+  assert.equal(createWorkspacePermissions(state).scope(id).diagnosticsAllowed(), false);
+  assert.equal((await tools.call('system.which', { program: 'gcc' })).ok, false);
+  assert.equal((await tools.call('terminal.run', { cmd })).ok, false);
+});
+
+test('preapproved project tests and builds use a writable container snapshot without host changes', {
+  skip: !process.env.LOKALAI_TEST_DOCKER_IMAGE,
+}, async (t) => {
+  const { root, scope, temp, manager, id, state } = fixture(t);
+  manager.set(id, { read: true, list: true, terminal: true, edit: true });
+  const registry = buildTools({}, { scope });
+  const image = process.env.LOKALAI_TEST_DOCKER_IMAGE;
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { build: 'node build.cjs' } }));
+  fs.writeFileSync(path.join(root, 'test.cjs'), `
+    require('node:test')('actual test', () => {
+      const assert = require('node:assert/strict');
+      assert.equal(require('node:fs').existsSync(${JSON.stringify(root)}), false);
+      assert.deepEqual(Object.keys(require('node:os').networkInterfaces()), ['lo']);
+    });
+  `);
+  fs.writeFileSync(path.join(root, 'build.cjs'), "throw new Error('unfinished build')");
+  manager.trustCommands(id, true);
+  const commands = [
+    'lokalai-project ' + image + ' node-test test.cjs',
+    'lokalai-project ' + image + ' npm-build package.json build.cjs',
+  ];
+  const workspace = createWorkspace({ emit() {}, getRegistry: () => registry,
+    getWindow: () => assert.fail('Unexpected modal'), policyPath: path.join(temp, 'tool-policy.json') });
+  let tools = workspace.turn(1).tools(registry, new AbortController().signal, scope, true, true, true);
+  for (const cmd of commands) {
+    const safe = registry.get('terminal.run').safeCommand({ cmd });
+    assert.ok(safe?.exact);
+    assert.equal((await tools.call('terminal.run', { cmd })).code, 'APPROVAL_REQUIRED');
+    scope.rememberCommand(safe.key, 'always');
+  }
+  const reloaded = createWorkspacePermissions(state).scope(id);
+  const reopened = buildTools({}, { scope: reloaded });
+  tools = workspace.turn(1).tools(reopened, new AbortController().signal, reloaded, true, true, true);
+  const { createAgent } = require('../core/agent');
+  const actualBuild = "require('node:fs').writeFileSync('bundle.js', 'built'); console.log('build complete')";
+  const script = [
+    ['system.which', { program: 'node' }],
+    ['fs.edit', { path: 'build.cjs', before: "throw new Error('unfinished build')", after: actualBuild }],
+    ['terminal.run', { cmd: commands[0] }],
+    ['terminal.run', { cmd: commands[1] }],
+  ];
+  let step = 0;
+  const agent = createAgent({ tools, llm: { async chatComplete(messages) {
+    if (step) {
+      const result = JSON.parse(messages.at(-1).content);
+      assert.equal(result.ok, true, JSON.stringify(result));
+      if (step === 3 || step === 4) {
+        assert.equal(result.result.exit, 0, JSON.stringify(result));
+        assert.match(result.result.stdout, step === 3 ? /actual test/ : /build complete/);
+      }
+    }
+    const call = script[step++];
+    return call ? { toolCalls: [{ id: 'tool-' + step, name: call[0], arguments: call[1] }] } : { content: 'Проверено' };
+  } } });
+  assert.equal((await agent.run({ prompt: 'Исправь и собери приложение' })).reason, 'done');
+  assert.equal(fs.readFileSync(path.join(root, 'build.cjs'), 'utf8'), actualBuild);
+  assert.equal(fs.existsSync(path.join(root, 'bundle.js')), false);
+  assert.equal((await tools.call('terminal.run', { cmd: commands[1] + ' src/example.js' })).code, 'APPROVAL_REQUIRED');
+  assert.equal(reopened.get('terminal.run').safeCommand({ cmd: commands[0] + ' ../outside.txt' }), null);
 });

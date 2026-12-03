@@ -3,6 +3,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const { recipes, projectFiles } = require('./isolated-project');
+const { programName, trustedExecutable } = require('./system');
 const { readCheckedFile } = require('../workspace-permissions');
 
 // The approved subset executes explicit arguments or a bounded literal search.
@@ -12,6 +14,51 @@ function words(command) {
   const tokens = command.trim().match(/(?:[^\s"]|"[^"]*")+/g);
   if (!tokens || tokens.join('').replace(/\s/g, '') !== command.replace(/\s/g, '')) return null;
   return tokens.map((token) => token.replace(/"/g, ''));
+}
+
+function splitDiagnostics(command) {
+  if (typeof command !== 'string' || command.length > 2000) return null;
+  let quoted = false;
+  let from = 0;
+  let when = 'always';
+  const parts = [];
+  for (let i = 0; i < command.length; i++) {
+    if (command[i] === '"') quoted = !quoted;
+    if (quoted || command[i] !== '&') continue;
+    parts.push({ cmd: command.slice(from, i).trim(), when });
+    when = command[i + 1] === '&' ? 'success' : 'always';
+    if (when === 'success') i++;
+    from = i + 1;
+  }
+  parts.push({ cmd: command.slice(from).trim(), when });
+  return !quoted && parts.length <= 8 && parts.every(({ cmd }) => cmd) ? parts : null;
+}
+
+function gitReadArgs(args) {
+  switch (args.join(' ')) {
+    case 'ls-files --cached': return ['ls-files', '--cached'];
+    case 'rev-parse HEAD': return ['rev-parse', '--verify', 'HEAD'];
+    case 'branch --list': return ['for-each-ref', '--count=100', '--format=%(refname:short)', 'refs/heads'];
+    case 'symbolic-ref --short HEAD': return ['symbolic-ref', '--short', 'HEAD'];
+    default: return null;
+  }
+}
+
+function checkGitRefs(scope, dotGit) {
+  const dirs = [path.join(dotGit, 'refs')];
+  let scanned = 0;
+  for (const file of ['HEAD', 'packed-refs', 'commondir']) scope.check(path.join(dotGit, file), 'read');
+  if (fs.existsSync(path.join(dotGit, 'commondir'))) throw new Error('Внешний git-dir');
+  while (dirs.length) {
+    const dir = scope.check(dirs.pop(), 'read');
+    if (!fs.existsSync(dir)) continue;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (++scanned > 2000) throw new Error('Слишком много ссылок Git');
+      const file = scope.check(path.join(dir, entry.name), 'read');
+      if (entry.isDirectory()) dirs.push(file);
+      else if (!entry.isFile()) throw new Error('Недопустимая ссылка Git');
+    }
+  }
 }
 
 function filesFor(scope, cwd, raw, recursive) {
@@ -45,8 +92,24 @@ function filesFor(scope, cwd, raw, recursive) {
   return files;
 }
 
+function dockerExecutable(platform) {
+  const candidates = platform === 'win32' ?
+    [path.join(process.env.ProgramW6432 || 'C:/Program Files', 'Docker/Docker/resources/bin/docker.exe')] :
+    ['/usr/bin/docker', '/usr/local/bin/docker'];
+  return candidates.find((candidate) => path.isAbsolute(candidate) && fs.existsSync(candidate));
+}
+
 function safeCommand(command, rawCwd, scope, platform = process.platform) {
   if (!scope?.id) return null;
+  const parts = splitDiagnostics(command);
+  if (!parts) return null;
+  if (parts.length > 1) {
+    const operations = parts.map((part) => ({ ...part, safe: safeCommand(part.cmd, rawCwd, scope, platform) }));
+    if (operations.some(({ safe }) => !safe?.diagnostic)) return null;
+    const cwd = operations[0].safe.cwd;
+    return { cwd, diagnostic: true, sequence: operations,
+      key: createHash('sha256').update(JSON.stringify([cwd, operations.map(({ when, safe }) => [when, safe.key])])).digest('hex') };
+  }
   const tokens = words(command);
   if (!tokens?.length) return null;
   const [name, ...args] = tokens;
@@ -59,7 +122,19 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
     let findstr;
     let syntaxFile;
     let isolatedTest;
-    if (platform === 'win32' && /^(?:findstr)(?:\.exe)?$/i.test(name)) {
+    let diagnostic = false;
+    let probe;
+    const verb = name.toLowerCase().replace(/\.exe$/, '');
+    const versionProbe = (args.length === 1 && (args[0] === '--version' ||
+      (verb === 'go' && args[0] === 'version') || (verb === 'cl' && args[0] === '/?'))) && trustedExecutable(verb);
+    if (['where', 'which'].includes(verb) && args.length === 1) {
+      programName(args[0]);
+      diagnostic = true;
+      probe = { type: 'which', program: args[0] };
+    } else if (versionProbe) {
+      diagnostic = true;
+      probe = { type: 'version', program: verb };
+    } else if (platform === 'win32' && /^(?:findstr)(?:\.exe)?$/i.test(name)) {
       const flags = [];
       const paths = [];
       let pattern;
@@ -98,14 +173,16 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
                /(?:\.test\.cjs|(?:^|[\\/])test_[^\\/]+\.py)$/i.test(args[1]) && !/[*?]/.test(args[1])) {
       const [file] = filesFor(scope, cwd, args[1], false);
       if (fs.statSync(file).size > 1024 * 1024) return null;
-      const candidates = platform === 'win32' ?
-        [path.join(process.env.ProgramW6432 || 'C:/Program Files', 'Docker/Docker/resources/bin/docker.exe')] :
-        ['/usr/bin/docker', '/usr/local/bin/docker'];
-      executable = candidates.find((candidate) => path.isAbsolute(candidate) && fs.existsSync(candidate));
+      executable = dockerExecutable(platform);
       if (!executable) return null;
       isolatedTest = { image: args[0], file, runner: /\.py$/i.test(file) ? 'python' : 'node' };
-    } else if (name === 'git' && args.length === 2 &&
-        args[0] === 'ls-files' && args[1] === '--cached') {
+    } else if (name === 'lokalai-project' && args.length >= 3 && /^sha256:[a-f0-9]{64}$/.test(args[0]) &&
+               Object.hasOwn(recipes, args[1])) {
+      const files = projectFiles(args.slice(2), cwd, scope);
+      executable = dockerExecutable(platform);
+      if (!files || !executable) return null;
+      isolatedTest = { image: args[0], recipe: args[1], files };
+    } else if (verb === 'git' && gitReadArgs(args)) {
       scope.check(cwd, 'git');
       scope.check(cwd, 'list');
       // Stop discovery at the selected project and reject worktree redirection/config.
@@ -114,15 +191,19 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       if (!info.isDirectory()) return null;
       const gitConfig = scope.check(path.join(dotGit, 'config'), 'read');
       if (fs.statSync(gitConfig).size > 65536 ||
-          /^\s*\[\s*(?:include|includeIf)\b|^\s*(?:worktree|fsmonitor)\s*=/im.test(fs.readFileSync(gitConfig, 'utf8'))) return null;
-      scope.check(path.join(dotGit, 'index'), 'read');
+          /^\s*\[\s*(?:include|includeIf|extensions)\b|^\s*(?:worktree|fsmonitor)\s*=/im.test(fs.readFileSync(gitConfig, 'utf8'))) return null;
+      if (args[0] === 'ls-files') scope.check(path.join(dotGit, 'index'), 'read');
+      else {
+        checkGitRefs(scope, dotGit);
+        diagnostic = true;
+      }
       executable = platform === 'win32' ? path.join(process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'cmd', 'git.exe') : '/usr/bin/git';
       if (!fs.existsSync(executable)) return null;
       git = true;
-      argv = ['--no-pager', '--no-optional-locks', '--git-dir=' + dotGit, '--work-tree=' + cwd, '-c', 'core.fsmonitor=false', 'ls-files', '--cached'];
+      argv = ['--no-pager', '--no-optional-locks', '--git-dir=' + dotGit, '--work-tree=' + cwd, '-c', 'core.fsmonitor=false', ...gitReadArgs(args)];
     } else return null;
     const key = createHash('sha256').update(JSON.stringify([cwd, tokens])).digest('hex');
-    return { executable, argv, cwd, key, git, findstr, syntaxFile, isolatedTest };
+    return { executable, argv, cwd, key, git, findstr, syntaxFile, isolatedTest, diagnostic, probe, exact: !!isolatedTest?.recipe };
   } catch {
     return null;
   }

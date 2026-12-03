@@ -183,12 +183,18 @@ function toolSet(run, task, signal, observed, manager, reads) {
       return { matches, checked, truncated: truncated || dirs.length > 0 };
     },
   });
+  for (const tool of require('../core/tools/system').createSystemTools()) {
+    registry.register({ ...tool, run(args, context) {
+      current();
+      return tool.run(args, context);
+    } });
+  }
   if (scope.id && scope.permissions().includes('terminal')) {
     const tool = createTerminalTools({ sandboxRoot: root, scope, check: scope.check, signal, maxOutputChars: 2000,
       blockedPatterns: config.getConfig().safety?.blockedCommandPatterns })[0];
     registry.register({
       ...tool, restrictedToSafe: true,
-      description: 'Проверенные операции чтения, node --check и отдельные тесты через lokalai-test. Для поиска используй fs.search, для правок — fs.edit.',
+      description: 'Проверенные операции чтения, node --check, lokalai-test и предодобренные сборки и тесты lokalai-project. Для поиска используй fs.search, для правок — fs.edit.',
       run(args, context) {
         current();
         const safe = tool.safeCommand(args);
@@ -381,7 +387,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       for (const task of run.tasks) verifyContracts(scope, task.contracts);
       const cmd = run.config.testCommand.trim();
       const executable = artifacts.some((file) => /\.(?:py|[cm]?jsx?|tsx?|html?|php|rb|go|rs|java|cs|cpp|sh)$/i.test(file));
-      if (executable && ((run.config.mode === 'autonomous' && !/^lokalai-test\s/.test(cmd)) || (run.tasks.length > 1 && !cmd))) {
+      if (executable && ((run.config.mode === 'autonomous' && !/^lokalai-(?:test|project)\s/.test(cmd)) || (run.tasks.length > 1 && !cmd))) {
         const message = run.config.mode === 'autonomous' ? 'Укажите изолированный итоговый тест lokalai-test в настройках проекта' :
           'Укажите команду итоговой интеграционной проверки в настройках проекта';
         throw Object.assign(new Error(message), { code: 'INTEGRATION_TEST_REQUIRED' });

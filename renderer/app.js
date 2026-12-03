@@ -897,6 +897,13 @@ async function refreshProjectPermissions(input) {
     terminalPolicy.onchange = () => run(() => refreshProjectPermissions({
       action: 'terminal-policy', id: dir.id, policy: terminalPolicy.value,
     }));
+    const diagnosticsLabel = element('label', '', 'Разрешить диагностику окружения');
+    const diagnostics = element('input');
+    diagnostics.type = 'checkbox';
+    diagnostics.checked = dir.diagnosticsAllowed !== false;
+    diagnostics.onchange = () => run(() => refreshProjectPermissions({ action: 'diagnostics-policy', id: dir.id, enabled: diagnostics.checked }));
+    diagnosticsLabel.append(diagnostics);
+    card.append(diagnosticsLabel);
     terminalLabel.append(terminalPolicy);
     const commandLabel = element('label', '', 'Команда для предодобрения');
     const command = element('input');

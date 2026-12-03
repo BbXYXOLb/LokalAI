@@ -110,6 +110,11 @@ function createWorkspacePermissions(file) {
     if (!get(id) || !['confirm', 'approved-only'].includes(policy)) throw new Error('Недопустимая политика терминала');
     update(() => { get(id).terminalPolicy = policy; });
   }
+  function setDiagnostics(id, enabled) {
+    if (!get(id) || typeof enabled !== 'boolean') throw new Error('Недопустимая политика диагностики');
+    update(() => { get(id).diagnosticsAllowed = enabled; });
+  }
+
   function trustCommands(id, enabled) {
     if (!get(id)) throw new Error('Рабочая директория недоступна');
     update(() => {
@@ -154,10 +159,11 @@ function createWorkspacePermissions(file) {
     }
     return {
       id, root, check,
+      diagnosticsAllowed: () => get(id)?.diagnosticsAllowed !== false,
       terminalPolicy: () => get(id)?.terminalPolicy || 'confirm',
-      commandAllowed(key) {
+      commandAllowed(key, exact = false) {
         const project = get(id);
-        return available('terminal') && !!(project?.trustedCommands || project?.commandApprovals?.includes(key) ||
+        return available('terminal') && !!((!exact && project?.trustedCommands) || project?.commandApprovals?.includes(key) ||
           commandSession.get(id)?.has(key));
       },
       rememberCommand(key, choice) {
@@ -210,7 +216,7 @@ function createWorkspacePermissions(file) {
     };
   }
   return {
-    add, bind, set, remove, get, chat, scope, trustCommands, setTerminalPolicy,
+    add, bind, set, remove, get, chat, scope, trustCommands, setTerminalPolicy, setDiagnostics,
     chatsFor: (id) => Object.entries(data.chats).filter(([, state]) => state.used.includes(id)).map(([chatId]) => chatId),
     hasProjects: () => Object.keys(data.projects).length > 0 || !!data.retiredRoots?.length,
     protect(target, operation) {

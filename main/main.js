@@ -336,7 +336,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     const canShare = !projectFallback && !remoteSafe && projectPermissions.canShare(convId);
     let localRegistry = scope ? toolsIndex.buildTools(cfg, { scope }) : toolRegistry;
     if (projectFallback && !projectFallback.id) {
-      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => ['fs.read', 'fs.write', 'fs.edit', 'fs.list'].includes(name)));
+      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => ['fs.read', 'fs.write', 'fs.edit', 'fs.list', 'system.which', 'system.version', 'system.environment'].includes(name)));
     }
     const delegated = canShare && !provider ? delegationTools(convId, controller.signal, delegationCount) : { tools: [], count: () => 0 };
     const legacySettings = delegated.sendWorker && modelSettings.autoDelegate ? modelSettings :
@@ -686,6 +686,12 @@ function registerIpc() {
       if (input.action === 'bind') {
         if (!convId || remoteConversation(convId) || currentAbort) throw new Error('Выбор проекта доступен в локальном чате без активной задачи');
         projectPermissions.bind(convId, input.id);
+      }
+      if (input.action === 'diagnostics-policy') {
+        projectPermissions.setDiagnostics(input.id, input.enabled);
+        if (!input.enabled && projectPermissions.chat(activeProjectTurn ?? runningProject?.convId).active === input.id) {
+          currentAbort?.abort();
+        }
       }
       if (input.action === 'terminal-policy') {
         projectPermissions.setTerminalPolicy(input.id, input.policy);

@@ -12,7 +12,7 @@ const { createApprovalQueue } = require('./approval');
 
 // read-only инструменты авто-одобряются (mode «allow»), если пользователь не
 // выбрал для них другой режим вручную (data/workspace-tool-policy.json).
-const READ_ONLY = new Set(['fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'document.read', 'document.ocr']);
+const READ_ONLY = new Set(['system.which', 'system.environment', 'system.version', 'fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'document.read', 'document.ocr']);
 const DEFAULT_ALLOW = new Set([...READ_ONLY, 'delegate.list', 'delegate.list_tasks', 'delegate.status', 'delegate.result',
   'delegate.cancel', 'delegate.ask', 'delegate.review', 'delegate.submit']);
 const AUTOMATION_KEY = '$automatic';
@@ -268,17 +268,22 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           if (selected !== 'deny') {
             if (name === 'fs.edit' && scope?.id && scope.permissions().includes('edit') &&
                 !(await readPolicy())[name]) selected = 'allow';
-            if (restricted) selected = safe && scope.commandAllowed(safe.key) ? 'allow' : 'confirm';
+            if (restricted) selected = safe && (scope.commandAllowed(safe.key, safe.exact) ||
+                (safe.diagnostic && scope.diagnosticsAllowed?.() !== false &&
+                  (unattended || approvedOnly || (await readPolicy())[AUTOMATION_KEY] === true))) ? 'allow' : 'confirm';
+            if (scope?.diagnosticsAllowed?.() === false && (name.startsWith('system.') || safe?.diagnostic)) selected = 'deny';
             if (scope?.id && ['fs.delete', 'fs.move'].includes(name)) selected = 'confirm';
           }
           if (!signal.aborted && unattended && selected === 'confirm') {
             const error = 'Действие требует предварительно согласованных прав проекта';
             event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
-            return { ok: false, code: 'APPROVAL_REQUIRED', error };
+            return { ok: false, code: 'APPROVAL_REQUIRED', error,
+              ...(restricted ? { alternatives: ['system.which', 'system.version', 'system.environment', 'fs.edit',
+                'предодобренный lokalai-project'] } : {}) };
           }
           if (!signal.aborted && selected !== 'deny' && ((tool?.restrictedToSafe && !safe) ||
               (approvedOnly && selected === 'confirm'))) {
-            const error = 'Команда недоступна без подтверждения. Для правок используйте fs.edit, для чтения fs.read/fs.search. Пропущенную проверку укажите в результате.';
+            const error = 'Команда недоступна без подтверждения. Для диагностики используйте system.which/system.version, для правок fs.edit, для чтения fs.read/fs.search. Пропущенную проверку укажите в результате.';
             event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
             return { ok: false, code: 'TERMINAL_SCOPE', error };
           }

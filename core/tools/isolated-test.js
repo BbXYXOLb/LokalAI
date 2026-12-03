@@ -4,20 +4,21 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
+const { bootstrap } = require('./isolated-project');
 const { randomUUID } = require('node:crypto');
 
 function dockerEndpoint(platform = process.platform) {
   return platform === 'win32' ? 'npipe:////./pipe/dockerDesktopLinuxEngine' : 'unix:///var/run/docker.sock';
 }
 
-function containerArgs(name, image, runner = 'node') {
-  const command = runner === 'python' ? ['--entrypoint=python', image, '-I', '-B', '-'] :
+function containerArgs(name, image, runner = 'node', recipe) {
+  const command = recipe ? ['--entrypoint=node', image, '--eval', bootstrap(recipe)] : runner === 'python' ? ['--entrypoint=python', image, '-I', '-B', '-'] :
     ['--entrypoint=node', image, '--input-type=commonjs', '-'];
   return ['container', 'create', '--name', name, '--pull=never', '--interactive',
     '--platform=linux', '--no-healthcheck', '--network=none', '--ipc=private', '--read-only', '--log-driver=none',
     '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=64',
     '--memory=256m', '--memory-swap=256m', '--cpus=1', '--user=65534:65534',
-    '--workdir=/', ...command];
+    '--workdir=/', ...(recipe ? ['--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777'] : []), ...command];
 }
 
 async function runIsolatedTest(docker, image, source, options) {
@@ -39,7 +40,7 @@ async function runIsolatedTest(docker, image, source, options) {
   const began = Date.now();
   try {
     options.signal?.throwIfAborted();
-    const created = await exec(containerArgs(name, image, options.runner), { signal: options.signal });
+    const created = await exec(containerArgs(name, image, options.runner, options.recipe), { signal: options.signal });
     if (created.exit !== 0) return { ...created, ms: Date.now() - began };
     const result = await exec(['container', 'start', '--attach', '--interactive', name],
       { ...options, input: source });

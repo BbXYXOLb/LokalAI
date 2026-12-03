@@ -4,6 +4,8 @@
 const path = require('path');
 const { exec, execFile } = require('child_process');
 const { safeCommand, runLiteralSearch } = require('./safe-terminal');
+const { runVersion, which } = require('./system');
+const { snapshot } = require('./isolated-project');
 const { runIsolatedTest } = require('./isolated-test');
 const { readCheckedFile } = require('../workspace-permissions');
 
@@ -38,11 +40,37 @@ function createTerminalTools(opts = {}) {
       const cmd = String((args && args.cmd) || '').trim();
       const safe = context?.safeOnly ? checked(args) : null;
       if (context?.safeOnly && (!safe || safe.key !== context.safeOnly)) throw new Error('Команда или её область изменилась после подтверждения');
-      if (/^lokalai-test(?:\s|$)/i.test(cmd) && !safe?.isolatedTest) throw new Error('Изолированный тест требует предодобренной команды и локального Docker');
+      if (safe?.sequence) {
+        resolve((async () => {
+          const output = { stdout: '', stderr: '', exit: 0 };
+          for (const part of safe.sequence) {
+            signal?.throwIfAborted();
+            if (part.when === 'success' && output.exit !== 0) continue;
+            const result = await runCmd({ cmd: part.cmd, cwd: safe.cwd }, { signal, safeOnly: part.safe.key });
+            output.stdout = trimOutput(output.stdout + result.stdout);
+            output.stderr = trimOutput(output.stderr + result.stderr);
+            output.exit = result.exit;
+          }
+          return output;
+        })());
+        return;
+      }
+      if (safe?.probe) {
+        const { type, program } = safe.probe;
+        if (type === 'which') {
+          const paths = which(program);
+          resolve({ stdout: paths.length ? paths.join('\n') + '\n' : '', stderr: '', exit: paths.length ? 0 : 1 });
+        } else {
+          resolve(runVersion(program, signal).then((result) => ({ stdout: result.version ? result.version + '\n' : '',
+            stderr: '', exit: result.available ? 0 : 1 })));
+        }
+        return;
+      }
+      if (/^lokalai-(?:test|project)(?:\s|$)/i.test(cmd) && !safe?.isolatedTest) throw new Error('Изолированный тест требует предодобренной команды и локального Docker');
       if (safe?.isolatedTest) {
-        const { image, file, runner } = safe.isolatedTest;
-        const source = readCheckedFile(opts.scope.check, file, 1024 * 1024);
-        resolve(runIsolatedTest(safe.executable, image, source, { timeout: timeoutMs, signal, runner })
+        const { image, file, runner, recipe, files } = safe.isolatedTest;
+        const source = recipe ? snapshot(files, opts.scope) : readCheckedFile(opts.scope.check, file, 1024 * 1024);
+        resolve(runIsolatedTest(safe.executable, image, source, { timeout: timeoutMs, signal, runner, recipe })
           .then((result) => ({ ...result, stdout: trimOutput(result.stdout), stderr: trimOutput(result.stderr) })));
         return;
       }
@@ -56,8 +84,8 @@ function createTerminalTools(opts = {}) {
         return;
       }
       const environment = safe?.git ? {
-        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))),
-        GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+        ...Object.fromEntries(Object.entries(process.env).filter(([name]) => ['SYSTEMROOT', 'WINDIR'].includes(name.toUpperCase()))),
+        GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
       } : safe?.syntaxFile ? Object.fromEntries(Object.entries(process.env)
         .filter(([name]) => ['SYSTEMROOT', 'WINDIR'].includes(name.toUpperCase()))) : undefined;
       const source = safe?.syntaxFile ? readCheckedFile(opts.scope.check, safe.syntaxFile, 1024 * 1024) : null;
