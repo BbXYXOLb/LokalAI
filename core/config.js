@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const { writeAtomic } = require('./settings-center');
 
 const ROOT = path.resolve(__dirname, '..');
 const CONFIG_PATH = path.join(ROOT, 'config', 'config.json');
@@ -9,7 +10,7 @@ let _config = null;
 
 function loadConfig() {
   const raw = fs.readFileSync(CONFIG_PATH, 'utf8');
-  return JSON.parse(raw);
+  return JSON.parse(raw.replace(/^\uFEFF/, ''));
 }
 
 function getConfig() {
@@ -26,7 +27,7 @@ function resetConfig() {
 function saveConfig() {
   const cfg = _config || loadConfig();
   _config = cfg;
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+  writeAtomic(CONFIG_PATH, JSON.stringify(cfg, null, 2) + '\n');
   return true;
 }
 
@@ -37,6 +38,11 @@ function resolvePath(p) {
   return path.join(ROOT, p);
 }
 
+function isManagedInstall(root = ROOT) {
+  return process.platform === 'win32' && !!process.env.LOCALAPPDATA &&
+    path.relative(path.join(process.env.LOCALAPPDATA, 'LokalAI', 'app'), root) === '';
+}
+
 function ensureDataDirs() {
   const cfg = getConfig();
   if (!cfg.paths) return;
@@ -45,4 +51,4 @@ function ensureDataDirs() {
   }
 }
 
-module.exports = { ROOT, CONFIG_PATH, getConfig, loadConfig, resetConfig, saveConfig, resolvePath, ensureDataDirs };
+module.exports = { ROOT, CONFIG_PATH, getConfig, loadConfig, resetConfig, saveConfig, resolvePath, ensureDataDirs, isManagedInstall };

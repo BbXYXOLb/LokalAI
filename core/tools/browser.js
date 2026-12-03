@@ -6,6 +6,7 @@
 // при вызове вернёт понятную ошибку).
 const path = require('path');
 const fs = require('fs');
+const { checkedFiles, createAttachmentSession } = require('./browser-attachments');
 
 // Реальный адаптер на playwright (ленивая загрузка).
 async function createPlaywrightAdapter({ profileDir, session }) {
@@ -38,9 +39,13 @@ async function createPlaywrightAdapter({ profileDir, session }) {
     context = await chromium.launchPersistentContext(profileDir, { headless: true });
     page = context.pages()[0] || await context.newPage();
   }
+  page.on('filechooser', () => {});
+  const attachments = createAttachmentSession(page, profileDir);
   return {
+    attachments,
     isOpen: () => !page.isClosed() && (!browser || browser.isConnected()),
     async goto(url) {
+      await attachments.guard('goto');
       const resp = await page.goto(String(url), { waitUntil: 'load', timeout: 120000 });
       return { url: page.url(), status: resp ? resp.status() : null, title: await page.title() };
     },
@@ -51,6 +56,7 @@ async function createPlaywrightAdapter({ profileDir, session }) {
       return { path: p };
     },
     async eval(args) {
+      await attachments.guard('eval');
       const result = await page.evaluate(String(args.expression));
       let out = result;
       try {
@@ -61,10 +67,18 @@ async function createPlaywrightAdapter({ profileDir, session }) {
       return { result: out };
     },
     async click(args) {
-      await page.click(String(args.selector), { timeout: 15000 });
-      return { ok: true };
+      await attachments.guard('click');
+      let openedChooser = false;
+      const chooser = () => { openedChooser = true; };
+      page.on('filechooser', chooser);
+      try {
+        await page.click(String(args.selector), { timeout: 15000 });
+        if (openedChooser) throw new Error('Кнопка открывает выбор файлов. Используйте browser.handle_file_chooser с путями к файлам.');
+        return { ok: true };
+      } finally { page.off('filechooser', chooser); }
     },
     async type(args) {
+      await attachments.guard('type');
       await page.type(String(args.selector), String(args.text), { timeout: 15000 });
       return { ok: true };
     },
@@ -114,12 +128,27 @@ function createBrowserTools(opts = {}) {
     name,
     description,
     inputSchema: schema,
-    async run(args) {
+    async run(args, context) {
       const a = await getAdapter();
-      return fn(a, args);
+      return fn(a, args, context);
     },
   });
 
+  const str = { type: 'string' };
+  const upload = (name, description, many, chooser) => ({
+    ...mk(name, description, {
+      type: 'object',
+      properties: { selector: str, ...(many ? { paths: { type: 'array', items: str } } : { path: str }),
+        recipient: str, caption: str, mode: { type: 'string', description: 'media или file (без сжатия); сначала выберите соответствующий пункт меню)' } },
+      required: ['selector', many ? 'paths' : 'path'],
+    }, (adapter, args, context) => {
+      if (!opts.approveUpload || !adapter.attachments) throw new Error('Без подтверждения пользователя загрузка недоступна');
+      const files = checkedFiles(many ? args.paths : [args.path], { ...opts, scope: context?.scope,
+        sandboxRoot: opts.sandboxRoot || 'data/projects' });
+      return adapter.attachments.upload({ ...args, chooser, owner: context?.convId }, files, opts.approveUpload, context?.signal);
+    }),
+    selfApproval: true,
+  });
   const tools = [
     mk('browser.goto', 'Открыть URL в рабочей вкладке браузера.', {
       type: 'object',
@@ -136,7 +165,8 @@ function createBrowserTools(opts = {}) {
         path: { type: 'string', description: 'Путь для PNG (по умолчанию data/browser)' },
         fullPage: { type: 'boolean', description: 'Вся страница (не только видимая)' },
       },
-    }, (a, args) => {
+    }, (a, args, context) => {
+      if (args?.path && context?.scope) throw new Error('В рабочем проекте используйте путь скриншота по умолчанию');
       if (args?.path) opts.protect?.(path.resolve(args.path), 'edit');
       return a.screenshot(args || {});
     }),
@@ -145,7 +175,14 @@ function createBrowserTools(opts = {}) {
       properties: { expression: { type: 'string', description: 'JS-выражение' } },
       required: ['expression'],
     }, (a, args) => a.eval(args)),
-    mk('browser.click', 'Клик по элементу (CSS-селектор).', {
+    upload('browser.upload_file', 'Прикрепить один локальный файл к input[type=file], включая скрытый. Для Telegram укажите recipient, caption, mode.', false, false),
+    upload('browser.upload_files', 'Прикрепить несколько локальных файлов к input[type=file][multiple]. Для Telegram укажите recipient, caption, mode.', true, false),
+    upload('browser.handle_file_chooser', 'Нажать кнопку загрузки и передать paths в Playwright filechooser. Для Telegram укажите recipient, caption, mode.', true, true),
+    { ...mk('browser.telegram_send', 'Отправить подготовленные вложения Telegram Web после подтверждения получателя, файлов и подписи. При uncertain проверьте историю вручную; повтор заблокирован.',
+      { type: 'object', properties: {} }, (a, _, context) => a.attachments.send(opts.approveUpload, context?.signal, context?.convId)), selfApproval: true },
+    mk('browser.telegram_cancel', 'Закрыть предпросмотр вложений Telegram без отправки.', { type: 'object', properties: {} },
+      (a, _, context) => a.attachments.cancel(context?.convId)),
+    mk('browser.click', 'Клик по элементу (CSS-селектор). Для кнопки загрузки используйте browser.handle_file_chooser.',  {
       type: 'object',
       properties: { selector: { type: 'string', description: 'CSS-селектор' } },
       required: ['selector'],

@@ -6,9 +6,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
+const { report } = require('../core/orchestrator-diagnostics');
 const { createStore } = require('../core/db');
 const { createOrchestrator, settings, shouldPlan, validatePlan, relative } = require('../core/orchestrator');
 const config = require('../core/config');
+const tempRoot = fs.realpathSync.native(os.tmpdir());
 const { createProjectOrchestration, safePath } = require('../main/project-orchestration');
 
 const step = (id, dependencies = [], overrides = {}) => ({
@@ -36,8 +38,26 @@ test('маршрутизация, проверка схемы плана, лим
   for (const unsafe of ['../test', '.env', '/path', 'C:/path', 'path\\file', 'file:stream', 'folder/AUX', ' unsafe.txt']) assert.equal(relative(unsafe), false);
 });
 
+test('план LectureNotes нормализует Windows-пути и диагностирует именно поле критерия', () => {
+  const root = String.raw`C:\Users\Григорий\projects\LectureNotes`;
+  const limits = settings();
+  const file = 'исходники/Экспорт PDF.js';
+  const validate = (check) => validatePlan({ tasks: [step('t1', [], {
+    files: [root + String.raw`\исходники\Экспорт PDF.js`],
+    artifacts: [file],
+    criteria: [check],
+  })] }, limits, [], root);
+  assert.deepEqual(validate({ type: 'changed', path: String.raw`.\исходники\экспорт pdf.js` }).tasks[0].files, [file]);
+  assert.throws(() => validate({ type: 'changed', path: 'исходники/Другой.js' }), /tasks\[0\]\.criteria\[0\]\.path.*отсутствует в files/);
+  assert.throws(() => validate({ type: 'test' }), /criteria\[0\]\.type.*команда тестирования/);
+  assert.throws(() => validate({ type: 'exists', path: root + String.raw`\..\LectureNotes\исходники\Экспорт PDF.js` }), /обход пути/);
+  assert.throws(() => validate({ type: 'exists', path: String.raw`C:\Users\Григорий\projects\LectureNotes-old\файл.js` }), /вне проекта/);
+  assert.throws(() => validate({ type: 'exists', path: String.raw`C:файл.js` }), /обход пути/);
+  assert.throws(() => validate({ type: 'exists', path: file + ':stream' }), /недопустимое имя/);
+});
+
 test('область проекта отклоняет ссылку на файл за пределами проекта', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-orchestration-links-'));
+  const dir = fs.mkdtempSync(path.join(tempRoot, 'lokalai-orchestration-links-'));
   try {
     const root = path.join(dir, 'project');
     fs.mkdirSync(root);
@@ -84,7 +104,7 @@ test('независимые внешние этапы идут параллел
 });
 
 test('SQLite восстанавливает контрольные точки, этапы повторно не запускаются, отмена сохраняется', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-orchestration-store-'));
+  const dir = fs.mkdtempSync(path.join(tempRoot, 'lokalai-orchestration-store-'));
   const file = path.join(dir, 'database.sqlite');
   let store = createStore(file);
   const convId = store.createConversation();
@@ -98,7 +118,7 @@ test('SQLite восстанавливает контрольные точки, �
         if (task.id === 'asr' && calls.filter((id) => id === 'asr').length === 1) {
           await delay(2000, undefined, { signal });
         }
-        if (task.id === 'export') assert.deepEqual(input.dependencies, [{ id: 'asr', result: { checked: 'asr' } }]);
+        if (task.id === 'export') assert.deepEqual(input.dependencies, [{ id: 'asr', result: { checked: 'asr' }, artifacts: ['asr.txt'], contracts: [], criteria: [{ type: 'changed', path: 'asr.txt' }] }]);
         return {};
       },
     });
@@ -112,6 +132,8 @@ test('SQLite восстанавливает контрольные точки, �
     service.modify(convId, 'asr', 'pause');
     const paused = await running;
     assert.equal(paused.tasks[1].status, 'paused');
+    await service.resume(convId);
+    assert.deepEqual(calls, ['ocr', 'asr']);
     // Simulate an interrupted persisted operation after a process exit.
     paused.status = 'running';
     paused.tasks[1].status = 'running';
@@ -120,9 +142,6 @@ test('SQLite восстанавливает контрольные точки, �
     store = createStore(file);
     service = open();
     assert.equal(service.get(convId).tasks[1].status, 'paused');
-    await service.resume(convId);
-    assert.deepEqual(calls, ['ocr', 'asr']);
-    service.modify(convId, 'asr', 'retry');
     const done = await service.resume(convId);
     assert.equal(done.status, 'done');
     assert.deepEqual(calls, ['ocr', 'asr', 'asr', 'export']);
@@ -133,7 +152,7 @@ test('SQLite восстанавливает контрольные точки, �
 });
 
 test('LectureNotes на макете: локальный резервный план, HTTP 500, length, проверка и изоляция этапов', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-lecture-mock-'));
+  const dir = fs.mkdtempSync(path.join(tempRoot, 'lokalai-lecture-mock-'));
   const project = 'lecture-fixture';
   const root = path.join(dir, project);
   fs.mkdirSync(root);
@@ -148,12 +167,26 @@ test('LectureNotes на макете: локальный резервный пл
     ? { criteria: [{ type: 'changed', path: 'tests.txt' }, { type: 'test' }] } : {}));
   let planAttempts = 0;
   let externalAttempts = 0;
+  let terminalRuns = 0;
   const actual = new Map();
   const executed = [];
   const goal = 'Заверши разработку приложения для создания конспектов лекций';
   const constraints = 'Личные данные остаются локально.';
+  const reports = [];
   const service = createProjectOrchestration({
-    store, context: () => 16384, tools: (_, registry) => registry,
+    store, context: () => 16384, tools: (_, registry) => ({
+      openai: () => registry.openai(),
+      get: (name) => registry.get(name),
+      call(name, args) {
+        if (name === 'terminal.run' && ++terminalRuns === 1) return { ok: true, result: { exit: 1 } };
+        return registry.call(name, args);
+      },
+    }),
+    failure(error, stage, run) {
+      const diagnostic = report(error, stage, { convId: run.convId, taskId: run.id });
+      reports.push(diagnostic);
+      return diagnostic;
+    },
     providers: () => ({ role: 'coordinator', autoDelegate: true, maxProviderRequests: 1, providers: [{ id: 'deepseek' }] }),
     model: {
       async external() { externalAttempts++; throw new Error('HTTP 503'); },
@@ -201,19 +234,23 @@ test('LectureNotes на макете: локальный резервный пл
     assert.equal(run.plannerUsed, 'local');
     assert.equal(planAttempts, 2);
     assert.equal(externalAttempts, 1);
+    assert.ok(reports.some(({ phase, httpStatus }) => phase === 'external-planner' && httpStatus === 503));
+    assert.ok(reports.some(({ phase, httpStatus }) => phase === 'local-planner' && httpStatus === 500));
     const all = await service.resume(convId);
     assert.equal(all.status, 'done');
-    assert.deepEqual(executed, ids);
+    assert.deepEqual(executed, [...ids.slice(0, -1), 'tests', ...ids.slice(-1)]);
     assert.equal(all.tasks.find(({ id }) => id === 'ocr').attempts, 2);
     assert.equal(all.tasks.find(({ id }) => id === 'ffmpeg').attempts, 2);
+    assert.ok(reports.some(({ phase }) => phase === 'stage-verification'));
+    assert.equal(terminalRuns, 3); // Includes the final test after all artifacts exist.
     assert.ok(all.tasks.find(({ id }) => id === 'tests').result.checks.some(({ type }) => type === 'test'));
     assert.equal(fs.existsSync(path.join(dir, 'escape.txt')), false);
     await service.resume(convId);
-    assert.deepEqual(executed, ids);
+    assert.deepEqual(executed, [...ids.slice(0, -1), 'tests', ...ids.slice(-1)]);
     fs.writeFileSync(path.join(root, 'ocr.txt'), 'Изменено вручную');
     const changed = await service.resume(convId);
     assert.equal(changed.tasks.find(({ id }) => id === 'ocr').status, 'blocked');
-    assert.deepEqual(executed, ids);
+    assert.deepEqual(executed, [...ids.slice(0, -1), 'tests', ...ids.slice(-1)]);
   } finally {
     store.close();
     cfg.paths.projectsDir = previous;
@@ -222,7 +259,7 @@ test('LectureNotes на макете: локальный резервный пл
 });
 
 test('Progress Guard прекращает уникальное длинное рассуждение и ограничивает повтор', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-orchestration-guard-'));
+  const dir = fs.mkdtempSync(path.join(tempRoot, 'lokalai-orchestration-guard-'));
   fs.mkdirSync(path.join(dir, 'guard'));
   const cfg = config.getConfig();
   const previous = cfg.paths.projectsDir;
@@ -230,17 +267,18 @@ test('Progress Guard прекращает уникальное длинное р
   const store = createStore(':memory:');
   const convId = store.createConversation();
   const thinkModes = [];
+  const reasoningBudgets = [];
   let calls = 0;
   const service = createProjectOrchestration({
-    store, tools: (_, registry) => registry, context: () => 16384,
+    store, tools: (_, registry) => registry, reasoningSupport: () => true, context: () => 16384,
     providers: () => ({ autoDelegate: false }),
     model: { async local(_messages, opts) {
       if (!opts.tools) return { content: JSON.stringify({ tasks: [step('broken')] }) };
       calls++;
       thinkModes.push(opts.thinking);
-      opts.onReasoningDelta(Array.from({ length: 600 }, (_, i) => 'Размышление ' + i).join(' '));
-      assert.equal(opts.signal.aborted, true);
-      return { aborted: true, reasoning: 'Не подтверждено' };
+      reasoningBudgets.push(opts.reasoningBudgetTokens);
+      assert.ok(opts.maxReasoningBytes > 0);
+      return { finishReason: 'reasoning-limit' };
     } },
   });
   try {
@@ -250,6 +288,7 @@ test('Progress Guard прекращает уникальное длинное р
     assert.equal(result.tasks[0].attempts, 2);
     assert.equal(calls, 2);
     assert.deepEqual(thinkModes, ['auto', 'off']);
+    assert.deepEqual(reasoningBudgets, [384, 0]);
     assert.match(result.tasks[0].error, /Лимит/);
     await service.resume(convId);
     assert.equal(calls, 2);
@@ -258,4 +297,292 @@ test('Progress Guard прекращает уникальное длинное р
     cfg.paths.projectsDir = previous;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('этап с артефактом блокируется до вызова агента при доступе только на чтение', async (t) => {
+  const { createWorkspacePermissions } = require('../core/workspace-permissions');
+  const temp = fs.mkdtempSync(path.join(tempRoot, 'lokalai-orchestration-workspace-'));
+  const root = path.join(temp, 'Рабочая директория');
+  fs.mkdirSync(root);
+  const permissions = createWorkspacePermissions(path.join(temp, 'permissions.json'));
+  const workspaceId = permissions.add(root);
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(temp, { recursive: true, force: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, workspaceId);
+  let calls = 0;
+  const service = createProjectOrchestration({
+    store, workspacePermissions: permissions, tools: (_, registry) => registry,
+    context: () => 16384, providers: () => ({}),
+    model: { async local(_, opts) {
+      calls++;
+      assert.ok(!opts.tools);
+      return { content: JSON.stringify({ tasks: [step('t1'), step('t2', ['t1'])] }) };
+    } },
+  });
+  const start = await service.start({ convId, workspaceId, root, goal: 'Сделай отчёт и экспорт',
+    config: settings({ attempts: 2 }), providers: [] });
+  assert.equal(start.status, 'paused');
+  const run = await service.resume(convId);
+  assert.equal(run.status, 'blocked');
+  assert.equal(run.tasks[0].attempts, 1);
+  assert.match(run.tasks[0].error, /ACCESS_DENIED.*create/);
+  assert.equal(run.tasks[1].attempts, 0);
+  assert.equal(calls, 1);
+  assert.deepEqual(fs.readdirSync(root), []);
+});
+
+test('повторное чтение с тем же SHA-256 не возвращает текст и не сбрасывает лимит бездействия', async (t) => {
+  const root = fs.mkdtempSync(path.join(tempRoot, 'lokalai-orchestration-read-'));
+  const { createWorkspacePermissions } = require('../core/workspace-permissions');
+  const workspacePermissions = createWorkspacePermissions(path.join(root, '.permissions.json'));
+  const workspaceId = workspacePermissions.add(root);
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const convId = store.createConversation();
+  workspacePermissions.bind(convId, workspaceId);
+  workspacePermissions.set(workspaceId, { read: true, list: true, edit: true, create: true });
+  fs.writeFileSync(path.join(root, 'read.txt'), 'Проверяемое содержимое');
+  let calls = 0;
+  const service = createProjectOrchestration({
+    store, workspacePermissions, tools: (_, registry) => registry, context: () => 16384, providers: () => ({}),
+    model: { async local(messages, opts) {
+      if (!opts.tools) return { content: JSON.stringify({ tasks: [step('read')] }) };
+      calls++;
+      if (calls === 2) assert.match(messages.at(-1).content, /Проверяемое содержимое/);
+      if (calls === 3) {
+        assert.match(messages.at(-1).content, /"unchanged":true/);
+        assert.doesNotMatch(messages.at(-1).content, /Проверяемое содержимое/);
+      }
+      return { finishReason: 'tool_calls', toolCalls: [{ id: 'read-' + calls, name: 'fs.read', arguments: { path: 'read.txt' } }] };
+    } },
+  });
+  await service.start({ convId, root, workspaceId, goal: 'Прочитай и обнови файл',
+    config: settings({ attempts: 1, noProgress: 2 }), providers: [] });
+  const run = await service.resume(convId);
+  assert.equal(run.status, 'blocked');
+  assert.equal(calls, 3);
+  assert.equal(run.tasks[0].checkpoint.length, 1);
+});
+
+test('увеличение бюджета продолжает сохранённый план без повторного запуска завершённых этапов', async (t) => {
+  const root = fs.mkdtempSync(path.join(tempRoot, 'lokalai-orchestration-budget-'));
+  const { createWorkspacePermissions } = require('../core/workspace-permissions');
+  const workspacePermissions = createWorkspacePermissions(path.join(root, '.permissions.json'));
+  const workspaceId = workspacePermissions.add(root);
+  const db = path.join(root, 'state.sqlite');
+  let store = createStore(db);
+  t.after(() => { store.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const convId = store.createConversation();
+  workspacePermissions.bind(convId, workspaceId);
+  workspacePermissions.set(workspaceId, { read: true, list: true, edit: true, create: true, share: true });
+  const calls = [];
+  const reopen = () => createProjectOrchestration({
+    store, workspacePermissions, tools: (_, registry) => registry, context: () => 16384, failure: report,
+    providers: () => ({ autoDelegate: true, role: 'coordinator', providers: [{ id: 'deepseek' }], maxProviderRequests: 2 }),
+    model: {
+      async local(messages, opts) {
+        assert.ok(store.getOrchestration(convId).localTokens > 0);
+        if (!opts.tools) {
+          calls.push('planner');
+          return { content: JSON.stringify({ tasks: [step('first'), advice('review'), step('next', ['first'])] }),
+            usage: { total_tokens: 19000 } };
+        }
+        const { task } = JSON.parse(messages.find(({ role }) => role === 'user').content);
+        calls.push(task.id);
+        if (messages.at(-1).role === 'tool') return { content: 'Готово', usage: { total_tokens: task.id === 'first' ? 4999 : 500 } };
+        return { toolCalls: [{ id: task.id, name: 'fs.write', arguments: { path: task.artifacts[0], content: task.id } }],
+          usage: { total_tokens: task.id === 'first' ? 6000 : 500 } };
+      },
+      async external() {
+        return { content: JSON.stringify({ finding: 'review', nextStep: 'continue' }), usage: { total_tokens: 50000 } };
+      },
+    },
+  });
+  assert.equal(settings().tokenBudget, 1000000);
+  assert.throws(() => settings({ tokenBudget: 29999 }), /tokenBudget/);
+  assert.throws(() => settings({ tokenBudget: 10000001 }), /tokenBudget/);
+  await reopen().start({ convId, root, workspaceId, goal: 'Проверка бюджета', config: settings({ tokenBudget: 30000, context: 10000, maxTasks: 3 }), providers: ['deepseek'] });
+  const blocked = await reopen().resume(convId);
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.localTokens, 29999);
+  assert.equal(blocked.providerTokens, 50000);
+  assert.equal(blocked.providerRequests, 1);
+  assert.equal(blocked.tasks[2].diagnostic.code, 'PROJECT_BUDGET');
+  assert.deepEqual(calls, ['planner', 'first', 'first']);
+  const completedAt = blocked.tasks[0].completedAt;
+  // Simulate a plan saved by the previous app version.
+  delete blocked.config.tokenBudget;
+  store.saveOrchestration(blocked);
+  store.close();
+  store = createStore(db);
+  const service = reopen();
+  assert.throws(() => service.increaseBudget(convId, 30000), /текущего лимита/);
+  service.increaseBudget(convId, 40000);
+  store.close();
+  store = createStore(db);
+  const restored = await reopen().resume(convId);
+  assert.equal(restored.status, 'done', JSON.stringify({ errors: restored.errors, calls }));
+  assert.equal(restored.config.tokenBudget, 40000);
+  assert.equal(restored.localTokens, 30999);
+  assert.equal(restored.providerTokens, 50000);
+  assert.equal(restored.tasks[0].completedAt, completedAt);
+  assert.deepEqual(calls, ['planner', 'first', 'first', 'next', 'next']);
+});
+
+test('аудит читает, перечисляет и ищет вне списка этапа, сохраняя область записи', async (t) => {
+  const { createWorkspacePermissions } = require('../core/workspace-permissions');
+  const temp = fs.mkdtempSync(path.join(tempRoot, 'lokalai-audit-'));
+  const root = path.join(temp, 'Проект аудита');
+  fs.mkdirSync(path.join(root, 'backend', 'app'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'PROJECT_MAP.md'), 'обзор');
+  fs.writeFileSync(path.join(root, 'backend', 'app', 'models.py'), 'class Lecture');
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(temp, { recursive: true, force: true }); });
+  const manager = createWorkspacePermissions(path.join(temp, 'rights.json'));
+  const id = manager.add(root);
+  manager.set(id, { read: true, list: true, edit: true, create: true });
+  const convId = store.createConversation();
+  manager.bind(convId, id);
+  fs.writeFileSync(path.join(root, 'audit.txt'), 'Черновик');
+  const responses = [
+    ['fs.list', { path: 'backend' }],
+    ['fs.read', { path: 'PROJECT_MAP.md' }],
+    ['fs.search', { path: 'backend', query: 'class Lecture' }],
+    ['fs.edit', { path: 'backend/app/models.py', before: 'class Lecture', after: 'запрещено' }],
+    ['fs.edit', { path: 'audit.txt', before: 'Черновик', after: 'Проверены PROJECT_MAP.md и backend/app/models.py' }],
+  ];
+  let count = 0;
+  const checks = [/backend\/app/, /обзор/, /class Lecture/, /вне области записи/, /audit.txt/];
+  const service = createProjectOrchestration({
+    store, workspacePermissions: manager, context: () => 16384, providers: () => ({}), tools: (_, registry) => registry,
+    model: { async local(messages, opts) {
+      if (!opts.tools) return { content: JSON.stringify({ tasks: [step('audit')] }) };
+      assert.equal(opts.reasoningBudgetTokens, undefined);
+      if (count) assert.match(messages.at(-1).content, checks[count - 1]);
+      if (count === responses.length) return { content: 'Готово' };
+      const [name, args] = responses[count++];
+      return { toolCalls: [{ id: 'tool-' + count, name, arguments: args }] };
+    } },
+  });
+  const run = await service.start({ convId, workspaceId: id, root, providers: [], goal: 'Проверить структуру проекта',
+    config: settings({ attempts: 1, noProgress: 6 }) });
+  assert.equal(run.tasks.length, 1);
+  assert.equal((await service.resume(convId)).status, 'done');
+  assert.equal(fs.readFileSync(path.join(root, 'backend', 'app', 'models.py'), 'utf8'), 'class Lecture');
+  assert.match(fs.readFileSync(path.join(root, 'audit.txt'), 'utf8'), /PROJECT_MAP/);
+});
+
+test('пользователь может дополнить заблокированный этап, сохраняя исходные контрольные точки', async (t) => {
+  const store = createStore(':memory:');
+  t.after(() => store.close());
+  const convId = store.createConversation();
+  const config = settings({ attempts: 1 });
+  let baselineCalls = 0;
+  const service = createOrchestrator({
+    store, plan: async () => ({ tasks: [step('t1')] }),
+    baseline: async (_, task) => Object.fromEntries(task.files.map((file) => [file, ++baselineCalls])),
+    execute: async (_, task) => ({ expanded: task.artifacts.includes('extra.txt') }),
+    verify: async (_, task, response) => {
+      if (!response.expanded) throw new Error('Для результата нужен ещё один артефакт');
+      assert.equal(task.baseline['t1.txt'], 1);
+      assert.equal(task.baseline['extra.txt'], 3);
+      return { checks: [] };
+    },
+  });
+  await service.start({ convId, goal: 'Выполни этап', config, providers: [] });
+  assert.equal((await service.resume(convId)).status, 'blocked');
+  const extra = step('t1', [], {
+    files: ['t1.txt', 'extra.txt'],
+    artifacts: ['t1.txt', 'extra.txt'],
+    criteria: [{ type: 'changed', path: 't1.txt' }, { type: 'changed', path: 'extra.txt' }],
+  });
+  assert.throws(() => service.edit(convId, { tasks: [{ ...extra, goal: 'Подменить цель' }] }), /начатого этапа/);
+  const updated = service.edit(convId, { tasks: [extra] });
+  assert.deepEqual(updated.tasks[0].artifacts, ['t1.txt', 'extra.txt']);
+  service.modify(convId, 't1', 'retry');
+  assert.equal((await service.resume(convId)).status, 'done');
+});
+
+test('зависимый этап получает контракт, а итоговая проверка отклоняет отсутствующий app.js', async (t) => {
+  const { createWorkspacePermissions } = require('../core/workspace-permissions');
+  const root = fs.mkdtempSync(path.join(tempRoot, 'lokalai-integration-'));
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const manager = createWorkspacePermissions(path.join(root, '.permissions.json'));
+  const id = manager.add(root);
+  const convId = store.createConversation();
+  manager.bind(convId, id);
+  manager.set(id, { read: true, list: true, create: true, edit: true, terminal: true, git: true });
+  const signature = { kind: 'signature', path: 'server.js', text: 'function listTasks()' };
+  const declared = [
+    step('server', [], { files: ['server.js'], artifacts: ['server.js'], criteria: [{ type: 'javascript', path: 'server.js' }], contracts: [signature] }),
+    step('page', ['server'], { files: ['index.html'], artifacts: ['index.html'], criteria: [{ type: 'changed', path: 'index.html' }] }),
+  ];
+  let requests = 0;
+  let checks = 0;
+  const service = createProjectOrchestration({
+    store, workspacePermissions: manager, context: () => 16384, providers: () => ({}),
+    tools: (_, registry) => registry.get('terminal.run') && !registry.get('fs.write') ?
+      { call: async () => { checks++; return { ok: true, result: { exit: 0 } }; } } : registry,
+    model: { async local(messages, opts) {
+      if (!opts.tools) return { content: JSON.stringify({ tasks: declared }) };
+      requests++;
+      const input = JSON.parse(messages.find(({ role }) => role === 'user').content);
+      if (input.task.id === 'page') assert.deepEqual(input.dependencies[0].contracts, [signature]);
+      if (messages.at(-1).role === 'tool') return { content: 'Готово' };
+      const content = input.task.id === 'server' ? 'function listTasks() { return []; }' : '<script src="app.js"></script>';
+      return { toolCalls: [{ id: input.task.id, name: 'fs.write', arguments: { path: input.task.artifacts[0], content } }] };
+    } },
+  });
+  await service.start({ convId, workspaceId: id, root, providers: [], goal: 'Собери приложение', config: settings() });
+  const missing = await service.resume(convId);
+  assert.equal(missing.status, 'blocked');
+  assert.match(missing.integration.error, /app\.js/);
+  assert.ok(missing.tasks.every(({ status }) => status === 'done'));
+  fs.writeFileSync(path.join(root, 'app.js'), '// added by the user\n');
+  const untested = await service.resume(convId);
+  assert.equal(untested.integration.code, 'INTEGRATION_TEST_REQUIRED');
+  service.setIntegrationCommand(convId, 'npm test');
+  const done = await service.resume(convId);
+  assert.equal(done.status, 'done');
+  assert.equal(done.integration.commandChecked, true);
+  assert.equal(checks, 1);
+  assert.equal(requests, 4);
+});
+
+test('autonomous recovery verifies the saved stage without repeating its writes and honors its original deadline', async (t) => {
+  const store = createStore(':memory:');
+  t.after(() => store.close());
+  const convId = store.createConversation();
+  const calls = [];
+  const service = createOrchestrator({
+    store, plan: () => ({ tasks: [step('first'), step('check', ['first'], { criteria: [{ type: 'changed', path: 'check.txt' }, { type: 'test' }] })] }),
+    baseline: () => ({}), revalidate() {},
+    execute(_run, task) { calls.push('write:' + task.id); return { progress: true }; },
+    verify(_run, task) { calls.push('verify:' + task.id); return {}; },
+    integrate() { calls.push('integration'); return {}; },
+  });
+  const plan = await service.start({ convId, goal: 'Проверить автономное восстановление',
+    config: settings({ mode: 'autonomous', testCommand: 'node --check check.js' }), providers: [] });
+  plan.status = 'running';
+  plan.backgroundActive = true;
+  plan.backgroundDeadlineAt = Date.now() + 30000;
+  plan.tasks[0].status = 'done';
+  plan.tasks[1].status = 'verifying';
+  plan.tasks[1].baseline = {};
+  plan.tasks[1].checkpoint = [{ type: 'write', path: 'check.txt', hash: 'fixture' }];
+  plan.tasks[1].verificationPending = true;
+  store.saveOrchestration(plan);
+  assert.equal((await service.resume(convId)).status, 'done');
+  assert.deepEqual(calls, ['verify:check', 'integration']);
+
+  plan.status = 'running';
+  plan.backgroundDeadlineAt = Date.now() - 1;
+  plan.tasks[1].status = 'pending';
+  store.saveOrchestration(plan);
+  const expired = await service.resume(convId);
+  assert.equal(expired.stopReason, 'time-limit');
+  assert.equal(expired.status, 'paused');
+  assert.deepEqual(calls, ['verify:check', 'integration']);
 });

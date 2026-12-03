@@ -9,10 +9,78 @@ const path = require('node:path');
 function enabled(config) { return config.backend === 'ollama'; }
 function base(config) { return 'http://' + config.host + ':' + config.port; }
 
-async function tags(config) {
+async function modelList(config) {
   const response = await httpJson('GET', base(config) + '/api/tags', { timeoutMs: 4000 });
   if (response.status !== 200 || !Array.isArray(response.data?.models)) throw new Error('Ollama недоступна');
-  return response.data.models.map((item) => item.name || item.model).filter((name) => typeof name === 'string');
+  return response.data.models.flatMap((item) => {
+    const name = item?.name || item?.model;
+    return typeof name === 'string' ? [{ name, bytes: Number.isSafeInteger(item.size) && item.size > 0 ? item.size : null,
+      quantization: typeof item.details?.quantization_level === 'string' ? item.details.quantization_level : null }] : [];
+  });
+}
+
+async function tags(config) { return (await modelList(config)).map(({ name }) => name); }
+
+const capabilityCache = new Map();
+const capabilityKeys = ['tools', 'thinking', 'vision'];
+const capabilityId = (config, model) => base(config) + '/' + model;
+
+function capabilities(config, model = config.modelId) {
+  if (!model) return Promise.resolve(null);
+  const key = capabilityId(config, model);
+  const cached = capabilityCache.get(key);
+  if (cached?.expires > Date.now()) return cached.value;
+  const entry = { expires: Date.now() + 30000 };
+  entry.value = httpJson('POST', base(config) + '/api/show', { body: { model }, timeoutMs: 3500 })
+    .then(({ status, data }) => {
+      if (status !== 200 || !Array.isArray(data?.capabilities)) return null;
+      entry.expires = Date.now() + 300000;
+      const result = Object.fromEntries(capabilityKeys.map((name) => [name, data.capabilities.includes(name)]));
+      const template = typeof data.template === 'string' && data.template.trim();
+      const embedded = data.model_info?.['tokenizer.chat_template'];
+      result.template = {
+        available: Boolean(template),
+        embedded: typeof embedded === 'string' && embedded.length > 0,
+        toolMarkers: Boolean(template && /\.Tools\b|\.ToolCalls\b|\btools\b|tool_call/i.test(template)),
+      };
+      return result;
+    }).catch(() => null);
+  if (capabilityCache.size >= 256) capabilityCache.delete(capabilityCache.keys().next().value);
+  capabilityCache.set(key, entry);
+  return entry.value;
+}
+
+function rejectCapability(config, model, name, previous) {
+  capabilityCache.set(capabilityId(config, model), { expires: Date.now() + 300000, value: Promise.resolve({
+    ...previous, [name]: false,
+  }) });
+}
+
+function invalidateCapabilities(config, model) { capabilityCache.delete(capabilityId(config, model)); }
+
+async function describeModels(config) {
+  const models = await modelList(config);
+  for (let index = 0; index < models.length; index += 6) {
+    await Promise.all(models.slice(index, index + 6).map(async (model) => {
+      model.capabilities = await capabilities(config, model.name);
+    }));
+  }
+  return models;
+}
+
+function libraryModel(input) {
+  if (typeof input !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}(?::[A-Za-z0-9][A-Za-z0-9._-]{0,100})?$/.test(input.trim())) {
+    throw new Error('Укажите имя и тег из Ollama Library, например qwen2.5:3b');
+  }
+  return input.trim();
+}
+
+async function removeModel(config, model) {
+  const response = await fetch(base(config) + '/api/delete', {
+    method: 'DELETE', redirect: 'error', signal: AbortSignal.timeout(15000),
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model }),
+  });
+  if (!response.ok) throw new Error('Ollama не удалила модель: HTTP ' + response.status);
 }
 
 function huggingFaceModel(value) {
@@ -32,8 +100,11 @@ function huggingFaceModel(value) {
   throw new Error('Поддерживаются ссылка на репозиторий или GGUF-файл в корне ветки main');
 }
 
-async function pullHuggingFace(config, link, { signal, onProgress = () => {} } = {}) {
-  const model = huggingFaceModel(link);
+async function pullHuggingFace(config, link, options) {
+  return pull(config, huggingFaceModel(link), options);
+}
+
+async function pull(config, model, { signal, onProgress = () => {} } = {}) {
   const response = await fetch(base(config) + '/api/pull', {
     method: 'POST', redirect: 'error', signal, headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model, stream: true }),
@@ -61,7 +132,52 @@ async function pullHuggingFace(config, link, { signal, onProgress = () => {} } =
   }
   line(pending + decoder.decode());
   if (!response.ok || !success) throw new Error('Ollama не завершила загрузку (HTTP ' + response.status + ')');
+  invalidateCapabilities(config, model);
   return model;
+}
+
+function canUpdateNative(config) {
+  return process.platform === 'win32' && enabled(config) && !config.container && !config.dockerExecutable &&
+    !config.dockerContext && ['localhost', '127.0.0.1'].includes(config.host) && !!process.env.LOCALAPPDATA;
+}
+
+function canUpdateDocker(config) {
+  return process.platform === 'win32' && enabled(config) && config.dockerContext === 'desktop-linux' &&
+    ['localhost', '127.0.0.1'].includes(config.host) && !!process.env.ProgramFiles &&
+    /^lokalai-ollama$/.test(config.container || '');
+}
+
+async function updateDocker(config) {
+  if (!canUpdateDocker(config)) throw new Error('Управляемый Docker Desktop недоступен для обновления');
+  const executable = path.join(process.env.ProgramW6432 || process.env.ProgramFiles, 'Docker', 'Docker', 'resources', 'bin', 'docker.exe');
+  const image = 'ollama/ollama:latest';
+  const updater = require('./ollama-docker-update');
+  const exec = (command, timeout) => run(executable, ['--host', 'npipe:////./pipe/dockerDesktopLinuxEngine', ...command],
+    { timeout, maxBuffer: 1024 * 1024, windowsHide: true });
+  const result = await updater.replace({
+    name: config.container, port: config.port,
+    models: () => tags(config),
+    ready: (models) => updater.waitReady(models, () => tags(config)),
+    pull: async () => {
+      await exec(['pull', image], 15 * 60 * 1000);
+      return (await exec(['image', 'inspect', '--format', '{{.Id}}', image], 15000)).stdout.trim();
+    },
+  });
+  capabilityCache.clear();
+  return result;
+}
+
+async function updateNative(config) {
+  if (!canUpdateNative(config)) throw new Error('Нативная Ollama недоступна для обновления');
+  const executable = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'winget.exe');
+  const args = ['upgrade', '--id', 'Ollama.Ollama', '--exact', '--source', 'winget', '--accept-source-agreements', '--accept-package-agreements'];
+  try { await run(executable, args, { timeout: 15 * 60 * 1000, windowsHide: true, maxBuffer: 1024 * 1024 }); }
+  catch (error) {
+    if (typeof error.code === 'number' && error.code >>> 0 === 0x8a15002b) return;
+    throw new Error(error.code === 'ENOENT' ? 'Установите «Установщик приложений» Microsoft (WinGet)' :
+      'WinGet не завершил обновление Ollama. Проверьте согласие Windows и работу WinGet.');
+  }
+  capabilityCache.clear();
 }
 
 async function docker(config, action) {
@@ -81,4 +197,4 @@ async function docker(config, action) {
   await run(executable, [...options, action, name], { env, windowsHide: true, timeout: 45000, maxBuffer: 65536 });
 }
 
-module.exports = { enabled, tags, docker, huggingFaceModel, pullHuggingFace };
+module.exports = { enabled, tags, modelList, describeModels, canUpdateNative, canUpdateDocker, updateNative, updateDocker, capabilities, rejectCapability, invalidateCapabilities, docker, huggingFaceModel, libraryModel, pull, pullHuggingFace, removeModel };

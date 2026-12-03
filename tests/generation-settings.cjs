@@ -50,6 +50,7 @@ test('both llama-server API paths send actual sampling, cache and thinking field
     const options = gen.sampling({ ...gen.defaults, output: 12000, reserve: 12000, temperature: 0.35,
       topP: .88, topK: 25, minP: .12, repeatPenalty: 1.15, frequencyPenalty: .3, presencePenalty: -.1,
       seed: 42, cache: false, thinking: 'on' });
+    options.reasoningBudgetTokens = 384;
     const messages = [{ role: 'user', content: 'test' }];
     assert.equal((await llm.chatStream(messages, options)).finishReason, 'length');
     assert.equal((await llm.chatComplete(messages, options)).finishReason, 'length');
@@ -57,7 +58,7 @@ test('both llama-server API paths send actual sampling, cache and thinking field
       assert.deepEqual({ ...body, model: undefined, messages: undefined, stream: undefined, stream_options: undefined }, {
         model: undefined, messages: undefined, stream: undefined, stream_options: undefined,
         temperature: .35, max_tokens: 12000, top_p: .88, top_k: 25, min_p: .12, repeat_penalty: 1.15,
-        frequency_penalty: .3, presence_penalty: -.1, seed: 42, cache_prompt: false, chat_template_kwargs: { enable_thinking: true },
+        frequency_penalty: .3, presence_penalty: -.1, seed: 42, cache_prompt: false, reasoning_budget_tokens: 384, chat_template_kwargs: { enable_thinking: true },
       });
     }
   } finally {
@@ -104,4 +105,23 @@ test('broken or truncated arguments are regenerated and no partial tool batch ex
   assert.equal(toolCount, 1);
   assert.equal(gen.repeated('repeat fragment '.repeat(7)), true);
   assert.equal(gen.repeated('normal text'), false);
+});
+
+test('пустой content с reasoning не завершает агентную задачу успешно', async () => {
+  const { createAgent } = require('../core/agent');
+  const { resolve } = require('../core/generation');
+  let calls = 0;
+  const agent = createAgent({
+    tools: { openai: () => [], call: async () => { throw new Error('Вызов инструмента не ожидался'); } },
+    generation: { ...resolve({}, 'normal', 16384), retries: 1 },
+    llm: { async chatComplete() {
+      calls++;
+      return { content: ' ', reasoning: 'Только рассуждение', finishReason: 'stop' };
+    } },
+  });
+  const result = await agent.run({ prompt: 'Сделай проверяемый отчёт' });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'llm-error');
+  assert.match(result.error, /пустой ответ/);
+  assert.equal(calls, 2);
 });

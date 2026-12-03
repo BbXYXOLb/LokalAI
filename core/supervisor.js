@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const config = require('./config');
 const engine = require('./engine');
+const { gate } = require('../telegram/gate');
 
 const ROOT = config.ROOT;
 const MAX_BACKOFF_RESTARTS = 10;
@@ -77,6 +78,16 @@ async function desiredOff() {
 
 // Один цикл проверки: привести реальное состояние к желаемому.
 async function tick() {
+  // Desktop jobs, LAN and Telegram use this same cross-process lock.
+  if (readState().desired !== 'on') return reconcileEngine();
+  try {
+    return await gate(reconcileEngine, { wait: 0 });
+  } catch (error) {
+    if (!/database (?:is )?(?:locked|busy)/i.test(error.message)) throw error;
+  }
+}
+
+async function reconcileEngine() {
   const st = readState();
   if (st.starting) return; // предыдущий цикл ещё запускает/останавливает
   let es;

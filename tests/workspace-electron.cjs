@@ -49,7 +49,13 @@ async function main() {
     const toolCalls = !call.messages.some((message) => message.role === 'tool');
     const remote = call.messages.some((message) => message.content === 'Продолжи общий диалог');
     const terminal = call.messages.some((message) => message.content === 'Проверь автозапуск терминала');
-    if (terminal && toolCalls) {
+    const search = call.messages.some((message) => message.content === 'Проверь поиск исходников');
+    if (search && toolCalls) {
+      const cmd = process.platform === 'win32' ? 'findstr /c:needle workspace-fixture.txt' : 'grep -F needle workspace-fixture.txt';
+      frame({ tool_calls: [{ index: 0, id: 'terminal-search', function: {
+        name: 'terminal.run', arguments: JSON.stringify({ cmd }),
+      } }] });
+    } else if (terminal && toolCalls) {
       frame({ tool_calls: [{ index: 0, id: 'terminal1', function: {
         name: 'terminal.run', arguments: JSON.stringify({ cmd: 'echo terminal-auto-approved', cwd: copy }),
       } }] });
@@ -93,6 +99,7 @@ async function main() {
       return false;
     }));
     await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await page.locator('#settings-categories').getByRole('button', { name: 'Инструменты и интеграции', exact: true }).click();
     const remoteMode = page.getByLabel('Режим подключения', { exact: true });
     assert.equal(await remoteMode.inputValue(), 'off');
     await remoteMode.selectOption('client');
@@ -171,7 +178,7 @@ async function main() {
     await destructivePolicy.selectOption('allow');
     await page.waitForFunction(() => document.querySelector('[data-tool-policy="fs.delete"]').dataset.saved === 'allow');
     await automatic.click();
-    await page.getByText('Включён. Все разрешённые инструменты выполняются автоматически.').waitFor();
+    await page.getByText('Включён. Разрешённые инструменты выполняются автоматически с учётом правил рабочей директории.').waitFor();
     await closeApplication();
     electron = await launch();
     page = await electron.firstWindow();
@@ -237,15 +244,16 @@ async function main() {
     assert.ok(deniedReply.workspace.journal.some((entry) => entry.name === 'fs.list' && entry.state === 'denied'));
     await page.getByRole('button', { name: 'Инструменты', exact: true }).click();
     const restoredAutomatic = page.getByRole('button', { name: 'Полностью автоматический режим' });
-    await page.getByText('Включён. Все разрешённые инструменты выполняются автоматически.').waitFor();
+    await page.getByText('Включён. Разрешённые инструменты выполняются автоматически с учётом правил рабочей директории.').waitFor();
     await restoredAutomatic.click();
     await page.getByText('Выключен. При включении', { exact: false }).waitFor();
     assert.equal((await page.evaluate(() => window.api.invoke('workspace:automation'))).enabled, false);
     assert.equal(await page.getByRole('combobox', { name: 'Разрешение · terminal.run' }).inputValue(), 'confirm');
     const projectRoot = path.join(copy, 'Проект с пробелами');
     await fs.mkdir(projectRoot);
-    await fs.writeFile(path.join(projectRoot, 'workspace-fixture.txt'), 'тест');
+    await fs.writeFile(path.join(projectRoot, 'workspace-fixture.txt'), 'needle in project\n');
     await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await page.locator('#settings-categories').getByRole('button', { name: 'Проекты и разрешения', exact: true }).click();
     await page.getByRole('button', { name: 'Рабочие директории', exact: true }).click();
     await page.getByLabel('Абсолютный путь').fill(projectRoot);
     await page.getByRole('button', { name: 'Добавить', exact: true }).click();
@@ -253,6 +261,11 @@ async function main() {
     await card.getByRole('heading', { name: 'Проект с пробелами' }).waitFor();
     assert.equal(await card.getByLabel('Чтение файлов').isChecked(), true);
     assert.equal(await card.getByLabel('Редактирование').isChecked(), false);
+    await card.getByLabel('Терминал', { exact: true }).check();
+    await card.getByRole('button', { name: 'Сохранить права' }).click();
+    await page.waitForFunction(async () => (await window.api.invoke('project:permissions')).projects[0]?.permissions.terminal === true);
+    await card.getByRole('button', { name: 'Разрешить безопасные команды для этого проекта' }).click();
+    await card.getByRole('button', { name: 'Отозвать доверие безопасным командам' }).waitFor();
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
     const projectSelect = page.getByLabel('Рабочая директория чата');
     await projectSelect.selectOption({ label: 'Проект с пробелами' });
@@ -268,6 +281,12 @@ async function main() {
       messages: [{ role: 'user', content: '@deepseek Данные из этого проекта' }],
     }));
     assert.equal(externalReply.code, 'ACCESS_DENIED');
+    const trustedSearch = await page.evaluate(() => window.api.invoke('chat:send', {
+      messages: [{ role: 'user', content: 'Проверь поиск исходников' }],
+    }));
+    assert.equal(trustedSearch.ok, true);
+    assert.match(requests.at(-1).messages.at(-1).content, /needle in project/);
+    assert.ok(!trustedSearch.workspace.journal.some((entry) => entry.state === 'approval'));
     console.log('WORKSPACE-ELECTRON PASS');
   } finally {
     await closeApplication();

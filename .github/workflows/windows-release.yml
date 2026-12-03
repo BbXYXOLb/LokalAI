@@ -1,5 +1,7 @@
 name: Windows installer
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
@@ -19,29 +21,117 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
       - run: npm ci
-      - name: Check Ollama integration
-        run: node --test tests/ollama-backend.cjs
+      - name: Run regression suites
+        shell: pwsh
+        run: |
+          npm test 2>&1 | Tee-Object -FilePath windows-tests.log
+          $status = $LASTEXITCODE
+          if ($status -ne 0) {
+            Select-String -Path windows-tests.log -Pattern 'FAIL:|AssertionError|^ERROR:|^✖' -Context 0,10 | Select-Object -First 12 | ForEach-Object {
+              $text = (@($_.Line) + $_.Context.PostContext) -join "`n"
+              Write-Output ("::error::" + $text.Replace('%','%25').Replace("`n",'%0A'))
+            }
+            exit $status
+          }
+      - name: Check workspace, orchestration, IPC and runtime integrations
+        shell: pwsh
+        run: |
+          node --test tests/workspace-main.cjs tests/workspace-permissions.cjs tests/orchestrator-diagnostics.cjs tests/generation-loop.cjs tests/generation-settings.cjs tests/provider-delegation.cjs tests/remote-control.cjs tests/ollama-backend.cjs 2>&1 | Tee-Object -FilePath windows-integration.log
+          $status = $LASTEXITCODE
+          if ($status -ne 0) {
+            Select-String -Path windows-integration.log -Pattern 'AssertionError|^✖|^not ok|^Error:' -Context 0,10 | Select-Object -First 12 | ForEach-Object {
+              $text = (@($_.Line) + $_.Context.PostContext) -join "`n"
+              Write-Output ("::error::" + $text.Replace('%','%25').Replace("`n",'%0A'))
+            }
+            exit $status
+          }
+      - name: Update the actual Electron application from LokalAI 0.3.0
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'lokalai-v030.zip'
+          git archive --format=zip --output=$archive d04d1cb8e85b8f22a9c9a7564501062d4b34bcc8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LOKALAI_UPDATE_FROM = Join-Path $env:RUNNER_TEMP 'lokalai-v030'
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:LOKALAI_UPDATE_FROM
+          node tests/app-update-electron.cjs
+      - name: Install with bundled Node and a clean PATH
+        shell: powershell
+        run: |
+          try {
+            ./tests/installer-runtime.ps1
+          } catch {
+            $text = ($_ | Out-String).Trim().Replace('%','%25').Replace("`r",'').Replace("`n",'%0A')
+            Write-Output "::error::$text"
+            throw
+          }
+      - name: Check optional cancellation and offline resume
+        shell: powershell
+        run: ./tests/installer-optional.ps1
+      - name: Verify the setup privilege guard
+        shell: powershell
+        run: ./tests/installer-privileges.ps1
+      - name: Check first-run Docker initialization and setup resume
+        shell: powershell
+        run: ./tests/installer-docker.ps1
       - name: Validate installer syntax
         shell: powershell
         run: |
-          foreach ($path in @('installer/Install.ps1', 'installer/Build-Release.ps1')) {
+          foreach ($path in @('installer/Install.ps1', 'installer/Runtime.ps1', 'installer/Setup-Privileges.ps1', 'installer/Docker-Setup.ps1', 'installer/Build-Release.ps1', 'launcher/Check-Update.ps1', 'launcher/Install-Documents.ps1')) {
             $tokens = $null
             $errors = $null
             [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path, [ref]$tokens, [ref]$errors) | Out-Null
             if ($errors) { throw ($errors | Out-String) }
           }
-      - name: Build installer and checksums
-        shell: powershell
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Verify Windows attachment paths and Playwright uploads
+        shell: pwsh
         run: |
-          choco install nsis --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
-          ./installer/Build-Release.ps1
+          node --test tests/browser-attachment-paths.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx playwright install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:browser-attachments
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
+      - name: Install NSIS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nsis
+      - name: Build installer and checksums
+        shell: pwsh
+        run: ./installer/Build-Release.ps1
+      - name: Build in-app update asset
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ "$RELEASE_TAG" == v* ]]; then
+            test "$RELEASE_TAG" = "v$(node -p "require('./package.json').version")"
+          fi
+          node core/update-package.js . release/LokalAI-Update-win-x64.json.gz
+      - name: Verify the installer archives
+        run: |
+          cd release
+          sha256sum LokalAI-Update-win-x64.json.gz >> SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          unzip -tq LokalAI-Setup-win-x64.zip
+          fixture=$(mktemp -d)
+          unzip -q LokalAI-Setup-win-x64.zip -d "$fixture"
+          node ../tests/packaged-telegram.cjs "$fixture"
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: LokalAI-Setup-win-x64
@@ -51,7 +141,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     concurrency:
       group: windows-release-${{ inputs.tag || github.ref_name }}
-    needs: build
+    needs: package
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -60,14 +150,14 @@ jobs:
         with:
           name: LokalAI-Setup-win-x64
           path: release
-      - name: Publish Windows preview
+      - name: Publish validated Windows release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]
-          files=(release/LokalAI-Setup-win-x64.exe release/LokalAI-Setup-win-x64.zip release/SHA256SUMS.txt)
+          files=(release/LokalAI-Setup-win-x64.exe release/LokalAI-Setup-win-x64.zip release/SHA256SUMS.txt release/LokalAI-Update-win-x64.json.gz)
           if existing=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); then
             for file in "${files[@]}"; do
               if ! grep -Fxq -- "${file##*/}" <<<"$existing"; then
@@ -75,7 +165,9 @@ jobs:
               fi
             done
           else
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --generate-notes "${files[@]}"
+            flags=()
+            if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${flags[@]}" "${files[@]}"
           fi
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > published-assets.txt
           for file in "${files[@]}"; do grep -Fxq -- "${file##*/}" published-assets.txt; done

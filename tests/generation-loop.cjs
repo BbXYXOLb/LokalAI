@@ -118,3 +118,41 @@ test('EOF after tool deltas without a terminal frame discards even valid-looking
     server.closeAllConnections();
   }
 });
+
+test('streaming timeout for reasoning without actions aborts a live socket without cancelling the caller', async (t) => {
+  const { createServer } = require('node:http');
+  const { once } = require('node:events');
+  const { chatStream } = require('../core/llm');
+  let closed;
+  const server = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    let count = 0;
+    const timer = setInterval(() => {
+      res.write('data: ' + JSON.stringify({ choices: [{ delta: { reasoning_content: 'уникальный фрагмент ' + count++ } }] }) + '\n\n');
+    }, 3);
+    closed = once(res, 'close');
+    res.on('close', () => clearInterval(timer));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const engine = getConfig().engine;
+  const previous = { ...engine };
+  Object.assign(engine, { host: '127.0.0.1', port: server.address().port });
+  const controller = new AbortController();
+  try {
+    const result = await chatStream([{ role: 'user', content: 'Сделай шаг' }], {
+      signal: controller.signal, reasoningIdleMs: 35, detectRepetition: false,
+    });
+    assert.equal(result.finishReason, 'reasoning-limit');
+    assert.equal(result.toolCalls, null);
+    assert.equal(result.reasoning, '');
+    assert.equal(controller.signal.aborted, false);
+    await closed;
+    await assert.rejects(chatStream([{ role: 'user', content: 'Проверь IPC' }], {
+      signal: controller.signal, timeoutMs: 2000, onReasoningDelta() { throw new Error('Renderer callback failed'); },
+    }), /Renderer callback failed/);
+    await closed;
+  } finally { Object.assign(engine, previous); }
+});

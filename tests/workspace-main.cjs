@@ -54,10 +54,11 @@ test('локальные действия требуют подтвержден�
     get: () => ({ description: 'Запись файла' }),
     call: async () => { calls++; return { ok: true, result: { token: 'result-token' } }; },
   };
+  const owner = { isDestroyed: () => false, isVisible: () => true };
   const workspace = createWorkspace({
     getRegistry: () => registry,
     emit: (channel, data) => journal.push([channel, data]),
-    getWindow: () => ({ isDestroyed: () => false, isVisible: () => true }),
+    getWindow: () => owner,
     dialog: { async showMessageBox(window, options) { modal = options; return { response: answer }; } },
   });
   const turn = workspace.turn(1);

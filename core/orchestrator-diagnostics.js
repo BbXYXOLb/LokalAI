@@ -1,0 +1,52 @@
+'use strict';
+
+const { randomUUID } = require('node:crypto');
+
+const messages = {
+  'ipc': 'Не удалось обменяться данными с приложением. Повторите отправку.',
+  'submission': 'Не удалось подготовить запуск проекта.',
+  'workspace': 'Рабочая директория этого чата недоступна. Проверьте привязку и разрешения в разделе «Проекты».',
+  'database': 'Не удалось прочитать или сохранить состояние проекта. Проверьте доступ к базе SQLite.',
+  'external-planner': 'Внешний планировщик недоступен. Проверьте подключение и разрешение передачи данных проекта.',
+  'local-planner': 'Локальная модель не смогла построить план. Проверьте подключение к движку.',
+  'plan-validation': 'План модели не прошёл проверку. Проверьте JSON, зависимости и критерии завершения.',
+  'stage-start': 'Не удалось получить доступ к файлам, нужным для начала этапа.',
+  'stage-execution': 'Работа над этапом остановлена. Проверьте доступ к инструментам и состояние проекта.',
+  'stage-verification': 'Результат этапа не прошёл обязательную проверку.',
+  'started': 'Выполнение проекта было прервано. Проверьте этапы и контрольные точки.',
+  'recovery': 'Не удалось восстановить или изменить сохранённый план.',
+};
+const codes = new Set(['EACCES', 'EPERM', 'ENOENT', 'ACCESS_DENIED', 'ENOSPC', 'ERR_SQLITE_ERROR',
+  'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET']);
+
+function report(error, phase, { convId, taskId } = {}) {
+  const err = error instanceof Error ? error : new Error('Rejected operation');
+  const code = codes.has(err.code) ? err.code : null;
+  if (code?.includes('SQLITE') || code === 'ENOSPC') phase = 'database';
+  const http = Number(err.httpStatus ?? (/\bHTTP\s+(\d{3})\b/i.exec(err.message)?.[1]));
+  const httpStatus = Number.isInteger(http) && http >= 400 && http <= 599 ? http : null;
+  // Never export arbitrary server bodies, SQL, prompts, absolute paths or exception messages.
+  // Keep source locations from trusted application directories, Node and the test runner.
+  const stack = String(err.stack || '').split('\n').slice(1).flatMap((line) => {
+    const frame = /(?:^|[\s(/\\])((?:core|main|renderer|tests)[/\\][\w./\\-]+\.(?:[cm]?js)|node:internal\/[\w/.-]+):(\d+):(\d+)\)?$/.exec(line);
+    return frame ? ['    at ' + frame[1].replace(/\\/g, '/') + ':' + frame[2] + ':' + frame[3]] : [];
+  }).slice(0, 24).join('\n');
+  if (!Object.hasOwn(messages, phase)) phase = 'submission';
+  const reason = ['length', 'repetition', 'aborted', 'llm-error', 'generation-loop', 'max-steps', 'output-limit',
+    'workspace-permission', 'approval-required', 'same-action-repeated', 'action-cycle'].includes(err.stopReason) ? err.stopReason : null;
+  const planField = phase === 'plan-validation' && /^(?:JSON|tasks(?:\[\d{1,2}\])?(?:\.(?:files|artifacts|criteria)\[\d{1,2}\](?:\.path)?)?)$/.test(err.field)
+    ? err.field : null;
+  const id = randomUUID();
+  const names = new Set(['Error', 'SyntaxError', 'TypeError', 'RangeError', 'AbortError']);
+  const exception = names.has(err.name) ? err.name : 'Error';
+  const approval = code?.startsWith('APPROVAL_') || code === 'TERMINAL_SCOPE';
+  const message = approval ? 'Для продолжения проверьте разрешения проекта и повторите этап или проверку.' :
+    code === 'PROJECT_BUDGET' ? 'Исчерпан общий бюджет токенов проекта.' : messages[phase];
+  return { id, component: phase === 'ipc' ? 'Electron IPC' : phase === 'workspace' ? 'Workspace Manager' :
+    phase === 'database' ? 'SQLite' : 'Task Orchestrator', phase,
+    taskId: typeof taskId === 'string' && /^[a-f0-9-]{36}$/i.test(taskId) ? taskId : id,
+    convId: Number.isSafeInteger(convId) ? convId : null, exception, code, httpStatus, reason, planField, at: Date.now(), stack,
+    message: message + (planField ? ' Поле: ' + planField + '.' : '') + (httpStatus ? ' HTTP ' + httpStatus + '.' : '') };
+}
+
+module.exports = { report };

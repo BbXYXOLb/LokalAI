@@ -8,12 +8,15 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) ('lokalai-release-' + [guid]::NewG
 New-Item -ItemType Directory -Path $stage | Out-Null
 try {
     foreach ($entry in @('core','config','main','renderer','telegram','launcher','package.json','package-lock.json','README.md',
-        'INSTALL_WINDOWS_RU.md','DOCUMENTS_RU.md','REMOTE_CONTROL_RU.md','MODEL_NETWORK_RU.md','WORKSPACE_RU.md','GENERATION_RU.md','WORKSPACE_PERMISSIONS_RU.md')) {
+        'INSTALL_WINDOWS_RU.md','DOCUMENTS_RU.md','REMOTE_CONTROL_RU.md','MODEL_NETWORK_RU.md','WORKSPACE_RU.md','GENERATION_RU.md','WORKSPACE_PERMISSIONS_RU.md','ORCHESTRATION_RU.md','STABILITY_0.3.0_RU.md','CHANGELOG.md','RELEASE_REPORT.md','UPDATE_AND_RECOVERY_RU.md','ANDROID_DEVELOPMENT_RU.md','SETTINGS_VOICE_RU.md')) {
         Copy-Item (Join-Path $source $entry) -Destination $stage -Recurse
     }
+    $smoke = Join-Path $stage 'tests'
+    New-Item -ItemType Directory -Path $smoke | Out-Null
+    Copy-Item (Join-Path $source 'tests/orchestrator-live.cjs') $smoke
     $setup = Join-Path $stage 'installer'
     New-Item -ItemType Directory -Path $setup | Out-Null
-    Copy-Item (Join-Path $PSScriptRoot 'Install.ps1'), (Join-Path $PSScriptRoot 'Setup.cmd') $setup
+    Copy-Item (Join-Path $PSScriptRoot 'Install.ps1'), (Join-Path $PSScriptRoot 'Setup.cmd'), (Join-Path $PSScriptRoot 'Runtime.ps1'), (Join-Path $PSScriptRoot 'Setup-Privileges.ps1'), (Join-Path $PSScriptRoot 'Docker-Setup.ps1'), (Join-Path $PSScriptRoot 'update-worker.js') $setup
     $nsis = Get-Command makensis -ErrorAction SilentlyContinue
     if ($nsis) { $compiler = $nsis.Source }
     else { $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe' }

@@ -5,6 +5,8 @@
 const config = require('../config');
 const registryMod = require('./registry');
 const fsTools = require('./fs');
+const { createAndroidTools } = require('./android');
+const { createSystemTools } = require('./system');
 const terminalTools = require('./terminal');
 const browserTools = require('./browser');
 const mcp = require('./mcp');
@@ -27,7 +29,8 @@ function buildTools(cfg, opts = {}) {
   const registry = registryMod.createRegistry();
 
   const browser = opts.scope ? { tools: [] } : browserTools.createBrowserTools({
-    profileDir, protect, hasProjects: opts.hasProjects, createAdapter: opts.createBrowserAdapter, getSession: opts.getBrowserSession,
+    profileDir, protect, sandboxRoot, allowedReadPaths: (safety.allowedReadPaths || []).map(config.resolvePath),
+    approveUpload: opts.approveUpload, hasProjects: opts.hasProjects, createAdapter: opts.createBrowserAdapter, getSession: opts.getBrowserSession,
   });
 
   const fsList = fsTools.createFsTools({
@@ -41,7 +44,7 @@ function buildTools(cfg, opts = {}) {
     check, protect, sandboxRoot, allowedReadPaths: safety.allowedReadPaths, allowedWritePaths: safety.allowedWritePaths,
   });
   const termList = terminalTools.createTerminalTools({
-    check, protect, sandboxRoot,
+    check, protect, sandboxRoot, scope: opts.scope,
     timeoutMs: 60000,
     maxOutputChars: limits.maxToolResultChars || 20000,
     blockedPatterns: safety.blockedCommandPatterns || [],
@@ -49,10 +52,8 @@ function buildTools(cfg, opts = {}) {
 
   const projList = projectTools.createProjectTools({
     check, protect, projectsDir,
-    runTerminal: (cmd, cwd) => {
-      const tool = registry.get('terminal.run');
-      return tool.run({ cmd, cwd });
-    },
+    runTerminal: (cmd, cwd, context) => registry.get('terminal.run').run({ cmd, cwd }, context),
+    safeTerminal: (cmd, cwd) => registry.get('terminal.run').safeCommand({ cmd, cwd }),
   });
 
   const browserList = browser.tools.map((t) => Object.assign({}, t));
@@ -67,7 +68,7 @@ function buildTools(cfg, opts = {}) {
     });
   }
 
-  for (const t of fsList.concat(termList, projList, browserList, webList, documents)) registry.register(opts.scope ? { ...t, parallel: false } : t);
+  for (const t of fsList.concat(createSystemTools(), createAndroidTools({ scope: opts.scope, root: config.resolvePath('data/android') }), termList, projList, browserList, webList, documents)) registry.register(opts.scope ? { ...t, parallel: false } : t);
   if (browser.close) {
     // Браузер (playwright) закрывается вместе с реестром инструментов.
     const origClose = registry.close.bind(registry);
