@@ -99,6 +99,7 @@ async function main() {
     await page.locator('#file-input').setInputFiles({ name: 'образец.png', mimeType: 'image/png', buffer: pixel });
     await page.getByRole('button', { name: 'Убрать образец.png' }).waitFor();
     await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await page.getByRole('button', { name: 'Параметры генерации', exact: true }).click();
     await page.getByRole('button', { name: 'Контекст и генерация', exact: true }).click();
     await page.getByText('Измеренный слот: 131072', { exact: false }).waitFor();
     await page.locator('#generation-fields [name="output"]').fill('6000');

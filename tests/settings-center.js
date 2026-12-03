@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
-const { migrate, windowSettings } = require('../core/settings-center');
+const { migrate, windowSettings, catalog } = require('../core/settings-center');
 
 test('migration handles a BOM, preserves prior data and creates a single backup', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-настройки-'));
@@ -27,4 +27,12 @@ test('settings search handles Russian case and multiple terms', () => {
   const { matches } = sandbox.window.SettingsCenter;
   assert.equal(matches('Отчёт CPU и бюджет ТОКЕНОВ', 'отчет токенов'), true);
   assert.equal(matches('Отчёт CPU и бюджет ТОКЕНОВ', 'gpu токенов'), false);
+});
+
+test('catalog lists canonical generation fields without exposing effective secrets', () => {
+  const values = catalog();
+  assert.ok(values.some((entry) => entry.key === 'generation.topK' && entry.default === 40));
+  assert.ok(values.some((entry) => entry.key === 'intent.mode' && entry.scopes.includes('project')));
+  assert.ok(values.some((entry) => entry.key === 'voice.microphone' && entry.sensitive));
+  assert.ok(values.every((entry) => !entry.key.toLowerCase().includes('apikey')));
 });

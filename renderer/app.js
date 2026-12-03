@@ -88,6 +88,7 @@ function showAttachmentList() {
 }
 
 function displayHistory(data) {
+  voiceTurn = false;
   const history = data.messages || data.history || [];
   conversation = data.current ?? data.convId;
   remote = !!data.remote;
@@ -117,6 +118,7 @@ function displayHistory(data) {
   status(remote && remoteReadOnly ? 'Режим просмотра' : '');
   renderConversations();
   run(refreshProjectPermissions);
+  run(restoreIntent);
 }
 
 function renderConversations() {
@@ -294,11 +296,175 @@ $('#window-settings-reset').onclick = () => run(async () => {
   }
 });
 
-async function send(continuation = false, retry) {
-  if (activeTurn || switching || readingFiles || (remote && remoteReadOnly)) return;
+let intentMode = 'direct';
+let intentDraft = null;
+let compilingIntent = false;
+let voiceTurn = false;
+
+function describeSpec(spec) {
+  const fields = [
+    ['Исходная команда', spec.original], ['Цель', spec.goal], ['Требования', spec.requirements],
+    ['Ограничения проекта', spec.context.constraints], ['Рабочий проект', spec.context.project],
+    ['Допущения', spec.assumptions], ['Артефакты', spec.artifacts], ['Критерии', spec.criteria],
+    ['Этапы', spec.stages.map((stage, index) => (index + 1) + '. ' + stage.title +
+      (stage.after.length ? ' (после ' + stage.after.join(', ') + ')' : ''))],
+    ['Проверка', spec.verification], ['Условия остановки', spec.stopConditions], ['Отчёт', spec.report],
+  ];
+  return fields.filter(([, value]) => value?.length).map(([label, value]) => label + '\n' +
+    (Array.isArray(value) ? value.join('\n') : value)).join('\n\n');
+}
+
+function showIntent(draft) {
+  intentDraft = draft;
+  $('#intent-card').hidden = !draft;
+  $('#intent-card').open = !!draft;
+  $('#intent-question').textContent = draft?.spec.question || '';
+  $('#intent-spec').value = draft ? describeSpec(draft.spec) : '';
+  $('#intent-context').textContent = draft ? JSON.stringify(draft.spec.context, null, 2) : '';
+  $('#intent-accept').hidden = !!draft?.spec.question;
+}
+
+async function restoreIntent() {
+  const chatId = conversation;
+  showIntent(null);
+  intentMode = 'direct';
+  if (!chatId || remote) return;
+  const result = await invoke('intent:compile', { action: 'restore' });
+  if (chatId !== conversation || !result.ok) return;
+  intentMode = result.mode || 'direct';
+  if (intentMode !== 'direct') showIntent(result.draft || null);
+}
+
+async function compileIntent(command) {
+  const chatId = conversation;
+  const field = $('#input');
+  compilingIntent = true;
+  status('Уточняю намерение…');
+  try {
+    const reply = !!intentDraft;
+    const result = await invoke('intent:compile', { action: reply ? 'reply' : 'compile', command });
+    if (chatId !== conversation || field.value.trim() !== command) return false;
+    if (!result.ok) { notify(result.error || 'Интерпретация недоступна'); return false; }
+    if (!result.draft) return true;
+    showIntent(result.draft);
+    if (result.draft.spec.question) {
+      field.value = '';
+      if (voiceTurn) window.LokalVoice.speak(result.draft.spec.question);
+      return false;
+    }
+    if (result.mode !== 'auto') {
+      field.value = '';
+      if (voiceTurn) window.LokalVoice.speak(result.draft.spec.goal);
+      return false;
+    }
+    return true;
+  } finally {
+    compilingIntent = false;
+    status('');
+  }
+}
+
+async function intentSettings() {
+  const result = await invoke('intent:settings');
+  if (!result?.effective) return;
+  $('#intent-settings').elements.global.value = result.global;
+  $('#intent-settings').elements.project.value = result.project;
+  $('#intent-project-label').hidden = !result.workspaceId;
+  $('#intent-settings-status').textContent = result.project ? 'Источник действующего режима — проект' : 'Источник действующего режима — глобальный';
+}
+$('#intent-settings').onsubmit = (event) => {
+  event.preventDefault();
+  run(async () => {
+    const form = event.target;
+    const result = await invoke('intent:settings', { global: form.elements.global.value, project: form.elements.project.value });
+    if (result.ok) { await restoreIntent(); await intentSettings(); }
+  });
+};
+$('#intent-accept').onclick = () => run(() => send(false, null, true));
+$('#intent-reset').onclick = () => run(async () => {
+  await invoke('intent:compile', { action: 'clear' });
+  showIntent(null);
+});
+
+async function voiceCommand(text, spoken = true) {
+  const action = window.VoiceLanguage.control(text);
+  const target = /^(?:переключись на проект|выбери проект)\s+(.+)$/iu.exec(text)?.[1];
+  const say = (message) => { notify(message); if (spoken) window.LokalVoice.speak(message); };
+  if (target) {
+    if (activeTurn || compilingIntent || remote) return say('Дождитесь окончания задачи.');
+    const requested = window.VoiceLanguage.normalize(target);
+    const matches = (directoryState?.projects || []).filter(({ available, root }) =>
+      available && window.VoiceLanguage.normalize(root.split(/[\\/]/).at(-1)) === requested);
+    if (matches.length !== 1) return say(matches.length ? 'Есть несколько проектов с таким именем. Уточните папку в интерфейсе.' : 'Проект с таким именем не найден.');
+    await refreshProjectPermissions({ action: 'bind', id: matches[0].id });
+    return say(directoryState?.active === matches[0].id ? 'Выбрана рабочая директория ' + target : 'Рабочую директорию переключить не удалось.');
+  }
+  if (action === 'silence') return window.LokalVoice.silence();
+  if (action === 'mute') return window.LokalVoice.stop();
+  if (action === 'new') return switchConversation('conversations:new');
+  if (action === 'correct') { $('#intent-reset').click(); return say('Скажите, что нужно сделать.'); }
+  if (action === 'plan') {
+    if (intentDraft) { $('#intent-card').open = true; show('chat'); return say(intentDraft.spec.goal); }
+    return show('project-plan');
+  }
+  if (action && remote) return say('Управляйте удалённой задачей через её локальное окно.');
+  if (action === 'tasks' || action === 'progress' || action === 'errors' || action === 'continue' || action === 'pause' || action === 'stop') {
+    const view = await invoke('project:progress', { background: action === 'tasks' });
+    const project = view?.current;
+    if (action === 'tasks') {
+      const tasks = view?.background || [];
+      return say(tasks.length ? tasks.slice(0, 3).map((item) => item.title.slice(0, 100)).join('. ') : 'Фоновых проектов нет.');
+    }
+    if (action === 'progress') return say(project?.percent != null ?
+      'Подтверждено ' + project.percent + ' процентов. ' +
+      (project.stages.find(({ activity }) => activity)?.title || 'Завершено этапов: ' + project.completed) :
+      activeTurn ? 'Агент выполняет запрос.' : 'Нет измеримого прогресса.');
+    if (action === 'errors') {
+      const error = project?.errors?.at(-1);
+      return say(error ? typeof error === 'string' ? error : error.error : 'Ошибок проекта не зарегистрировано.');
+    }
+    if (action === 'continue') {
+      if (project?.stages?.length && ['paused', 'blocked'].includes(project.status)) return projectControl('resume');
+      if (resumable) return send(true);
+      return say('Нет задачи, доступной для продолжения.');
+    }
+    if (project?.status === 'running' || project?.status === 'planning') {
+      return projectControl('pause-project');
+    }
+    if (activeTurn || compilingIntent) window.api.send('chat:abort');
+    else say('Нет выполняющейся задачи.');
+    return;
+  }
   const input = $('#input');
-  const draft = input.value.trim();
+  if (input.value.trim()) return say('В черновике уже есть текст. Освободите поле сообщения и повторите команду.');
+  voiceTurn = true;
+  show('chat');
+  input.value = text;
+  input.dispatchEvent(new Event('input'));
+  say('Команда распознана. Проверьте текст и отправьте.');
+}
+
+async function send(continuation = false, retry, approvedIntent = false) {
+  if (compilingIntent || activeTurn || switching || readingFiles || (remote && remoteReadOnly)) return;
+  const input = $('#input');
+  let draft = input.value.trim();
+  let intentKind;
   const files = attachments;
+  if (!continuation && !retry && !files.length && !remote && intentMode !== 'direct' && (draft || approvedIntent) && !/^@[\w-]+(?:\s|$)/.test(draft)) {
+    if (!approvedIntent && window.VoiceLanguage.control(draft)) {
+      input.value = '';
+      return voiceCommand(draft, voiceTurn);
+    }
+    if (!approvedIntent && !await compileIntent(draft)) return;
+    if (intentDraft) {
+      draft = $('#intent-spec').value.trim();
+      if (!draft || draft.length > 12000 || intentDraft.spec.question) return;
+      intentKind = intentDraft.spec.kind;
+      await invoke('intent:compile', { action: 'clear' });
+      $('#intent-card').open = false;
+      intentDraft = null;
+    }
+  }
   if (!retry && (continuation ? !resumable : !draft && !files.length)) return;
   const text = continuation ? '⟳ Продолжить выполнение' : [
     draft,
@@ -329,7 +495,7 @@ async function send(continuation = false, retry) {
   showDiagnostic(null);
   const request = retry?.request || { convId: conversation, draft, files, payload: {
     messages: messages.slice(), profile: $('#generation-chat-profile').value, attachments: previews,
-    requestId: globalThis.crypto.randomUUID(),
+    requestId: globalThis.crypto.randomUUID(), intentKind,
   } };
   failedSubmission = null;
   let result;
@@ -368,6 +534,8 @@ async function send(continuation = false, retry) {
   }
   if (started.message?.content) messages.push({ role: 'assistant', content: started.message.content });
   telemetry.finish(result);
+  if (voiceTurn && result.content && !result.aborted) window.LokalVoice.speak(result.content);
+  voiceTurn = false;
   activeTurn = null;
   scheduleTaskProgress();
   resumable = !!result.resumable;
@@ -824,6 +992,27 @@ async function projectControl(action, payload = {}) {
 let progressTimer;
 let progressLoading = false;
 let progressDirty = false;
+const spokenRuns = new Map();
+function speakProjectProgress(project) {
+  if (!project?.id) return;
+  const previous = spokenRuns.get(project.id);
+  if (spokenRuns.size >= 50 && !previous) spokenRuns.delete(spokenRuns.keys().next().value);
+  spokenRuns.set(project.id, project);
+  if (!previous) return;
+  const speak = (text, notification) => window.LokalVoice.speak(text, { notification });
+  if (project.status !== previous.status) {
+    if (project.status === 'planning') return speak('Задача принята.', 'accepted');
+    if (project.status === 'running') return speak('Начинаю работу.', 'started');
+    if (project.status === 'paused') return speak('Задача приостановлена.', 'paused');
+    if (project.status === 'done') return speak('Задача завершена.', 'done');
+  }
+  const waiting = (item) => item.stages.some(({ status, activity }) => status === 'approval' || activity?.kind === 'approval');
+  if (waiting(project) && !waiting(previous)) return speak('Требуется подтверждение в LokalAI.', 'approval');
+  if (project.errors.length && JSON.stringify(project.errors.at(-1)) !== JSON.stringify(previous.errors.at(-1))) {
+    return speak('В проекте обнаружена ошибка. Подробности в панели прогресса.', 'error');
+  }
+  if (project.completed > previous.completed) speak('Этап проекта завершён.', 'stage');
+}
 const progressClock = setInterval(() => {
   if (!$('#inspect-progress').hidden && !$('#inspector').hidden) window.TaskProgress.tick($('#task-progress-panel'));
 }, 1000);
@@ -865,6 +1054,7 @@ function scheduleTaskProgress() {
         const view = remote ? {} : await invoke('project:progress', { background });
         if (requested !== conversation || remote) return;
         const project = view.current;
+        speakProjectProgress(project);
         const live = activeTurn?.progress;
         const current = live && (!project || ['done', 'cancelled'].includes(project.status))
           ? { ...live, elapsedMs: Date.now() - live.startedAt } : project;
@@ -884,6 +1074,12 @@ function scheduleTaskProgress() {
   }, 250);
 }
 
+subscribe('voice:command', (command) => {
+  if (command === 'stop') window.LokalVoice.stop();
+  if (command === 'manual') void window.LokalVoice.start('manual');
+  if (command === 'toggle') window.LokalVoice.toggle();
+  if (command === 'tasks') show('tasks');
+});
 subscribe('project:changed', () => scheduleTaskProgress());
 subscribe('project:changed', ({ convId }) => { if (convId === conversation) run(refreshProjectPlan); });
 $('#orchestration-settings').onsubmit = (event) => {
@@ -935,10 +1131,12 @@ function projectControls() {
 let projectRequest = 0;
 async function refreshProjectPermissions(input) {
   const request = ++projectRequest;
+  const previous = directoryState?.active;
   const id = conversation;
   const result = await invoke('project:permissions', input);
   if (!result?.projects || id !== conversation || request !== projectRequest) return;
   directoryState = { ...result, ok: true };
+  if (input && previous !== result.active) await restoreIntent();
   const displayName = (dir) => dir.root.split(/[\\/]/).at(-1);
   const select = $('#project-chat-select');
   select.replaceChildren(new Option('Песочница', ''), ...result.projects.map((dir) =>
@@ -1102,6 +1300,7 @@ const loaders = {
     if (logging?.ok) $('#diagnostic-verbose').checked = logging.verbose === true;
     if (remoteResult.ok) showRemoteSettings(remoteResult);
     showUpdates(await invoke('updates:state'));
+    await intentSettings();
     await loadOllamaModels();
     if (!result.ok) throw new Error();
     $('#browser-mode').value = result.settings.mode;
@@ -1613,7 +1812,9 @@ run(async () => {
     $('#document-setup-status').textContent = result.ok ? 'Продолжите в окне установки компонентов.' : result.error || 'Установка недоступна.';
   });
   $('#app-version').textContent = ready.version ? 'v' + ready.version : '';
-  window.SettingsCenter.mount({ navigate: show, version: ready.version });
+  const catalog = await invoke('settings:catalog');
+  window.SettingsCenter.mount({ navigate: show, version: ready.version, catalog: Array.isArray(catalog) ? catalog : [] });
+  window.LokalVoice.mount(invoke, voiceCommand);
   showWindowSettings(await invoke('settings:window'));
   displayHistory(ready);
   switching = false;

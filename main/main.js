@@ -1,12 +1,14 @@
 'use strict';
 // Electron main process: окно, трей, IPC к модулям core/.
 // Smoke-тест: electron . --smoke-test  (сам завершается, печатает SMOKE OK / SMOKE FAIL)
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, dialog, shell, nativeTheme } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, dialog, shell, nativeTheme, globalShortcut } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
 const config = require('../core/config');
-const { migrate, windowSettings, windowDefaults } = require('../core/settings-center');
+const { migrate, windowSettings, windowDefaults, catalog } = require('../core/settings-center');
+const voiceService = require('./voice');
+const intent = require('../core/intent');
 const { settings: orchestrationSettings, projectBudget, shouldPlan, validId } = require('../core/orchestrator');
 const { createProjectOrchestration, projectRoot, access: projectAccess } = require('./project-orchestration');
 const engine = require('../core/engine');
@@ -755,6 +757,7 @@ function registerIpc() {
       actual: currentSlotContext, configured: cfg.engine.contextSize, backend: cfg.engine.backend || 'llama.cpp',
       effective: generation.resolve(cfg, settings.profile, currentSlotContext) };
   }
+  handle('settings:catalog', (evt) => fromMainFrame(evt) ? catalog() : []);
   handle('settings:window', (evt, input) => {
     if (!fromMainFrame(evt)) return { ok: false };
     const cfg = config.getConfig();
@@ -765,6 +768,75 @@ function registerIpc() {
       applyWindowSettings(cfg.window);
     }
     return { ok: true, settings: windowSettings(cfg.window), loginSupported: process.platform === 'win32' };
+  });
+  voiceService.register(handle, fromMainFrame, () => win, publish);
+  handle('intent:settings', (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const cfg = config.getConfig();
+    const workspaceId = projectPermissions.chat(currentConvId).active;
+    const previous = cfg.intent;
+    const settings = { mode: previous?.mode || 'direct', projects: { ...previous?.projects } };
+    if (input?.global !== undefined) settings.mode = intent.mode(input.global);
+    if (input?.project !== undefined && workspaceId) {
+      if (input.project === '') delete settings.projects[workspaceId];
+      else settings.projects[workspaceId] = intent.mode(input.project);
+    }
+    if (input) {
+      cfg.intent = settings;
+      try { config.saveConfig(); } catch (error) { cfg.intent = previous; throw error; }
+    }
+    return { ok: true, global: settings.mode, project: settings.projects[workspaceId] || '', workspaceId,
+      effective: settings.projects[workspaceId] || settings.mode };
+  });
+  handle('intent:compile', async (evt, input = {}) => {
+    const convId = currentConvId;
+    if (!fromMainFrame(evt) || !convId || !store || useRemoteChat(false) || remoteConversation(convId)) return { ok: false };
+    const workspaceId = projectPermissions.chat(convId).active;
+    const cfg = config.getConfig();
+    const mode = cfg.intent?.projects?.[workspaceId] || cfg.intent?.mode || 'direct';
+    const saved = store.getIntent(convId);
+    if (input.action === 'restore') return { ok: true, mode, draft: saved?.workspaceId === workspaceId ? saved : null };
+    if (input.action === 'clear') { store.clearIntent(convId); return { ok: true, mode }; }
+    if (mode === 'direct') return { ok: true, mode };
+    if (currentAbort || runningProject || engineSwitching || ollamaUpdating) return { ok: false, error: 'Дождитесь окончания активной задачи' };
+    const command = typeof input.command === 'string' ? input.command.trim() : '';
+    if (!command || command.length > 4000) return { ok: false, error: 'Введите команду до 4000 символов' };
+    const previous = saved?.workspaceId === workspaceId && input.action === 'reply' ? saved : null;
+    const original = previous?.spec.original || command;
+    const answers = [...(previous?.answers || []), ...(previous ? [{ question: previous.spec.question, answer: command }] : [])].slice(-4);
+    const policy = readProjectSettings();
+    const project = workspaceId ? projectPermissions.get(workspaceId) : null;
+    const run = projectOrchestration.get(convId);
+    const context = {
+      project: project?.root || null,
+      history: store.recentIntentMessages(convId).map((item) => ({ ...item, content: delegation?.redact(item.content) ?? item.content })),
+      constraints: policy.constraints,
+      permissions: project?.permissions || {},
+      model: cfg.engine.modelId,
+      budgets: { context: policy.context, steps: policy.steps, tokens: policy.tokenBudget },
+      tools: toolRegistry?.openai().map((entry) => entry.function.name).slice(0, 100) || [],
+      toolRule: 'Доступ к каждому инструменту определяется действующей политикой проекта и подтверждениями при выполнении.',
+      lastPlan: run && { status: run.status, stages: run.tasks.slice(-8).map(({ title, status }) => ({ title, status })),
+        error: run.errors?.at(-1)?.error },
+    };
+    const controller = new AbortController();
+    currentAbort = controller;
+    try {
+      const result = await telegramGate.gate(() => llm.chatStream(intent.prompt(original, context, answers, mode), {
+        signal: controller.signal, provider: null, maxTokens: 1800, thinking: 'off', temperature: 0.15, timeoutMs: 90000,
+      }), { signal: controller.signal });
+      controller.signal.throwIfAborted();
+      if (result.finishReason === 'length') throw new Error('Техническое задание обрезано моделью');
+      const spec = intent.readSpec(result.content, original, context);
+      if (spec.question && answers.some(({ question }) => question.toLocaleLowerCase('ru').trim() === spec.question.toLocaleLowerCase('ru').trim())) {
+        throw new Error('Вопрос уже был задан');
+      }
+      const draft = { workspaceId, answers, spec };
+      store.saveIntent(convId, draft);
+      return { ok: true, mode, draft };
+    } catch (error) {
+      return { ok: false, error: controller.signal.aborted ? 'Интерпретация отменена' : 'Модель не сформировала корректное техническое задание' };
+    } finally { if (currentAbort === controller) currentAbort = null; }
   });
   handle('generation:get', (evt) => fromMainFrame(evt) ? generationState() : { ok: false });
   handle('generation:save', (evt, input) => {
@@ -1488,10 +1560,12 @@ function registerIpc() {
       }
       const preferences = readProjectSettings();
       const selectedEngine = config.getConfig().engine;
+      const complexIntent = preferences.mode === 'auto' &&
+        ['multi-step', 'development'].includes(payload?.intentKind);
       const canPlan = async () => !selectedEngine.localGguf && (!ollama.enabled(selectedEngine) || selectedEngine.structuredTools === true ||
         (await ollama.capabilities(selectedEngine))?.tools === true);
       if (!payload?.projectFallback && !remoteSafe && !routed && !useRemoteChat(remoteSafe) &&
-          typeof last?.content === 'string' && shouldPlan(preferences.mode, last.content) && await canPlan()) {
+          typeof last?.content === 'string' && (complexIntent || shouldPlan(preferences.mode, last.content)) && await canPlan()) {
         const taskId = typeof payload.requestId === 'string' && /^[a-f0-9-]{36}$/i.test(payload.requestId)
           ? payload.requestId : randomUUID();
         try {
@@ -1694,6 +1768,7 @@ function createWindow() {
       sandbox: true,
     },
   });
+  voiceService.attachWindow(win, publish);
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event) => event.preventDefault());
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
@@ -1727,8 +1802,9 @@ function createTray() {
 let lastTrayStatus = '';
 function updateTrayMenu(statusText) {
   if (!tray) return;
-  if (statusText === lastTrayStatus) return;
-  lastTrayStatus = statusText;
+  const trayKey = JSON.stringify([statusText, voiceService.isActive(), Boolean(runningProject || currentAbort)]);
+  if (trayKey === lastTrayStatus) return;
+  lastTrayStatus = trayKey;
   const template = [
     { label: 'Открыть LokalAI', click: () => { if (win) { win.show(); win.focus(); } } },
     { label: 'Статус: ' + statusText, enabled: false },
@@ -1736,6 +1812,8 @@ function updateTrayMenu(statusText) {
     { label: 'Загрузить модель', click: () => { sup.desiredOn().catch(() => {}); } },
     { label: 'Выгрузить модель', click: () => { sup.desiredOff().catch(() => {}); } },
     { type: 'separator' },
+    { label: voiceService.isActive() ? 'Выключить микрофон' : 'Включить микрофон', click: () => publish('voice:command', 'toggle') },
+    { label: 'Активные задачи', click: () => { if (win) { win.show(); win.focus(); publish('voice:command', 'tasks'); } } },
     { label: 'Приостановить агента', enabled: Boolean(runningProject || currentAbort), click: () => {
       if (runningProject) runningProject.controller.abort();
       else currentAbort?.abort();
@@ -2817,6 +2895,7 @@ if (!gotLock) {
     }
     createWindow();
     createTray();
+    voiceService.shortcut(globalShortcut, publish);
     startMonitorLoop();
     if (UI_VERIFY) {
       runUiVerify();
@@ -2847,7 +2926,13 @@ if (!gotLock) {
   }).catch((error) => diagnose(error, 'submission'));
 }
 
+app.on('before-quit', () => {
+  quitting = true;
+  voiceService.close();
+});
+
 app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
   providerTest?.abort();
   engine.stopOwnedGguf();
   delegation?.stop();

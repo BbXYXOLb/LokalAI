@@ -245,3 +245,10 @@ progress::-webkit-progress-value { transition: width 180ms ease-out; }
     --accent-bg: #d3eee3; --danger: #a32c32; --warning: #805100;
   }
 }
+
+#voice-toolbar { padding: 5px clamp(12px, 3vw, 36px); border-bottom: 1px solid var(--line); }
+#voice-listen[aria-pressed="true"], #voice-level:not([hidden]) + #voice-status { color: var(--accent); }
+#voice-status { font-size: 12px; overflow-wrap: anywhere; min-width: 0; }
+#intent-card { max-height: 235px; overflow: auto; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+#intent-card textarea { width: 100%; }
+#intent-card pre { white-space: pre-wrap; overflow-wrap: anywhere; }

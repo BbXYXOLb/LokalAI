@@ -99,6 +99,7 @@ async function main() {
       return false;
     }));
     await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await page.locator('#settings-categories').getByRole('button', { name: 'Инструменты и интеграции', exact: true }).click();
     const remoteMode = page.getByLabel('Режим подключения', { exact: true });
     assert.equal(await remoteMode.inputValue(), 'off');
     await remoteMode.selectOption('client');
@@ -252,6 +253,7 @@ async function main() {
     await fs.mkdir(projectRoot);
     await fs.writeFile(path.join(projectRoot, 'workspace-fixture.txt'), 'needle in project\n');
     await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await page.locator('#settings-categories').getByRole('button', { name: 'Проекты и разрешения', exact: true }).click();
     await page.getByRole('button', { name: 'Рабочие директории', exact: true }).click();
     await page.getByLabel('Абсолютный путь').fill(projectRoot);
     await page.getByRole('button', { name: 'Добавить', exact: true }).click();

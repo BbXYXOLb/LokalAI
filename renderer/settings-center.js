@@ -6,7 +6,7 @@ window.SettingsCenter = (() => {
     ['voice', 'Голосовой ассистент', '#voice-settings', []],
     ['models', 'Модели и движки', '#settings-content article:has(#btn-load)', [['providers', 'Управление моделями', 'llama.cpp ollama gguf контекст движок запуск соединение']]],
     ['generation', 'Параметры генерации', '', [['generation', 'Контекст и генерация', 'temperature top p top k min p repeat penalty reasoning thinking seed cache профили компрессия токены']]],
-    ['autonomy', 'Автономность', '', [['project-plan', 'Планирование и оркестрация', 'бюджет шаги повтор параллельность контрольные точки прогресс восстановление'], ['agents', 'Лимиты агента', 'шаги запросы']]],
+    ['autonomy', 'Автономность', '#intent-settings', [['project-plan', 'Планирование и оркестрация', 'бюджет шаги повтор параллельность контрольные точки прогресс восстановление'], ['agents', 'Лимиты агента', 'шаги запросы']]],
     ['tools', 'Инструменты и интеграции', '#browser-settings,#remote-settings,#document-setup-card', [['tools', 'Инструменты и политики', 'терминал файлы git веб поиск mcp'], ['telegram', 'Telegram', 'бот токен помощник']]],
     ['projects', 'Проекты и разрешения', '', [['project-permissions', 'Рабочие директории', 'права чат чтение редактирование команды sandbox проекты']]],
     ['android', 'Android', '', [['project-permissions', 'Проектные разрешения Android', 'sdk jdk gradle adb docker apk эмулятор']]],
@@ -21,7 +21,7 @@ window.SettingsCenter = (() => {
   function matches(text, query) {
     return normalize(query).trim().split(/\s+/).every((word) => normalize(text).includes(word));
   }
-  function mount({ navigate, version }) {
+  function mount({ navigate, version, catalog = [] }) {
     const nav = document.querySelector('#settings-categories');
     const body = document.querySelector('#settings-content');
     const search = document.querySelector('#settings-search');
@@ -56,7 +56,9 @@ window.SettingsCenter = (() => {
     function draw() {
       const query = search.value.trim();
       for (const { id, section, button } of sections) {
-        const text = section.textContent + ' ' + Array.from(section.querySelectorAll('[data-search]'), (item) => item.dataset.search).join(' ');
+        const fields = catalog.filter((entry) => entry.category === id)
+          .map(({ key, title, description }) => [key, title, description].join(' ')).join(' ');
+        const text = section.textContent + ' ' + fields + ' ' + Array.from(section.querySelectorAll('[data-search]'), (item) => item.dataset.search).join(' ');
         section.hidden = query ? !matches(text, query) : id !== active;
         button.setAttribute('aria-pressed', String(!query && id === active));
       }

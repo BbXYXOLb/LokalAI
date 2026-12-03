@@ -106,7 +106,7 @@ async function main() {
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
     await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
     await page.getByText('Чем помочь?').waitFor();
-    await page.waitForFunction(() => document.querySelector('#app-version').textContent === 'v0.3.1-rc.6');
+    await page.waitForFunction(() => document.querySelector('#app-version').textContent === 'v0.4.0-rc.1');
     const permissions = await page.evaluate((root) => window.api.invoke('project:permissions', { action: 'add', root, activate: true }), workspaceRoot);
     assert.ok(permissions.ok);
     const workspaceId = permissions.active;
