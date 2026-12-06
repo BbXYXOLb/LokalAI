@@ -52,7 +52,7 @@ jobs:
       - name: Verify the Electron workflow
         shell: pwsh
         run: |
-          foreach ($test in @('orchestrator-electron', 'workspace-electron', 'settings-voice-electron', 'provider-electron')) {
+          foreach ($test in @('chat-routing-electron', 'orchestrator-electron', 'workspace-electron', 'settings-voice-electron', 'provider-electron')) {
             node "tests/$test.cjs"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

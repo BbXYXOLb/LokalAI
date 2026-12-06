@@ -45,22 +45,63 @@ function safePath(root, file) {
   return target;
 }
 
+function workspaceError(code, cause) {
+  return Object.assign(new Error(code, { cause }), { code, phase: 'workspace' });
+}
+
+function sandboxRoot({ initialize = false, manager } = {}) {
+  const root = config.sandboxPath();
+  try {
+    if (initialize && root === config.resolvePath('data/projects') && !fs.existsSync(root)) {
+      const parent = path.dirname(root);
+      if (path.relative(parent, fs.realpathSync.native(parent)) !== '') throw workspaceError('SANDBOX_INVALID');
+      manager.protect(root, 'create');
+      try { fs.mkdirSync(root); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+    }
+    const stat = fs.lstatSync(root);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || path.relative(root, fs.realpathSync.native(root)) !== '') {
+      throw workspaceError('SANDBOX_INVALID');
+    }
+    return root;
+  } catch (error) {
+    if (error.code === 'ENOENT') throw workspaceError('SANDBOX_MISSING', error);
+    if (['EACCES', 'EPERM'].includes(error.code)) throw workspaceError('WORKSPACE_PERMISSION', error);
+    throw error;
+  }
+}
+
 function access(run, manager) {
+  const selected = manager?.chat(run.convId).active ?? null;
+  if (selected !== (run.workspaceId ?? null)) throw workspaceError('WORKSPACE_BINDING_CHANGED');
   if (run.workspaceId) {
     const scope = manager?.scope(run.workspaceId);
-    if (!scope || manager.chat(run.convId).active !== run.workspaceId || scope.root !== run.root) {
-      throw Object.assign(new Error('Откройте прежнюю рабочую директорию проекта'), { code: 'ACCESS_DENIED' });
-    }
-    return scope.inherit();
+    if (!scope) throw workspaceError('WORKSPACE_UNREGISTERED');
+    if (run.root && scope.root !== run.root) throw workspaceError('WORKSPACE_BINDING_CHANGED');
+    const inherited = scope.inherit();
+    return { ...inherited, check(file, operation) {
+      try { return inherited.check(file, operation); }
+      catch (error) {
+        if (error.workspaceCode) throw workspaceError(error.workspaceCode, error);
+        if (file === '.' && operation === 'list' && error.code === 'ACCESS_DENIED') throw workspaceError('WORKSPACE_PERMISSION', error);
+        throw error;
+      }
+    } };
   }
-  const root = projectRoot(run.project);
-  if (run.root && run.root !== root || manager?.chat(run.convId).active) {
-    throw Object.assign(new Error('Рабочая директория изменилась'), { code: 'ACCESS_DENIED' });
+  const sandbox = run.workspaceKind === 'sandbox' || !run.project;
+  let root;
+  try { root = sandbox ? sandboxRoot() : projectRoot(run.project); }
+  catch (error) {
+    if (!sandbox) throw workspaceError(error.code === 'ENOENT' ? 'WORKSPACE_MISSING' :
+      ['EACCES', 'EPERM'].includes(error.code) ? 'WORKSPACE_PERMISSION' : 'WORKSPACE_INVALID', error);
+    throw error;
   }
+  if (run.root && run.root !== root) throw workspaceError('WORKSPACE_BINDING_CHANGED');
   return {
-    root,
+    root, sandbox,
     check(file, operation) {
       const target = file === '.' || file === root ? root : safePath(root, planPath(file, root));
+      if (target === root && !['list', 'read'].includes(operation)) throw workspaceError('WORKSPACE_PERMISSION');
       return manager ? manager.protect(target, operation === 'write' ? 'edit' : operation) : target;
     },
   };
@@ -259,6 +300,7 @@ function inventory(scope) {
 }
 
 function checkedTestTool(scope, cmd, signal) {
+  if (scope.sandbox) throw workspaceError('WORKSPACE_TERMINAL_REQUIRED');
   const tool = createTerminalTools({ sandboxRoot: scope.root, check: scope.id && scope.check, scope, signal, maxOutputChars: 2000,
     blockedPatterns: config.getConfig().safety?.blockedCommandPatterns })[0];
   if (scope.id) {
@@ -708,4 +750,4 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
   });
 }
 
-module.exports = { createProjectOrchestration, projectRoot, safePath, verify, revalidate, access, checkReadiness, androidBuildRequested, discover };
+module.exports = { createProjectOrchestration, projectRoot, sandboxRoot, safePath, verify, revalidate, access, checkReadiness, androidBuildRequested, discover };

@@ -38,6 +38,10 @@ function resolvePath(p) {
   return path.join(ROOT, p);
 }
 
+function sandboxPath(cfg = getConfig()) {
+  return resolvePath(cfg.safety?.sandboxRoot || cfg.paths?.projectsDir || 'data/projects');
+}
+
 function isManagedInstall(root = ROOT) {
   return process.platform === 'win32' && !!process.env.LOCALAPPDATA &&
     path.relative(path.join(process.env.LOCALAPPDATA, 'LokalAI', 'app'), root) === '';
@@ -51,4 +55,4 @@ function ensureDataDirs() {
   }
 }
 
-module.exports = { ROOT, CONFIG_PATH, getConfig, loadConfig, resetConfig, saveConfig, resolvePath, ensureDataDirs, isManagedInstall };
+module.exports = { ROOT, CONFIG_PATH, getConfig, loadConfig, resetConfig, saveConfig, resolvePath, sandboxPath, ensureDataDirs, isManagedInstall };

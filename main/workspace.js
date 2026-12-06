@@ -239,7 +239,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
         throw error;
       }
     }
-    function tools(registry, signal, scope, hasProjects = false, autonomousProject = false, unattended = false) {
+    function tools(registry, signal, scope, hasProjects = false, autonomousProject = false, unattended = false, scopedSandbox = false) {
       return {
         openai: () => registry.openai(),
         // Метаданные инструмента для агента (ARCHITECTURE.md §8): parallel —
@@ -262,7 +262,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           if (unattended) {
             const saved = await readPolicy();
             selected = individualMode(saved, name);
-            if (!saved[name] && scope?.id && ['fs.write', 'fs.edit'].includes(name)) selected = 'allow';
+            if (!saved[name] && (scope?.id || scopedSandbox) && ['fs.write', 'fs.edit'].includes(name)) selected = 'allow';
           }
           const restricted = (config.isManagedInstall() || hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
           const approvedOnly = restricted && scope?.terminalPolicy?.() === 'approved-only' &&

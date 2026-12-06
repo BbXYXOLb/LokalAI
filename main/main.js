@@ -9,8 +9,8 @@ const config = require('../core/config');
 const { migrate, windowSettings, windowDefaults, catalog } = require('../core/settings-center');
 const voiceService = require('./voice');
 const intent = require('../core/intent');
-const { settings: orchestrationSettings, projectBudget, shouldPlan, validId } = require('../core/orchestrator');
-const { createProjectOrchestration, projectRoot, access: projectAccess, checkReadiness, androidBuildRequested, discover: discoverAndroid } = require('./project-orchestration');
+const { settings: orchestrationSettings, projectBudget, chatIntent, shouldPlan } = require('../core/orchestrator');
+const { createProjectOrchestration, sandboxRoot, access: projectAccess, checkReadiness, androidBuildRequested, discover: discoverAndroid } = require('./project-orchestration');
 const engine = require('../core/engine');
 const engineProfiles = require('../core/engine-profiles');
 let enginePhase = null;
@@ -576,6 +576,11 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         limit: r.limit,
       };
     }
+    if (r.workspaceCode) {
+      const diagnostic = diagnose(Object.assign(new Error(r.error), { code: r.workspaceCode, stopReason: r.reason }),
+        'workspace', { convId });
+      Object.assign(result, { error: diagnostic.message, diagnostic });
+    }
     lastChatResult = result; // --agent-verify читает результат на main-стороне
     return { ...result, reasoning: finalReasoning, workspace: work, model: modelLabel, retries: r.retries,
       loopStops: r.loopStops, loopChannel: r.loopChannel,
@@ -696,7 +701,9 @@ function registerIpc() {
   const projectState = () => ({ ok: true, projects: projectPermissions.list().map((project) => ({
     ...project, activeTask: projectPermissions.chat(activeProjectTurn).active === project.id ? activeProjectTurn : null,
   })),
-    active: projectPermissions.chat(currentConvId).active, remote: remoteConversation(currentConvId) });
+    active: projectPermissions.chat(currentConvId).active,
+    sandbox: (() => { try { return { root: sandboxRoot() }; } catch (error) { return { code: error.code }; } })(),
+    remote: remoteConversation(currentConvId) });
   handle('project:permissions', async (evt, input = {}) => {
     if (!fromMainFrame(evt)) return { ok: false };
     const convId = currentConvId;
@@ -827,6 +834,7 @@ function registerIpc() {
     if (currentAbort || runningProject || engineSwitching || ollamaUpdating) return { ok: false, error: 'Дождитесь окончания активной задачи' };
     const command = typeof input.command === 'string' ? input.command.trim() : '';
     if (!command || command.length > 4000) return { ok: false, error: 'Введите команду до 4000 символов' };
+    if (['conversation', 'resume'].includes(chatIntent(command))) return { ok: true, mode, passthrough: true };
     const previous = saved?.workspaceId === workspaceId && input.action === 'reply' ? saved : null;
     const original = previous?.spec.original || command;
     const answers = [...(previous?.answers || []), ...(previous ? [{ question: previous.spec.question, answer: command }] : [])].slice(-4);
@@ -957,7 +965,7 @@ function registerIpc() {
     if (!inputFormats.has(format)) return { ok: false, error: 'Формат не поддерживается' };
     const cfg = config.getConfig();
     const scope = projectPermissions.scope(projectPermissions.chat(currentConvId).active);
-    const base = scope?.root || config.resolvePath(cfg.safety?.sandboxRoot || cfg.paths?.projectsDir || 'data/projects');
+    const base = scope?.root || config.sandboxPath(cfg);
     const filename = 'document-' + randomUUID() + '.' + format;
     try {
       if (!scope) await fs.promises.mkdir(base, { recursive: true });
@@ -1554,7 +1562,7 @@ function registerIpc() {
           projectOrchestration?.setIntegrationCommand(currentConvId, cfg.orchestration.testCommand);
         }
       }
-      return { ok: true, settings: readProjectSettings(), projects: localProjects(), workspace: projectPermissions.get(projectPermissions.chat(currentConvId).active)?.root || null,
+      return { ok: true, settings: readProjectSettings(), workspace: projectPermissions.get(projectPermissions.chat(currentConvId).active)?.root || 'Песочница',
         providers: modelSettings.providers.map(({ id }) => id) };
     } catch (error) {
       const diagnostic = diagnose(error, 'submission');
@@ -1633,12 +1641,24 @@ function registerIpc() {
       }
       const preferences = readProjectSettings();
       const selectedEngine = config.getConfig().engine;
-      const complexIntent = preferences.mode === 'auto' &&
-        ['multi-step', 'development'].includes(payload?.intentKind);
       const canPlan = async () => !selectedEngine.localGguf && (!ollama.enabled(selectedEngine) || selectedEngine.structuredTools === true ||
         (await ollama.capabilities(selectedEngine))?.tools === true);
-      if (!payload?.projectFallback && !remoteSafe && !routed && !useRemoteChat(remoteSafe) &&
-          typeof last?.content === 'string' && (complexIntent || shouldPlan(preferences.mode, last.content)) && await canPlan()) {
+      const localText = !remoteSafe && !routed && !useRemoteChat(remoteSafe) && typeof last?.content === 'string';
+      if (localText && !payload.attachments?.length && chatIntent(last.content) === 'resume') {
+        if (savedRun?.tasks.length && savedRun.status === 'paused') {
+          projectAccess(savedRun, projectPermissions).check('.', 'list');
+          if (await canPlan()) {
+            saveSubmission(convId, last.content, payload.requestId);
+            return await telegramGate.gate(() => projectRun(convId, controller,
+              () => projectOrchestration.resume(convId, controller.signal)), { signal: controller.signal });
+          }
+        } else if (loadAgentResume(convId, remoteSafe)) {
+          return await telegramGate.gate(() => continueAgent(convId, controller, last.content, payload.requestId),
+            { signal: controller.signal });
+        }
+      }
+      if (!payload?.projectFallback && localText &&
+          shouldPlan(preferences.mode, last.content, payload?.intentKind) && await canPlan()) {
         const taskId = typeof payload.requestId === 'string' && /^[a-f0-9-]{36}$/i.test(payload.requestId)
           ? payload.requestId : randomUUID();
         try {
@@ -1655,7 +1675,7 @@ function registerIpc() {
       return r;
     } catch (e) {
       if (controller.signal.aborted) return { ok: false, aborted: true, convId };
-      const diagnostic = diagnose(e, 'submission', { convId });
+      const diagnostic = diagnose(e, e?.phase || 'submission', { convId });
       return { ok: false, convId, error: diagnostic.message, diagnostic };
     } finally {
       activeProjectTurn = null;
@@ -1734,6 +1754,28 @@ function registerIpc() {
   // Продолжение агентной задачи после остановки по лимиту/loop-guard.
   // Считывает сохранённое состояние (data/agent-resume/<convId>.json) и
   // запускает агентный цикл с той же историей (новое окно лимита шагов).
+  async function continueAgent(convId, controller, text, requestId) {
+    const remoteSafe = remoteConversation(convId);
+    const settings = config.getConfig().engine;
+    const provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null;
+    if (!provider && (settings.localGguf || (ollama.enabled(settings) && !settings.structuredTools &&
+        (await ollama.capabilities(settings))?.tools !== true))) {
+      return { ok: false, error: 'Для продолжения выберите модель с Tools или включите режим JSON', convId };
+    }
+    const state = loadAgentResume(convId, remoteSafe);
+    if (!state || !Array.isArray(state.history) || state.history.length === 0) {
+      return { ok: false, error: 'нет сохранённого состояния задачи', convId };
+    }
+    if ((state.workspaceId ?? null) !== projectPermissions.chat(convId).active) {
+      return { ok: false, error: 'Откройте прежний проект, чтобы продолжить задачу', convId };
+    }
+    if (store && convId) saveSubmission(convId, text, requestId);
+    const prompt =
+      'Продолжи выполнение задания с места остановки (причина: ' +
+      (state.reason || 'max-steps') +
+      '). Не повторяй уже выполненные шаги; доделай задание и дай краткий итог.';
+    return runAgentTurn({ convId, prompt, history: state.history, remoteSafe, controller, profile: state.profile, delegationCount: state.providerRequests || 0 });
+  }
   handle('agent:continue', async () => {
     if (browserChanging || remoteChanging || ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь применения настроек' };
     const convId = currentConvId;
@@ -1743,34 +1785,7 @@ function registerIpc() {
     currentAbort = controller;
     activeProjectTurn = convId;
     try {
-      const r = await telegramGate.gate(async () => {
-        const remoteSafe = remoteConversation(convId);
-        const settings = config.getConfig().engine;
-        const provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null;
-        if (!provider && (settings.localGguf || (ollama.enabled(settings) && !settings.structuredTools &&
-            (await ollama.capabilities(settings))?.tools !== true))) {
-          return { ok: false, error: 'Для продолжения выберите модель с Tools или включите режим JSON', convId };
-        }
-        const state = loadAgentResume(convId, remoteSafe);
-        if (!state || !Array.isArray(state.history) || state.history.length === 0) {
-          return { ok: false, error: 'нет сохранённого состояния задачи', convId };
-        }
-        if ((state.workspaceId ?? null) !== projectPermissions.chat(convId).active) {
-          return { ok: false, error: 'Откройте прежний проект, чтобы продолжить задачу', convId };
-        }
-        if (store && convId) {
-          try {
-            store.addMessage(convId, { role: 'user', content: '⟳ Продолжить выполнение' });
-          } catch (error) {
-            /* ignore */
-          }
-        }
-        const prompt =
-          'Продолжи выполнение задания с места остановки (причина: ' +
-          (state.reason || 'max-steps') +
-          '). Не повторяй уже выполненные шаги; доделай задание и дай краткий итог.';
-        return runAgentTurn({ convId, prompt, history: state.history, remoteSafe, controller, profile: state.profile, delegationCount: state.providerRequests || 0 });
-      }, { signal: controller.signal });
+      const r = await telegramGate.gate(() => continueAgent(convId, controller, '⟳ Продолжить выполнение'), { signal: controller.signal });
       lastChatResult = r;
       return r;
     } catch (e) {
@@ -2038,14 +2053,6 @@ function readProjectSettings() {
   catch { return orchestrationSettings(); }
 }
 
-function localProjects() {
-  const root = config.resolvePath(config.getConfig().paths?.projectsDir || 'data/projects');
-  try {
-    return fs.readdirSync(root, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && validId(entry.name)).map(({ name }) => name).sort();
-  } catch { return []; }
-}
-
 function projectReport(run) {
   if (!run.tasks.length) {
     const status = run.status === 'cancelled' ? 'Планирование отменено.' :
@@ -2142,12 +2149,11 @@ async function projectFromChat(convId, last, controller, preferences, payload, t
   try { saveSubmission(convId, last.content, payload.requestId, attachmentPreviews(payload.attachments)); }
   catch (error) { throw Object.assign(error, { phase: 'database' }); }
   const workspaceId = projectPermissions.chat(convId).active;
-  const bound = projectPermissions.scope(workspaceId);
-  let root;
+  const workspaceKind = workspaceId ? 'external' : 'sandbox';
+  let scope;
   try {
-    if (preferences.mode === 'autonomous' && !bound) throw new Error('Выберите рабочую директорию для автономного запуска');
-    root = bound?.root || projectRoot(preferences.project);
-    projectAccess({ convId, workspaceId, root, project: preferences.project }, projectPermissions).check('.', 'list');
+    scope = projectAccess({ convId, workspaceId, workspaceKind, project: preferences.project }, projectPermissions);
+    scope.check('.', 'list');
   } catch (error) { throw Object.assign(error, { phase: 'workspace' }); }
   diagnosticLog.write('INFO', { component: 'Task Orchestrator', phase: 'submission', taskId, convId });
   const previous = projectOrchestration.get(convId);
@@ -2155,25 +2161,23 @@ async function projectFromChat(convId, last, controller, preferences, payload, t
     throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
   }
   const external = preferences.mode !== 'autonomous' && projectPermissions.canShare(convId) && modelSettings.role === 'coordinator' && modelSettings.autoDelegate ? modelSettings.providers : [];
-  const options = { ...preferences, planner: !external.length ? 'local' : preferences.planner, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
+  const options = { ...preferences, project: '', ...(scope.sandbox ? { testCommand: '' } : {}), planner: !external.length ? 'local' : preferences.planner, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
   autoTitleConversation(convId, last.content);
   deleteAgentResume(convId);
   return projectRun(convId, controller, async () => {
     const run = await projectOrchestration.start({ convId, taskId, submissionId: payload.requestId, goal: last.content, constraints: preferences.constraints,
-      config: options, providers: external.map(({ id }) => id), signal: controller.signal, workspaceId, root,
+      config: options, providers: external.map(({ id }) => id), signal: controller.signal, workspaceId, workspaceKind, root: scope.root,
       thinking: generation.resolve(config.getConfig(), payload.profile, currentSlotContext).thinking });
     return run.tasks.length && (options.autoContinue || options.mode === 'autonomous') && !controller.signal.aborted
       ? projectOrchestration.resume(convId, controller.signal).catch((error) => { throw Object.assign(error, { phase: 'started' }); }) : run;
   }, preferences.mode === 'auto' ? async (run) => {
-    const scope = bound ? projectPermissions.scope(workspaceId) : projectAccess(run, projectPermissions);
-    if (!scope || projectPermissions.chat(convId).active !== workspaceId || remoteConversation(convId)) {
-      return { ok: false, error: 'Доступ к рабочей директории изменился', convId };
-    }
-    scope.check('.', 'list');
+    if (remoteConversation(convId)) return { ok: false, error: 'Доступ к рабочей директории изменился', convId };
+    const fallbackScope = projectAccess(run, projectPermissions);
+    fallbackScope.check('.', 'list');
     const index = payload.messages.lastIndexOf(last);
     const prompt = last.content + (preferences.constraints ? '\nОграничения проекта: ' + preferences.constraints : '');
     return runAgentTurn({ convId, prompt, history: payload.messages.slice(0, index),
-      provider: null, controller, profile: payload.profile, projectFallback: scope });
+      provider: null, controller, profile: payload.profile, projectFallback: fallbackScope });
   } : undefined);
 }
 
@@ -2187,7 +2191,7 @@ function initDb() {
       changed: (convId) => publish('project:changed', { convId }),
       failure: (error, phase, run) => diagnose(error, phase, { convId: run.convId, taskId: run.id }),
       redact: (value) => delegation?.redact(value) ?? value,
-      tools: (convId, registry, signal, scope, unattended, observe) => workspace.turn(convId, observe).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects(), true, unattended),
+      tools: (convId, registry, signal, scope, unattended, observe) => workspace.turn(convId, observe).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects(), true, unattended, scope?.sandbox),
       model: {
         providerReady: (id) => delegation?.providers().find((provider) => provider.id === id)?.ready ?? false,
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),
@@ -2218,6 +2222,8 @@ function initDb() {
 // Базовые инструменты (fs/terminal/browser/project) + серверы из config.mcp.servers.
 // Ошибка одного MCP-сервера не мешает остальным (addMcpTools изолирует сбои).
 async function initTools() {
+  try { sandboxRoot({ initialize: true, manager: projectPermissions }); }
+  catch (error) { diagnose(error, 'workspace', { level: 'WARN' }); }
   try {
     const cfg = config.getConfig();
     const reg = toolsIndex.buildTools(cfg, {

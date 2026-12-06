@@ -16,12 +16,23 @@ const messages = {
   'started': 'Выполнение проекта было прервано. Проверьте этапы и контрольные точки.',
   'recovery': 'Не удалось восстановить или изменить сохранённый план.',
 };
-const codes = new Set(['EACCES', 'EPERM', 'ENOENT', 'ACCESS_DENIED', 'ENOSPC', 'ERR_SQLITE_ERROR',
+const workspaceMessages = {
+  WORKSPACE_BINDING_CHANGED: 'Выбрана другая рабочая директория. Для продолжения откройте исходную директорию задачи.',
+  WORKSPACE_UNREGISTERED: 'Привязанная рабочая директория удалена из списка проектов.',
+  WORKSPACE_MISSING: 'Рабочая директория проекта отсутствует на диске.',
+  WORKSPACE_INVALID: 'Рабочая директория заменена, является ссылкой или больше не является каталогом.',
+  WORKSPACE_PERMISSION: 'Недостаточно прав для доступа к рабочей директории.',
+  WORKSPACE_TERMINAL_REQUIRED: 'Для командной проверки требуется рабочая директория с разрешением терминала.',
+  SANDBOX_MISSING: 'Каталог встроенной песочницы отсутствует на диске.',
+  SANDBOX_INVALID: 'Путь встроенной песочницы указывает на ссылку или на объект, который не является каталогом.',
+};
+const codes = new Set([...Object.keys(workspaceMessages), 'EACCES', 'EPERM', 'ENOENT', 'ACCESS_DENIED', 'ENOSPC', 'ERR_SQLITE_ERROR',
   'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET']);
 
 function report(error, phase, { convId, taskId } = {}) {
   const err = error instanceof Error ? error : new Error('Rejected operation');
   const code = codes.has(err.code) ? err.code : null;
+  if (workspaceMessages[code]) phase = 'workspace';
   if (code?.includes('SQLITE') || code === 'ENOSPC') phase = 'database';
   const http = Number(err.httpStatus ?? (/\bHTTP\s+(\d{3})\b/i.exec(err.message)?.[1]));
   const httpStatus = Number.isInteger(http) && http >= 400 && http <= 599 ? http : null;
@@ -40,8 +51,8 @@ function report(error, phase, { convId, taskId } = {}) {
   const names = new Set(['Error', 'SyntaxError', 'TypeError', 'RangeError', 'AbortError']);
   const exception = names.has(err.name) ? err.name : 'Error';
   const approval = code?.startsWith('APPROVAL_') || code === 'TERMINAL_SCOPE';
-  const message = approval ? 'Для продолжения проверьте разрешения проекта и повторите этап или проверку.' :
-    code === 'PROJECT_BUDGET' ? 'Исчерпан общий бюджет токенов проекта.' : messages[phase];
+  const message = workspaceMessages[code] || (approval ? 'Для продолжения проверьте разрешения проекта и повторите этап или проверку.' :
+    code === 'PROJECT_BUDGET' ? 'Исчерпан общий бюджет токенов проекта.' : messages[phase]);
   return { id, component: phase === 'ipc' ? 'Electron IPC' : phase === 'workspace' ? 'Workspace Manager' :
     phase === 'database' ? 'SQLite' : 'Task Orchestrator', phase,
     taskId: typeof taskId === 'string' && /^[a-f0-9-]{36}$/i.test(taskId) ? taskId : id,

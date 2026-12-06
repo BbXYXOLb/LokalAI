@@ -113,7 +113,7 @@ function createRegistry() {
       } catch (e) {
         const result = { ok: false, error: String((e && e.message) || e) };
         if (e?.blocker) Object.assign(result, { code: e.blocker.code, blocker: e.blocker });
-        if (e?.code === 'ACCESS_DENIED') Object.assign(result, { code: e.code, path: e.path, operation: e.operation, grantable: e.grantable });
+        if (e?.code === 'ACCESS_DENIED') Object.assign(result, { code: e.code, path: e.path, operation: e.operation, grantable: e.grantable, workspaceCode: e.workspaceCode });
         return result;
       }
     },

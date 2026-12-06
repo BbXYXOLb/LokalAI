@@ -245,12 +245,12 @@ async function main() {
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
     await fs.rename(managed, managed + '-moved');
     const beforeMissing = sent.length;
-    await page.locator('#input').fill('Новая задача для удалённой папки');
+    await page.locator('#input').fill('Разработай приложение в удалённой папке');
     await page.locator('#btn-send').click();
-    await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.includes('Рабочая директория этого чата недоступна'));
+    await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.includes('Рабочая директория проекта отсутствует на диске'));
     assert.equal(sent.length, beforeMissing);
-    assert.equal(await page.locator('#input').inputValue(), 'Новая задача для удалённой папки');
-    assert.ok((await page.evaluate(() => window.api.invoke('app:ready'))).diagnostics.some(({ phase }) => phase === 'workspace'));
+    assert.equal(await page.locator('#input').inputValue(), 'Разработай приложение в удалённой папке');
+    assert.ok((await page.evaluate(() => window.api.invoke('app:ready'))).diagnostics.some(({ code }) => code === 'WORKSPACE_MISSING'));
 
     await page.getByRole('button', { name: 'Подробнее', exact: true }).click();
     await page.getByRole('button', { name: 'Обычный агент', exact: true }).click();

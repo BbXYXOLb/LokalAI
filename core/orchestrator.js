@@ -175,12 +175,22 @@ function validatePlan(input, config, providers = [], root) {
   return { tasks, decisions };
 }
 
-function shouldPlan(mode, goal) {
-  return mode === 'project' || mode === 'autonomous' || (mode === 'auto' &&
-    /(?:реализуй|создай|разработ|заверши|перепиши|мигрируй|build|implement|develop|migrate)/iu.test(goal) &&
-    /(?:проект|приложени|систем|сервис|модул|application|project|service|pipeline)/iu.test(goal) &&
-    !/^(?:что|как|почему|объясни|what|how|why)(?:\s|[?!,:]|$)/iu.test(goal) &&
-    (goal.length > 65 || /(?:заверши разработ|целый|с нуля|end.to.end|from scratch)/iu.test(goal)));
+function chatIntent(goal) {
+  const text = goal.trim();
+  if (/^(?:продолжи(?:те)? (?:предыдущую |текущую )?(?:задачу|работу|план|выполнение)|continue (?:the )?(?:previous |current )?(?:task|plan))[.!?]*$/iu.test(text)) return 'resume';
+  if (/^(?:привет(?:ствую)?|здравствуй(?:те)?|добрый (?:день|вечер)|доброе утро|как дела|что ты умеешь|hello|hi|how are you|what can you do)[.!?\s]*$/iu.test(text)) return 'conversation';
+  if (/^(?:какие файлы|что (?:есть|лежит) в|покажи (?:список )?файл|перечисли файл|(?:создай|запиши|прочитай|открой) (?:один |текстовый )?файл|list (?:the )?files)/iu.test(text)) return 'action';
+  if (/^(?:что|как|почему|объясни|what|how|why)(?:\s|[?!,:]|$)/iu.test(text)) return 'conversation';
+  return null;
+}
+
+function shouldPlan(mode, goal, compiledKind) {
+  if (!['auto', 'project', 'autonomous'].includes(mode) || chatIntent(goal)) return false;
+  if (['information', 'action'].includes(compiledKind)) return false;
+  return ['multi-step', 'development'].includes(compiledKind) ||
+    /^(?:построй|составь|подготовь) (?:резервный |проектный )?план(?:\s|[.!?]|$)/iu.test(goal.trim()) ||
+    /(?:реализуй|создай|разработ|заверши|перепиши|мигрируй|собери|подготовь|исправь|build|implement|develop|migrate)/iu.test(goal) &&
+    /(?:проект|приложени|систем|сервис|модул|apk|application|project|service|pipeline)/iu.test(goal);
 }
 
 function plannerPrompt(project, providerIds, hasTestCommand) {
@@ -256,14 +266,14 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     return run;
   }
 
-  async function start({ convId, taskId, workspaceId, submissionId, goal, constraints = '', config, providers, signal, root, thinking }) {
+  async function start({ convId, taskId, workspaceId, submissionId, goal, constraints = '', config, providers, signal, root, workspaceKind, thinking }) {
     if (active.has(convId)) throw new Error('Проект уже выполняется');
     const previous = get(convId);
     if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
       throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
     }
     config = settings(config);
-    const run = { id: taskId || randomUUID(), convId, workspaceId, root, goal: requiredText(goal, 12000, 'цель'),
+    const run = { id: taskId || randomUUID(), convId, workspaceId, workspaceKind, root, goal: requiredText(goal, 12000, 'цель'),
       constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project,
       thinking: ['on', 'off'].includes(thinking) ? thinking : 'auto',
       config, providers, startedAt: Date.now(), activeSince: Date.now(), status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
@@ -609,4 +619,4 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   return { get, start, resume, edit, modify, increaseBudget, setIntegrationCommand, recheck };
 }
 
-module.exports = { settings, projectBudget, defaults, settingsRanges, relative, validId, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };
+module.exports = { settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };
