@@ -658,12 +658,12 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
           error.phase ||= source === 'local' ? 'local-planner' : 'external-planner';
           diagnostic.error = error.code === 'INVALID_PLAN' && error.field ? safe(error.message).slice(0, 1500) :
             (error.phase === 'plan-validation' ? 'Некорректный JSON плана' :
-              /^(?:PROVIDER_|ACCESS_DENIED)/.test(error.code || '') ? error.message :
+              /^(?:PROVIDER_|ACCESS_DENIED|ENGINE_AUTH_REQUIRED)/.test(error.code || '') ? error.message :
               'Ошибка запроса к планировщику' + (/HTTP (?:401|429|503)\b/.exec(error.message)?.[0] ? ' · ' + /HTTP (?:401|429|503)\b/.exec(error.message)[0] : ''));
           diagnostic.field = error.field || null;
           if (attempt + 1 < limit) failure?.(error, error.phase, run);
           save();
-          if (error.code === 'PROJECT_BUDGET') break;
+          if (['PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED'].includes(error.code)) break;
         }
       }
       throw error;

@@ -7,6 +7,12 @@ const ROOT = path.resolve(__dirname, '..');
 const CONFIG_PATH = path.join(ROOT, 'config', 'config.json');
 
 let _config = null;
+let revision;
+
+function fileRevision() {
+  const stat = fs.statSync(CONFIG_PATH, { bigint: true });
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+}
 
 function loadConfig() {
   const raw = fs.readFileSync(CONFIG_PATH, 'utf8');
@@ -14,7 +20,12 @@ function loadConfig() {
 }
 
 function getConfig() {
-  if (!_config) _config = loadConfig();
+  // A running GUI can outlive a manual key rotation or a write by another LokalAI process.
+  const disk = fileRevision();
+  if (!_config || disk !== revision) {
+    _config = loadConfig();
+    revision = disk;
+  }
   return _config;
 }
 
@@ -25,9 +36,14 @@ function resetConfig() {
 // Сохранить текущий конфиг на диск (UI-настройки: лимиты агента и т.п.).
 // Возвращает true при успехе.
 function saveConfig() {
+  if (_config && fileRevision() !== revision) {
+    resetConfig();
+    throw new Error('Файл настроек изменился на диске. Откройте настройки заново и повторите сохранение.');
+  }
   const cfg = _config || loadConfig();
   _config = cfg;
   writeAtomic(CONFIG_PATH, JSON.stringify(cfg, null, 2) + '\n');
+  revision = fileRevision();
   return true;
 }
 

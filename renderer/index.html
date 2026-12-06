@@ -380,13 +380,41 @@
           </article>
           <article class="card settings-card"><h2>Управление моделью</h2><div class="button-row"><button id="btn-load" data-engine-action="start">Запустить модель</button><button id="btn-unload" data-engine-action="stop">Остановить модель</button>
             <button type="button" data-engine-action="restart">Перезапустить модель</button><button type="button" data-engine-action="check">Проверить соединение</button>
-            <button type="button" data-engine-action="journal">Журнал движка</button></div>
+            <button type="button" data-engine-action="journal">Журнал движка</button>
+            <button type="button" data-engine-action="auth-diagnostics">Диагностика авторизации</button></div>
             <details><summary>Профили запуска</summary>
-              <label>Активный профиль <select id="engine-profile"></select></label>
+              <label>Профиль <select id="engine-profile"></select></label>
               <div class="button-row"><button type="button" id="engine-select-profile">Применить профиль</button></div>
-              <label>Профиль в формате JSON <textarea id="engine-profile-json" rows="8"></textarea></label>
-              <p>Путь должен указывать на доверенный пользователем скрипт или программу. Аргументы и переменные передаются как отдельные значения. Применённый профиль можно выбрать в списке.</p>
-              <button type="button" id="engine-save-profile">Сохранить новый профиль</button>
+              <form id="engine-profile-form" autocomplete="off">
+                <label>Название <input name="name" maxlength="100" required></label>
+                <label>Тип <select name="type">
+                  <option value="wsl">llama.cpp в WSL</option><option value="native-llama">Локальный llama.cpp</option>
+                  <option value="native-ollama">Локальная Ollama</option><option value="docker-ollama">Ollama в Docker</option>
+                  <option value="external">Существующий OpenAI-совместимый сервер</option>
+                </select></label>
+                <label data-engine-types="wsl">Дистрибутив WSL <input name="distro" placeholder="Ubuntu-24.04"></label>
+                <label data-engine-types="wsl native-llama native-ollama">Скрипт или исполняемый файл <input name="executable"></label>
+                <label data-engine-types="wsl native-llama native-ollama">Рабочая директория <input name="cwd"></label>
+                <label data-engine-types="wsl native-llama">Путь к весам <input name="model"></label>
+                <label data-engine-types="docker-ollama">Имя контейнера <input name="container"></label>
+                <label data-engine-types="docker-ollama">Контекст Docker <input name="dockerContext"></label>
+                <label>Адрес API <input name="host" placeholder="127.0.0.1"></label>
+                <label>Порт <input name="port" type="number" min="1" max="65535"></label>
+                <label>Идентификатор модели из /v1/models <input name="modelId"></label>
+                <label>Контекст, токенов <input name="contextSize" type="number" min="256" max="1048576"></label>
+                <label>Ожидание запуска, секунд <input name="readyTimeoutSec" type="number" min="5" max="1800"></label>
+                <label><input name="autoStart" type="checkbox"> Запускать при открытии LokalAI</label>
+                <details id="engine-profile-advanced"><summary>Расширенный JSON</summary>
+                  <label>Параметры профиля, включая args и env <textarea id="engine-profile-json" rows="8"></textarea></label>
+                </details>
+                <label>Авторизация <select name="keyRef"><option value="">По умолчанию для типа профиля</option>
+                  <option value="legacy">Ключ прежней конфигурации</option><option value="profile">Отдельный защищённый ключ</option>
+                  <option value="none">Сервер без ключа</option></select></label>
+                <label id="engine-profile-key-label" hidden>API-ключ профиля <input id="engine-profile-key" type="password" maxlength="2048" placeholder="Оставьте пустым, чтобы сохранить текущий" autocomplete="new-password"></label>
+                <div class="button-row"><button type="submit" id="engine-save-profile">Сохранить профиль</button>
+                  <button type="button" id="engine-new-profile">Новый профиль</button>
+                  <button type="button" id="engine-save-key">Сохранить авторизацию</button></div>
+              </form>
             </details>
             <details id="engine-log-panel" hidden><summary>Вывод движка</summary><pre id="engine-log"></pre></details><label id="ollama-model-label" hidden>Модель Ollama <select id="ollama-model"></select></label><button id="ollama-add" type="button" hidden>Добавить модель</button>
           <form id="ollama-pull" hidden>

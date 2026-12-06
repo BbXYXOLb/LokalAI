@@ -13,7 +13,8 @@ test('custom WSL profiles preserve literal CUDA, context, arguments and paths', 
     executable: "/home/user/скрипт с 'кавычкой'", model: '/mnt/d/Модели/a.gguf',
     env: { LD_LIBRARY_PATH: '/usr/local/cuda-13.1/lib64', PI2_CTX: '131072' }, args: ['$(echo injected)'] });
   const result = effective(profile, { apiKey: 'fixture', contextSize: 131072, localGguf: {} });
-  assert.equal(result.apiKey, '');
+  assert.equal(result.apiKey, 'fixture');
+  assert.equal(effective({ ...profile, keyRef: 'none' }, { apiKey: 'fixture' }).apiKey, '');
   assert.equal(result.contextSize, 131072);
   assert.equal(result.localGguf, null);
   const command = wslLaunch(profile, {}, 'fixture', '/tmp/log', '/tmp/pid');
