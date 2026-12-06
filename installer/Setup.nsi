@@ -1,4 +1,4 @@
-Unicode true
+﻿Unicode true
 !include "x64.nsh"
 !include "Sections.nsh"
 Name "LokalAI Setup"
@@ -40,7 +40,7 @@ SectionEnd
 Section
   InitPluginsDir
   SetOutPath "$PLUGINSDIR\payload"
-  File /r "${PAYLOAD}/*"
+  File /r "${PAYLOAD_GLOB}"
   StrCpy $2 ""
   ${If} ${SectionIsSelected} ${Office}
     StrCpy $2 "$2 -LibreOffice"
