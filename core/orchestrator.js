@@ -358,7 +358,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         task.error = task.diagnostic.message;
         run.errors.push({ task: task.id, error: task.error, at: Date.now() });
         if (run.errors.length > 100) run.errors.shift();
-        task.status = !error.blocker && !awaitingApproval(error.code) && !['ACCESS_DENIED', 'PROJECT_BUDGET'].includes(error.code) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
+        task.status = !error.blocker && !awaitingApproval(error.code) && !['ACCESS_DENIED', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED'].includes(error.code) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
       }
     } finally {
       if (cancelled()) pause(task, projectSignal?.aborted);

@@ -3,38 +3,25 @@
 const http = require('http');
 const https = require('https');
 const { createHash } = require('node:crypto');
-const config = require('./config');
-const net = require('./net');
+const engineHttp = require('./engine-http');
 const ollama = require('./ollama');
 const structuredTools = require('./ollama-structured-tools');
 const { repeated, createLoopDetector } = require('./generation-loop');
 
-function eng() {
-  return config.getConfig().engine;
-}
-function base() {
-  const e = eng();
-  return `http://${e.host}:${e.port}`;
-}
-function authHeaders() {
-  const e = eng();
-  return e.apiKey ? { Authorization: `Bearer ${e.apiKey}` } : {};
-}
+const eng = engineHttp.current;
 
 async function health() {
+  const engine = eng();
   try {
-    if (ollama.enabled(eng())) return (await ollama.tags(eng())).includes(eng().modelId);
-    if (eng().external) return !!(await listModels()).data?.length;
-    const r = await net.httpJson('GET', `${base()}/health`, { timeoutMs: 4000 });
-    return !!(r.data && r.data.status === 'ok');
-  } catch (e) {
-    return false;
-  }
+    if (ollama.enabled(engine)) return (await ollama.tags(engine)).includes(engine.modelId);
+    if (engine.external) return !!(await listModels()).data?.length;
+    const r = await engineHttp.get(engine, '/health', 4000);
+    return r.status === 200 && r.data?.status === 'ok';
+  } catch { return false; }
 }
 
 async function listModels() {
-  const r = await net.httpJson('GET', `${base()}/v1/models`, { headers: authHeaders(), timeoutMs: 8000 });
-  return r.data;
+  return (await engineHttp.get(eng(), '/v1/models', 8000)).data;
 }
 
 function computeTiming(usage, ms) {
@@ -68,7 +55,8 @@ function normalizeToolCalls(raw) {
 // Hosted providers typically restrict function names to alphanumerics, '_' and '-'.
 function completionRequest(messages, opts, stream) {
   const target = opts.provider;
-  const useOllama = !target && ollama.enabled(eng());
+  const engine = eng();
+  const useOllama = !target && ollama.enabled(engine);
   const original = new Map();
   function encode(name) {
     if (!target && !useOllama) return name;
@@ -80,7 +68,7 @@ function completionRequest(messages, opts, stream) {
     return { ...tool, function: { ...tool.function, name: encode(tool.function.name) } };
   }
   const body = {
-    model: target?.model || opts.model || eng().modelId,
+    model: target?.model || opts.model || engine.modelId || undefined,
     messages: target || useOllama ? messages.map((m) => Array.isArray(m.tool_calls)
       ? { ...m, tool_calls: m.tool_calls.map(encodeTool) } : m) : messages,
     stream,
@@ -108,13 +96,15 @@ function completionRequest(messages, opts, stream) {
   return {
     body, originalName: (name) => original.get(name) || name,
     transport: target ? https : http,
-    url: target ? target.url + '/chat/completions' : base() + '/v1/chat/completions',
-    headers: target ? { Authorization: 'Bearer ' + target.apiKey } : authHeaders(),
+    url: target ? target.url + '/chat/completions' : engineHttp.endpoint(engine) + '/v1/chat/completions',
+    headers: target ? { Authorization: 'Bearer ' + target.apiKey } : engineHttp.headers(engine),
+    errorForStatus: (status, data) => !target && !useOllama && status === 401 ? engineHttp.rejectAuthorization(engine)
+      : new Error(`HTTP ${status}: ${target ? 'внешний провайдер' : data}`),
   };
 }
 
 async function rawChatComplete(messages, opts = {}) {
-  const { body, originalName, transport, url, headers } = completionRequest(messages, opts, false);
+  const { body, originalName, transport, url, headers, errorForStatus } = completionRequest(messages, opts, false);
   const payload = JSON.stringify(body);
   const t0 = Date.now();
   const signal = opts.signal || null;
@@ -171,7 +161,7 @@ async function rawChatComplete(messages, opts = {}) {
         });
         res.on('end', () => {
           if (res.statusCode !== 200) {
-            finish(new Error(`HTTP ${res.statusCode}: ${opts.provider ? 'внешний провайдер' : data.slice(0, 500)}`));
+            finish(errorForStatus(res.statusCode, data.slice(0, 500)));
             return;
           }
           let parsed;
@@ -206,7 +196,7 @@ async function rawChatComplete(messages, opts = {}) {
 
 function rawChatStream(messages, opts = {}) {
   return new Promise((resolve, reject) => {
-    const { body, originalName, transport, url, headers } = completionRequest(messages, opts, true);
+    const { body, originalName, transport, url, headers, errorForStatus } = completionRequest(messages, opts, true);
     if (!opts.provider && !ollama.enabled(eng()) && typeof opts.thinking === 'boolean') body.thinking = opts.thinking;
     body.stream_options = { include_usage: true };
     if (!opts.provider && !ollama.enabled(eng()) && opts.onWorkspaceMetrics) body.timings_per_token = true;
@@ -329,8 +319,8 @@ function rawChatStream(messages, opts = {}) {
         if (res.statusCode !== 200) {
           let errd = '';
           res.on('data', (c) => { if (!opts.provider && errd.length < 8192) errd += c.toString().slice(0, 8192 - errd.length); });
-          res.on('end', () => finish(new Error(`HTTP ${res.statusCode}: ${opts.provider ? 'внешний провайдер' : errd}`)));
-          res.on('error', () => finish(new Error(`HTTP ${res.statusCode}`)));
+          res.on('end', () => finish(errorForStatus(res.statusCode, errd)));
+          res.on('error', () => finish(errorForStatus(res.statusCode, '')));
           return;
         }
         let buffer = '';

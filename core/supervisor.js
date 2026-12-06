@@ -100,8 +100,13 @@ async function reconcileEngine() {
   const desired = st.desired || 'off';
 
   if (desired === 'on') {
+    if (es.code === require('./engine-http').code) {
+      if (st.lastError !== es.error) writeState({ ...st, lastError: es.error });
+      return;
+    }
     if (es.running && (es.modelLoaded || es.mode === 'ollama')) {
-      if (!st.lastReady) {
+      if (!st.lastReady || st.lastError) {
+        st.lastError = null;
         st.lastReady = Date.now();
         writeState(st);
       }
@@ -121,7 +126,7 @@ async function reconcileEngine() {
       const s = r && r.status;
       const ready = !!(s && s.running && (s.modelLoaded || s.mode === 'ollama'));
       st.lastReady = ready ? Date.now() : null;
-      st.lastError = ready ? null : s ? 'статус после start: ' + JSON.stringify(s) : 'нет статуса';
+      st.lastError = ready ? null : s?.error || (s ? 'статус после start: ' + JSON.stringify(s) : 'нет статуса');
     } catch (e) {
       st.lastError = String(e);
     }
@@ -154,6 +159,7 @@ async function run() {
   process.on('SIGINT', stopHandler);
   process.on('SIGTERM', stopHandler);
   while (!stopping) {
+    config.resetConfig();
     try { await tick(); } catch (e) { logEvent('tick-error', { error: String(e) }); }
     await new Promise((r) => setTimeout(r, tickMs));
   }

@@ -7,7 +7,6 @@ const { execFile } = require('node:child_process');
 const { performance } = require('node:perf_hooks');
 const { scrub, errorsFile } = require('../core/error-log');
 const config = require('../core/config');
-const net = require('../core/net');
 const { createApprovalQueue } = require('./approval');
 
 // read-only инструменты авто-одобряются (mode «allow»), если пользователь не
@@ -505,14 +504,8 @@ function createContextProbe(onCapabilities = () => {}) {
     }
     if (!identity || Date.now() < next) return context;
     next = Date.now() + 30000;
-    const host = engine.host.includes(':') && !engine.host.startsWith('[') ? '[' + engine.host + ']' : engine.host;
-    let target;
-    try { target = new URL('http://' + host + ':' + engine.port + '/props'); } catch { return null; }
-    target.searchParams.set('model', engine.model);
-    net.httpJson('GET', target.href, {
-      timeoutMs: 2500,
-      headers: { Authorization: 'Bearer ' + config.getConfig().engine.apiKey },
-    }).then((result) => {
+    const http = require('../core/engine-http');
+    http.get({ ...http.current(), host: engine.host, port: engine.port }, '/props?model=' + encodeURIComponent(engine.model), 2500).then((result) => {
       if (key === identity) {
         const generation = result.data?.default_generation_settings;
         context = asNumber(generation?.n_ctx);

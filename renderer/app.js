@@ -1820,33 +1820,102 @@ $('#ollama-model').onchange = () => run(async () => {
 });
 
 const engineTemplate = {
-  name: 'Пользовательский WSL', type: 'wsl', distro: 'Ubuntu', executable: '/home/user/launch-model',
-  cwd: '', model: '', args: [], env: {}, host: '127.0.0.1', port: 8003, modelId: '', contextSize: null,
-  readyTimeoutSec: 300, keyRef: '', autoStart: false,
+  name: '', type: 'wsl', distro: 'Ubuntu-24.04', executable: '', cwd: '', model: '', args: [], env: {},
+  host: '127.0.0.1', port: 8003, modelId: '', contextSize: null, readyTimeoutSec: 300, keyRef: '', autoStart: false,
 };
-$('#engine-profile-json').value = JSON.stringify(engineTemplate, null, 2);
+const engineForm = $('#engine-profile-form');
+const engineFields = ['name', 'type', 'distro', 'executable', 'cwd', 'model', 'host', 'modelId', 'container', 'dockerContext'];
+const engineNumbers = ['port', 'contextSize', 'readyTimeoutSec'];
+let engineEntries = {};
+let editingEngine = '';
+let advancedEngine = engineTemplate;
+
+function refreshEngineForm() {
+  const type = engineForm.elements.type.value;
+  for (const label of engineForm.querySelectorAll('[data-engine-types]')) label.hidden = !label.dataset.engineTypes.split(' ').includes(type);
+  $('#engine-profile-key-label').hidden = engineForm.elements.keyRef.value !== 'profile';
+  $('#engine-save-key').hidden = !editingEngine;
+}
+
+function editEngine(id) {
+  editingEngine = id;
+  advancedEngine = { ...engineTemplate, ...engineEntries[id] };
+  for (const name of [...engineFields, ...engineNumbers, 'keyRef']) engineForm.elements[name].value = advancedEngine[name] ?? '';
+  engineForm.elements.autoStart.checked = advancedEngine.autoStart;
+  $('#engine-profile-key').value = '';
+  $('#engine-profile-advanced').open = false;
+  const { keyRef, ...json } = advancedEngine;
+  $('#engine-profile-json').value = JSON.stringify(json, null, 2);
+  refreshEngineForm();
+}
+
+function engineProfileDraft() {
+  const draft = { ...advancedEngine, keyRef: engineForm.elements.keyRef.value, autoStart: engineForm.elements.autoStart.checked };
+  for (const name of engineFields) draft[name] = engineForm.elements[name].value;
+  for (const name of engineNumbers) draft[name] = engineForm.elements[name].value === '' ? undefined : engineForm.elements[name].valueAsNumber;
+  return draft;
+}
+
 async function loadEngineProfiles() {
   const result = await invoke('engine:profiles');
   if (!result?.entries) return;
+  engineEntries = result.entries;
   const select = $('#engine-profile');
   select.replaceChildren(new Option('Прежняя конфигурация', ''),
-    ...Object.entries(result.entries).map(([id, profile]) => new Option(profile.name, id)));
+    ...Object.entries(engineEntries).map(([id, profile]) => new Option(profile.name, id)));
   select.value = result.active;
+  editEngine(result.active);
 }
+$('#engine-profile').onchange = () => editEngine($('#engine-profile').value);
+$('#engine-new-profile').onclick = () => editEngine('');
+engineForm.elements.type.onchange = () => {
+  const type = engineForm.elements.type.value;
+  const port = engineForm.elements.port;
+  if (!port.value || [8003, 11434].includes(port.valueAsNumber)) port.value = type.includes('ollama') ? 11434 : 8003;
+  refreshEngineForm();
+};
+engineForm.elements.keyRef.onchange = refreshEngineForm;
+$('#engine-profile-advanced').querySelector('summary').onclick = () => {
+  if ($('#engine-profile-advanced').open) return;
+  const { keyRef, ...draft } = engineProfileDraft();
+  $('#engine-profile-json').value = JSON.stringify(draft, null, 2);
+};
+$('#engine-profile-json').onchange = () => {
+  try {
+    const json = JSON.parse($('#engine-profile-json').value);
+    const { apiKey, keyRef, ...allowed } = json;
+    if (apiKey !== undefined || keyRef !== undefined) throw new Error('Для авторизации используйте отдельное поле');
+    advancedEngine = allowed;
+    for (const name of [...engineFields, ...engineNumbers]) engineForm.elements[name].value = allowed[name] ?? '';
+    engineForm.elements.autoStart.checked = allowed.autoStart === true;
+    refreshEngineForm();
+  } catch (error) { $('#engine-note').textContent = error.message; }
+};
 $('#engine-select-profile').onclick = () => run(async () => {
   const result = await invoke('engine:profiles', { action: 'select', id: $('#engine-profile').value });
   $('#engine-note').textContent = result.ok ? 'Профиль применён' : result.error;
-  await loadEngineProfiles();
-  await loadOllamaModels();
+  if (result.ok) { await loadEngineProfiles(); await loadOllamaModels(); }
 });
-$('#engine-save-profile').onclick = () => run(async () => {
-  let profile;
-  try { profile = JSON.parse($('#engine-profile-json').value); }
-  catch { $('#engine-note').textContent = 'Проверьте JSON профиля'; return; }
-  const result = await invoke('engine:profiles', { action: 'save', profile });
-  $('#engine-note').textContent = result.ok ? 'Профиль сохранён. Выберите его в списке.' : result.error;
-  await loadEngineProfiles();
-});
+
+async function saveEngineProfile(action) {
+  const key = $('#engine-profile-key');
+  const profile = engineProfileDraft();
+  if (action === 'save' && $('#engine-profile-advanced').open) {
+    try { JSON.parse($('#engine-profile-json').value); }
+    catch { $('#engine-note').textContent = 'Проверьте JSON профиля'; return; }
+  }
+  const result = await invoke('engine:profiles', { action, id: editingEngine, profile,
+    keyRef: profile.keyRef, apiKey: profile.keyRef === 'profile' ? key.value : undefined });
+  key.value = '';
+  $('#engine-note').textContent = result.ok ? 'Настройки профиля сохранены' : result.error;
+  if (result.ok) await loadEngineProfiles();
+}
+engineForm.onsubmit = (event) => {
+  event.preventDefault();
+  run(() => saveEngineProfile('save'));
+};
+$('#engine-save-key').onclick = () => run(() => saveEngineProfile('credentials'));
+editEngine('');
 
 async function engineAction(action) {
   if (action === 'journal') {

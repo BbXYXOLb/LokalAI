@@ -13,6 +13,8 @@ const { settings: orchestrationSettings, projectBudget, chatIntent, shouldPlan }
 const { createProjectOrchestration, sandboxRoot, access: projectAccess, checkReadiness, androidBuildRequested, discover: discoverAndroid } = require('./project-orchestration');
 const engine = require('../core/engine');
 const engineProfiles = require('../core/engine-profiles');
+const engineCredentials = require('../core/engine-credentials');
+const engineHttp = require('../core/engine-http');
 let enginePhase = null;
 const sup = require('../core/supervisor');
 const llm = require('../core/llm');
@@ -875,6 +877,7 @@ function registerIpc() {
       store.saveIntent(convId, draft);
       return { ok: true, mode, draft };
     } catch (error) {
+      if (!controller.signal.aborted && error.code === engineHttp.code) return { ok: false, code: error.code, error: error.message };
       return { ok: false, error: controller.signal.aborted ? 'Интерпретация отменена' : 'Модель не сформировала корректное техническое задание' };
     } finally { if (currentAbort === controller) currentAbort = null; }
   });
@@ -1251,7 +1254,7 @@ function registerIpc() {
   for (const action of ['start', 'stop', 'restart', 'check']) {
     handle('engine:' + action, (evt) => fromMainFrame(evt) ? controlEngine(action) : { ok: false });
   }
-  handle('engine:journal', (evt) => {
+  handle('engine:journal', async (evt) => {
     if (!fromMainFrame(evt)) return { ok: false };
     const mode = engine.currentMode();
     const file = path.join(config.ROOT, 'data', ['local', 'native-llama', 'native-ollama'].includes(mode) ? 'local-server.log' :
@@ -1266,8 +1269,15 @@ function registerIpc() {
         text = bytes.toString('utf8');
       } finally { fs.closeSync(fd); }
     }
-    const key = config.getConfig().engine.apiKey;
-    if (key) text = text.replaceAll(key, '[скрыто]');
+    if (!text && mode === 'wsl') {
+      const file = engine.wslProjectRoot() + '/data/llama-server.log';
+      const result = await engine.wslShell("tail -c 24000 -- " + engineProfiles.quote(file), { timeoutMs: 3500 });
+      text = result.ok ? result.stdout : 'Журнал WSL ещё недоступен. ' + (result.stderr || result.error || '').slice(-500);
+    }
+    const cfg = config.getConfig();
+    for (const key of new Set([cfg.engine.apiKey, cfg.engineProfiles?.legacy?.apiKey, engineHttp.current().apiKey])) {
+      if (key) text = text.replaceAll(key, '[скрыто]');
+    }
     return { ok: true, text: delegation?.redact(text) ?? text };
   });
   handle('engine:profiles', async (evt, input) => {
@@ -1281,24 +1291,42 @@ function registerIpc() {
           const saved = cfg.engineProfiles || {};
           const entries = { ...saved.entries };
           const active = saved.active || '';
-          if (input.action === 'save') {
-            const profile = engineProfiles.validate(input.profile);
-            const id = /^[a-f0-9-]{36}$/.test(input.id || '') && Object.hasOwn(entries, input.id) ? input.id : randomUUID();
-            if (id === active) throw new Error('Для редактирования снимите выбор профиля');
+          const credentials = { ...saved.credentials };
+          if (['save', 'credentials'].includes(input.action)) {
+            const id = Object.hasOwn(entries, input.id) ? input.id : randomUUID();
+            if (input.action === 'credentials' && !Object.hasOwn(entries, input.id)) throw new Error('Сначала сохраните профиль');
+            if (input.action === 'save' && id === active) throw new Error('Для изменения параметров запуска снимите выбор профиля. Ключ можно изменить сразу.');
+            const previous = entries[id];
+            const profile = engineProfiles.validate(input.action === 'credentials' ? { ...previous, keyRef: input.keyRef } : input.profile);
+            if (input.apiKey) {
+              if (profile.keyRef !== 'profile') throw new Error('Выберите отдельный защищённый ключ для профиля');
+              credentials[id] = engineCredentials.protect(input.apiKey);
+            }
+            if (profile.keyRef === 'profile' && !credentials[id]) throw new Error('Введите API-ключ профиля');
             entries[id] = profile;
-            cfg.engineProfiles = { ...saved, entries };
+            if (id === active) {
+              // Restore the original legacy source when switching back from a protected key.
+              cfg.engine = { ...cfg.engine, profile, apiKey: engineCredentials.legacyAllowed(profile) ?
+                cfg.engine.apiKey || saved.legacy?.apiKey || '' : '' };
+            }
+            cfg.engineProfiles = { ...saved, entries, credentials };
           } else if (input.action === 'select') {
             if (input.id && !Object.hasOwn(entries, input.id)) throw new Error('Нет такого профиля');
             if (input.id === active) return;
             const state = await engine.status();
             if (state.owned || engine.readState().wslLease) throw new Error('Сначала остановите запущенный LokalAI движок');
-            const legacy = active ? saved.legacy : cfg.engine;
-            cfg.engineProfiles = { entries, active: input.id || '', legacy: input.id ? legacy : undefined };
+            const legacy = active ? { ...saved.legacy } : cfg.engine;
+            if (active && engineCredentials.legacyAllowed(entries[active] || cfg.engine.profile || {}) && cfg.engine.apiKey) {
+              legacy.apiKey = cfg.engine.apiKey;
+            }
+            cfg.engineProfiles = { ...saved, entries, credentials, active: input.id || '', legacy: input.id ? legacy : undefined };
             cfg.engine = input.id ? engineProfiles.effective(entries[input.id], legacy) : legacy;
           } else throw new Error('Неизвестное действие');
           try { config.saveConfig(); } catch (error) { config.resetConfig(); throw error; }
+          engineHttp.retry(engineHttp.current());
         }, { wait: 0 });
-      } finally { engineSwitching = false; }
+      } catch (error) { return { ok: false, error: error.message }; }
+      finally { engineSwitching = false; }
     }
     return { ok: true, active: cfg.engineProfiles?.active || '', entries: cfg.engineProfiles?.entries || {} };
   });
@@ -1521,6 +1549,7 @@ function registerIpc() {
       };
     } catch (e) {
       if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
+      if (e.code === engineHttp.code) return { ok: false, code: e.code, error: e.message, convId };
       const diagnostic = diagnose(e, e.phase || 'submission', { convId });
       return { ok: false, error: diagnostic.message, diagnostic, convId };
     } finally {
@@ -1965,8 +1994,8 @@ async function controlEngine(action) {
   }
   if (action === 'check') {
     try {
-      const status = await engine.status();
-      return { ok: status.modelLoaded, status, error: status.modelLoaded ? undefined : 'API не подтвердил готовность модели' };
+      const status = await engine.status({ retryAuth: true });
+      return { ok: status.modelLoaded, status, code: status.code, error: status.error || (status.modelLoaded ? undefined : 'API не подтвердил готовность модели') };
     } catch { return { ok: false, error: 'API двигателя недоступен' }; }
   }
   if (engineSwitching || currentAbort || runningProject || ollamaUpdating || modelDownload) {
@@ -1977,6 +2006,10 @@ async function controlEngine(action) {
   try {
     return await telegramGate.gate(async () => {
       const state = sup.readState();
+      if (action === 'restart') {
+        const status = await engine.status();
+        if (status.code) { phase(null); return { ok: false, status, code: status.code, error: status.error }; }
+      }
       if (action !== 'start') {
         phase('Остановка');
         sup.writeState({ ...state, desired: 'off', starting: false });
@@ -1992,6 +2025,11 @@ async function controlEngine(action) {
       phase('Запуск движка · ожидание готовности API');
       const result = await engine.start();
       const status = result.status;
+      if (status?.code) {
+        if (result.started) sup.writeState({ ...state, desired: 'on', managed: true, lastError: status.error });
+        phase(null);
+        return { ok: false, status, code: status.code, error: status.error };
+      }
       if (!status?.modelLoaded) throw new Error(status?.running ? 'Сервер отвечает. Выберите доступную модель.' : 'Модель не ответила. Проверьте журнал.');
       sup.writeState({ ...sup.readState(), desired: 'on', managed: result.started === true, restarts: 0, lastError: null, lastReady: Date.now() });
       phase(null);
@@ -2008,6 +2046,7 @@ async function autoStartEngine() {
   if (!cfg.engine || !cfg.engine.autoStart) return;
   try {
     const st = await engine.status();
+    if (st.code) return;
     if (st.running && st.modelLoaded) {
       console.log('[lokalai] движок уже работает');
       return;
@@ -2133,6 +2172,7 @@ async function restoreBackgroundProject() {
       ['running', 'paused'].includes(run.status));
   if (!candidate || remoteConversation(candidate.convId)) return;
   for (let attempt = 0; attempt < 12 && !quitting; attempt++) {
+    if (engineHttp.failure(engineHttp.current())) return;
     if (candidate.backgroundDeadlineAt <= Date.now() || await llm.health()) {
       if (currentAbort || quitting || useRemoteChat(false)) return;
       const run = projectOrchestration.get(candidate.convId);

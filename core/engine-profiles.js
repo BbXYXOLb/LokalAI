@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('node:path');
+const { legacyAllowed } = require('./engine-credentials');
 const types = ['wsl', 'native-llama', 'native-ollama', 'docker-ollama', 'external'];
 const quote = (value) => "'" + String(value).replaceAll("'", "'\\''") + "'";
 
@@ -10,8 +11,13 @@ function validate(input) {
   }
   const clean = { name: input.name.trim(), type: input.type };
   const host = input.host || '127.0.0.1';
+  if (typeof host !== 'string') throw new Error('Некорректный адрес API');
   if (!/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}$/.test(host) ||
       (input.type !== 'external' && !['127.0.0.1', 'localhost'].includes(host))) throw new Error('Некорректный адрес API');
+  if (input.keyRef != null && !['', 'none', 'legacy', 'profile'].includes(input.keyRef)) throw new Error('Некорректный источник ключа');
+  if (input.keyRef === 'profile' && input.type === 'external' && !['127.0.0.1', 'localhost'].includes(host)) {
+    throw new Error('Ключ профиля доступен только на localhost: этот движок использует HTTP');
+  }
   if (input.keyRef === 'legacy' && input.type === 'external' && !['127.0.0.1', 'localhost'].includes(host)) {
     throw new Error('Ссылка на локальный API-ключ доступна только для localhost');
   }
@@ -40,14 +46,14 @@ function validate(input) {
   }
   if (input.contextSize != null && (!Number.isSafeInteger(input.contextSize) || input.contextSize < 256 || input.contextSize > 1048576)) throw new Error('Некорректный контекст');
   return { ...clean, host, port, args: values.slice(), env: Object.fromEntries(Object.entries(env)), readyTimeoutSec: timeout,
-    contextSize: input.contextSize ?? null, autoStart: input.autoStart === true, keyRef: input.keyRef === 'legacy' ? 'legacy' : '' };
+    contextSize: input.contextSize ?? null, autoStart: input.autoStart === true, keyRef: input.keyRef || '' };
 }
 
 function effective(profile, legacy) {
   const ollama = profile.type.endsWith('ollama');
   return { ...legacy, localGguf: null, profile, external: profile.type === 'external',
     backend: ollama ? 'ollama' : 'llama', host: profile.host, port: profile.port, modelId: profile.modelId,
-    distro: profile.distro, apiKey: profile.keyRef === 'legacy' ? legacy.apiKey : '',
+    distro: profile.distro, apiKey: legacyAllowed(profile) ? legacy.apiKey : '',
     container: profile.container || (profile.type === 'docker-ollama' ? 'lokalai-ollama' : null),
     dockerContext: profile.dockerContext || (profile.type === 'docker-ollama' && process.platform === 'win32' ? 'desktop-linux' : undefined),
     readyTimeoutSec: profile.readyTimeoutSec, contextSize: profile.contextSize ?? legacy.contextSize, autoStart: profile.autoStart };
@@ -82,4 +88,4 @@ function wslStop(token, pidFile) {
   ].join('\n');
 }
 
-module.exports = { validate, effective, wslLaunch, wslStop };
+module.exports = { validate, effective, wslLaunch, wslStop, quote };
