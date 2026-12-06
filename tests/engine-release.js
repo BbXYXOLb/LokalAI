@@ -40,7 +40,7 @@ test('release versions remain stable across reruns and publication depends on th
   assert.notEqual(buildVersion('0.4.0-rc.1', 'rc', 125), buildVersion('0.4.0-rc.1', 'rc', 126));
   assert.throws(() => buildVersion('0.4.0', 'stable', 125));
   const workflow = fs.readFileSync(require.resolve('../.github/workflows/windows-release.yml'), 'utf8');
-  assert.match(workflow, /publish:[\s\S]*needs: build/);
+  assert.match(workflow, /publish:[\s\S]*needs: \[build, package\]/);
   assert.match(workflow, /build:[\s\S]*runs-on: windows-latest[\s\S]*npm test/);
   assert.match(workflow, /git merge-base --is-ancestor HEAD origin\/main/);
   assert.match(workflow, /gh release create[^\n]*--draft/);

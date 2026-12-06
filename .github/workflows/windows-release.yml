@@ -18,9 +18,6 @@ permissions:
 
 jobs:
   build:
-    outputs:
-      tag: ${{ steps.version.outputs.tag }}
-      sha: ${{ steps.version.outputs.sha }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -125,6 +122,20 @@ jobs:
           npx playwright install chromium
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run test:browser-attachments
+  package:
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: Assign release version
         id: version
         if: github.event_name != 'pull_request'
@@ -152,30 +163,42 @@ jobs:
           RELEASE_SHA: ${{ steps.version.outputs.sha }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          ./installer/Build-Release.ps1
-          node core/update-package.js . release/LokalAI-Update-win-x64.json.gz
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $assets = @(Get-ChildItem release -File | Where-Object Name -ne 'SHA256SUMS.txt' | ForEach-Object {
-            @{ name = $_.Name; size = $_.Length; sha256 = (Get-FileHash $_.FullName).Hash.ToLowerInvariant() }
-          })
-          $manifest = @{ version = $env:RELEASE_VERSION; gitSha = $env:RELEASE_SHA; assets = $assets }
-          $manifest | ConvertTo-Json -Depth 4 | Set-Content release/update-manifest.json -Encoding utf8
-          (Get-Content CHANGELOG.md -Raw) | Set-Content release/CHANGELOG.md -Encoding utf8
-          @(
-            "LokalAI $env:RELEASE_VERSION"
-            "Git SHA: $env:RELEASE_SHA"
-            'Passed: npm test, Electron, configuration migration and Windows installer checks.'
-            'Hardware GPU, physical microphone and Android emulator were not tested by this runner.'
-          ) | Set-Content release/TEST-REPORT.txt -Encoding utf8
-          $files = Get-ChildItem release -File | Where-Object Name -ne 'SHA256SUMS.txt'
-          $files | ForEach-Object {
-            '{0}  {1}' -f (Get-FileHash $_.FullName).Hash.ToLowerInvariant(), $_.Name
-          } | Set-Content release/SHA256SUMS.txt -Encoding ascii
-          $fixture = Join-Path $env:RUNNER_TEMP 'lokalai-package-audit'
-          Expand-Archive release/LokalAI-Setup-win-x64.zip $fixture
-          node tests/packaged-telegram.cjs $fixture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-Content release/SHA256SUMS.txt | Add-Content $env:GITHUB_STEP_SUMMARY
+          try {
+            ./installer/Build-Release.ps1 2>&1 | Tee-Object -FilePath installer-build.log
+            if (!(Test-Path release/LokalAI-Setup-win-x64.exe)) { throw 'NSIS output is missing' }
+            node core/update-package.js . release/LokalAI-Update-win-x64.json.gz
+            if ($LASTEXITCODE -ne 0) { throw "Node exited with code $LASTEXITCODE" }
+            $assets = @(Get-ChildItem release -File | Where-Object Name -ne 'SHA256SUMS.txt' | ForEach-Object {
+              @{ name = $_.Name; size = $_.Length; sha256 = (Get-FileHash $_.FullName).Hash.ToLowerInvariant() }
+            })
+            $manifest = @{ version = $env:RELEASE_VERSION; gitSha = $env:RELEASE_SHA; assets = $assets }
+            $manifest | ConvertTo-Json -Depth 4 | Set-Content release/update-manifest.json -Encoding utf8
+            (Get-Content CHANGELOG.md -Raw) | Set-Content release/CHANGELOG.md -Encoding utf8
+            @(
+              "LokalAI $env:RELEASE_VERSION"
+              "Git SHA: $env:RELEASE_SHA"
+              'Passed: npm test, Electron, configuration migration and Windows installer checks.'
+              'Hardware GPU, physical microphone and Android emulator were not tested by this runner.'
+            ) | Set-Content release/TEST-REPORT.txt -Encoding utf8
+            $notes = "# LokalAI $env:RELEASE_VERSION" + [Environment]::NewLine + [Environment]::NewLine +
+              (Get-Content release/TEST-REPORT.txt -Raw) + [Environment]::NewLine +
+              ((Get-Content CHANGELOG.md -TotalCount 22) -join [Environment]::NewLine)
+            $notes | Set-Content release/RELEASE-NOTES.md -Encoding utf8
+            $files = Get-ChildItem release -File | Where-Object Name -ne 'SHA256SUMS.txt'
+            $files | ForEach-Object {
+              '{0}  {1}' -f (Get-FileHash $_.FullName).Hash.ToLowerInvariant(), $_.Name
+            } | Set-Content release/SHA256SUMS.txt -Encoding ascii
+            $fixture = Join-Path $env:RUNNER_TEMP 'lokalai-package-audit'
+            Expand-Archive release/LokalAI-Setup-win-x64.zip $fixture
+            node tests/packaged-telegram.cjs $fixture
+            if ($LASTEXITCODE -ne 0) { throw "Node exited with code $LASTEXITCODE" }
+            Get-Content release/SHA256SUMS.txt | Add-Content $env:GITHUB_STEP_SUMMARY
+          } catch {
+            $log = if (Test-Path installer-build.log) { Get-Content installer-build.log -Tail 18 }
+            $text = ((($_ | Out-String) + ($log -join "`n")).Trim()).Replace('%','%25').Replace("`r",'').Replace("`n",'%0A')
+            Write-Output "::error::$text"
+            throw
+          }
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'pull_request'
         with:
@@ -186,8 +209,8 @@ jobs:
   publish:
     if: github.event_name != 'pull_request'
     concurrency:
-      group: windows-release-${{ needs.build.outputs.tag }}
-    needs: build
+      group: windows-release-${{ needs.package.outputs.tag }}
+    needs: [build, package]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -202,8 +225,8 @@ jobs:
       - name: Publish validated release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
-          RELEASE_SHA: ${{ needs.build.outputs.sha }}
+          RELEASE_TAG: ${{ needs.package.outputs.tag }}
+          RELEASE_SHA: ${{ needs.package.outputs.sha }}
         run: |
           set -euo pipefail
           (cd release && sha256sum --check SHA256SUMS.txt)
@@ -217,7 +240,7 @@ jobs:
           flags=()
           [[ "$RELEASE_TAG" != *-* ]] || flags+=(--prerelease --latest=false)
           if ! gh release view "$RELEASE_TAG" --json isDraft >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --verify-tag --draft "${flags[@]}" --notes-file release/TEST-REPORT.txt
+            gh release create "$RELEASE_TAG" --verify-tag --draft "${flags[@]}" --notes-file release/RELEASE-NOTES.md
           fi
           draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')
           existing=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
