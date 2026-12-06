@@ -26,6 +26,10 @@ async function main() {
   let intentRequests = 0;
   const server = createServer(async (req, res) => {
     const route = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (route !== '/inference' && req.headers.authorization !== 'Bearer electron-fixture') {
+      return res.writeHead(401).end('Invalid API Key');
+    }
+    if (route === '/v1/models') return res.end('{"data":[{"id":"mock-model"}]}');
     if (route === '/health') return res.end('{"status":"ok"}');
     if (route === '/props') return res.end('{"default_generation_settings":{"n_ctx":16384}}');
     if (route === '/inference') {
@@ -59,7 +63,7 @@ async function main() {
     await fs.symlink(path.join(root, 'node_modules'), path.join(copy, 'node_modules'), 'junction');
     const configFile = path.join(copy, 'config', 'config.json');
     const cfg = JSON.parse(await fs.readFile(configFile));
-    Object.assign(cfg.engine, { autoStart: false, mode: 'llama', port: server.address().port, modelId: 'mock-model' });
+    Object.assign(cfg.engine, { autoStart: false, mode: 'llama', apiKey: 'electron-fixture', port: server.address().port, modelId: 'mock-model' });
     cfg.voice = { port: server.address().port, wake: true };
     cfg.intent = { mode: 'review' };
     await fs.writeFile(configFile, JSON.stringify(cfg));
@@ -72,6 +76,23 @@ async function main() {
     page.setDefaultTimeout(15000);
     await page.getByText('Чем помочь?').waitFor();
     await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await page.evaluate(() => window.SettingsCenter.choose('models'));
+    await page.getByText('Профили запуска', { exact: true }).click();
+    const form = page.locator('#engine-profile-form');
+    await form.getByLabel('Название').fill('WSL fixture');
+    await form.getByLabel('Абсолютный путь').fill('/home/user/launch-fixture');
+    await form.getByLabel('Порт', { exact: true }).fill(String(server.address().port));
+    await form.getByLabel('Идентификатор модели').fill('mock-model');
+    await form.getByLabel('Авторизация').selectOption('legacy');
+    await form.getByRole('button', { name: 'Сохранить профиль' }).click();
+    await page.locator('#engine-profile option').filter({ hasText: 'WSL fixture' }).waitFor({ state: 'attached' });
+    await page.locator('#engine-profile').selectOption({ label: 'WSL fixture' });
+    await page.getByRole('button', { name: 'Применить профиль' }).click();
+    await page.locator('#engine-note').getByText('Профиль применён').waitFor();
+    assert.equal((await page.evaluate(() => window.api.invoke('engine:check'))).status.model, 'mock-model');
+    await page.locator('#engine-profile').selectOption({ label: 'WSL fixture' });
+    await form.getByLabel('Авторизация').selectOption('profile');
+    assert.equal(await form.getByLabel('API-ключ профиля').getAttribute('type'), 'password');
     await page.getByLabel('Поиск настроек').fill('Top K');
     await page.locator('#settings-content').getByRole('button', { name: 'Контекст и генерация' }).waitFor();
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
