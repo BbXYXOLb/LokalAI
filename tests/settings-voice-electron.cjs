@@ -80,7 +80,7 @@ async function main() {
     await page.getByText('Профили запуска', { exact: true }).click();
     const form = page.locator('#engine-profile-form');
     await form.getByLabel('Название').fill('WSL fixture');
-    await form.getByLabel('Абсолютный путь').fill('/home/user/launch-fixture');
+    await form.getByLabel('Скрипт или исполняемый файл (абсолютный путь)', { exact: true }).fill('/home/user/launch-fixture');
     await form.getByLabel('Порт', { exact: true }).fill(String(server.address().port));
     await form.getByLabel('Идентификатор модели').fill('mock-model');
     await form.getByLabel('Авторизация').selectOption('legacy');
