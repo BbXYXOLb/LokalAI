@@ -26,7 +26,8 @@ try {
     $version = (Get-Content (Join-Path $source 'package.json') -Raw | ConvertFrom-Json).version
     if ($version -notmatch '^\d+\.\d+\.\d+(?:-(rc|nightly)\.\d+)?$') { throw 'Unsupported app version' }
     $fileVersion = ($version -replace '-.*$', '') + '.0'
-    & $compiler "${flag}OUTPUT=$exe" "${flag}PAYLOAD=$stage" "${flag}APP_VERSION=$version" "${flag}FILE_VERSION=$fileVersion" (Join-Path $PSScriptRoot 'Setup.nsi')
+    $payloadGlob = Join-Path $stage '*'
+    & $compiler "${flag}OUTPUT=$exe" "${flag}PAYLOAD_GLOB=$payloadGlob" "${flag}APP_VERSION=$version" "${flag}FILE_VERSION=$fileVersion" (Join-Path $PSScriptRoot 'Setup.nsi')
     if ($LASTEXITCODE -ne 0 -or !(Test-Path $exe)) { throw 'NSIS build failed' }
     $zip = Join-Path $output 'LokalAI-Setup-win-x64.zip'
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force

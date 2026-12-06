@@ -177,7 +177,7 @@ jobs:
             @(
               "LokalAI $env:RELEASE_VERSION"
               "Git SHA: $env:RELEASE_SHA"
-              'Passed: npm test, Electron, configuration migration and Windows installer checks.'
+              'Publication requires npm test, Electron, configuration migration and Windows installer checks to pass.'
               'Hardware GPU, physical microphone and Android emulator were not tested by this runner.'
             ) | Set-Content release/TEST-REPORT.txt -Encoding utf8
             $notes = "# LokalAI $env:RELEASE_VERSION" + [Environment]::NewLine + [Environment]::NewLine +
