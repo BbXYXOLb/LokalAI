@@ -50,9 +50,15 @@ function workspaceError(code, cause) {
 }
 
 function sandboxRoot({ initialize = false, manager } = {}) {
-  const root = config.sandboxPath();
+  const configured = config.sandboxPath();
   try {
-    if (initialize && root === config.resolvePath('data/projects') && !fs.existsSync(root)) {
+    // Windows may launch the app from an 8.3 alias of its install directory.
+    // Normalize that trusted prefix while still checking every sandbox component below it.
+    const install = fs.realpathSync.native(config.ROOT);
+    const relativeRoot = path.relative(config.ROOT, configured);
+    const inInstall = relativeRoot !== '..' && !relativeRoot.startsWith('..' + path.sep) && !path.isAbsolute(relativeRoot);
+    const root = inInstall ? path.resolve(install, relativeRoot) : configured;
+    if (initialize && root === path.join(install, 'data', 'projects') && !fs.existsSync(root)) {
       const parent = path.dirname(root);
       if (path.relative(parent, fs.realpathSync.native(parent)) !== '') throw workspaceError('SANDBOX_INVALID');
       manager.protect(root, 'create');
