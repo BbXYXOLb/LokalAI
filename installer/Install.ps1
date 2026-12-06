@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Model,
     [switch]$SkipDocumentDependencies,
@@ -82,7 +82,6 @@ function Choose-Model {
     }
 }
 
-if (!(Get-Command winget -ErrorAction SilentlyContinue)) { throw 'Install or update Microsoft App Installer (winget) and rerun Setup.' }
 $source = Split-Path $PSScriptRoot -Parent
 $root = Join-Path $env:LOCALAPPDATA 'LokalAI'
 $app = Join-Path $root 'app'
@@ -117,18 +116,33 @@ $progress = @{
 }
 Save-SetupProgress $resumeFile $progress
 Write-Host 'Step 1/3: Docker Desktop and Ollama'
-$result = Start-Docker $progress.RestartBoot
+$withoutDocker = $false
+do {
+    try { $result = Start-Docker $progress.RestartBoot }
+    catch {
+        Write-Warning ('Не удалось подготовить Docker или WSL: ' + $_.Exception.Message)
+        try { $choice = Read-Host '[R] Повторить, [S] установить только LokalAI, [Enter] продолжить позже' } catch { $choice = '' }
+        if ($choice -eq 'r') { continue }
+        if ($choice -eq 's') { $withoutDocker = $true; $result = 'Ready' }
+        else { $result = 'Deferred' }
+    }
+    break
+} while ($true)
 if ($result -eq 'RestartRequired') {
     $progress.RestartBoot = Get-SetupBootId
     Save-SetupProgress $resumeFile $progress
     [void](Show-DockerSetupChoice -RestartRequired)
     exit 20
 }
-if ($result -ne 'Ready') { exit 20 }
+if ($result -ne 'Ready') {
+    try { $choice = Read-Host '[S] Установить только LokalAI, [Enter] продолжить позже' } catch { $choice = '' }
+    if ($choice -ne 's') { exit 20 }
+    $withoutDocker = $true
+}
 $progress.RestartBoot = $null
 Save-SetupProgress $resumeFile $progress
 $port = if ($old) { [int]$previousOllama.port } else { 11435 }
-while ($true) {
+while (!$withoutDocker) {
     try {
         $url = Start-Ollama $port
         break
@@ -140,6 +154,7 @@ while ($true) {
         if (!(Wait-DockerEngine)) { exit 20 }
     }
 }
+if ($withoutDocker) { $Model = 'none'; $hasModel = $true }
 if (!$hasModel) {
     $Model = if ($old -and $previousOllama.modelId) { $previousOllama.modelId } elseif ($old) { 'none' } else { Choose-Model }
 }
@@ -177,7 +192,8 @@ try {
         Copy-Item (Join-Path $PSScriptRoot $helper) (Join-Path $stage 'installer')
     }
     $cache = Join-Path $root 'cache'
-    Install-Node $stage $downloads -Cache $cache
+    $installedNode = if ($old) { Join-Path $app 'runtime\node' }
+    Install-Node $stage $downloads -Cache $cache -ExistingRuntime $installedNode
     Remove-SetupDirectory $downloads
     Install-AppDependencies $stage -Cache $cache
 
@@ -188,14 +204,23 @@ try {
         Copy-Item (Join-Path $app 'runtime\tessdata') (Join-Path $stage 'runtime') -Recurse
     }
     $ollamaConfig = if ($config.engine.localGguf) { $config.engine.previousGgufEngine } else { $config.engine }
-    $ollamaConfig | Add-Member -Force -NotePropertyName backend -NotePropertyValue 'ollama'
-    $ollamaConfig | Add-Member -Force -NotePropertyName container -NotePropertyValue 'lokalai-ollama'
-    $ollamaConfig | Add-Member -Force -NotePropertyName dockerExecutable -NotePropertyValue $script:Docker
-    $ollamaConfig | Add-Member -Force -NotePropertyName dockerContext -NotePropertyValue 'desktop-linux'
-    $ollamaConfig.host = '127.0.0.1'
-    $ollamaConfig.port = $port
-    $ollamaConfig.apiKey = ''
-    $ollamaConfig.modelId = $Model
+    if (!$withoutDocker) {
+        $ollamaConfig | Add-Member -Force -NotePropertyName backend -NotePropertyValue 'ollama'
+        $ollamaConfig | Add-Member -Force -NotePropertyName container -NotePropertyValue 'lokalai-ollama'
+        $ollamaConfig | Add-Member -Force -NotePropertyName dockerExecutable -NotePropertyValue $script:Docker
+        $ollamaConfig | Add-Member -Force -NotePropertyName dockerContext -NotePropertyValue 'desktop-linux'
+        $ollamaConfig.host = '127.0.0.1'
+        $ollamaConfig.port = $port
+        $ollamaConfig.apiKey = ''
+        $ollamaConfig.modelId = $Model
+    } elseif (!$old) {
+        $ollamaConfig | Add-Member -Force -NotePropertyName backend -NotePropertyValue 'ollama'
+        $ollamaConfig.host = '127.0.0.1'
+        $ollamaConfig.port = 11434
+        $ollamaConfig.apiKey = ''
+        $ollamaConfig.modelId = ''
+        $ollamaConfig.autoStart = $false
+    }
     if (!$old) {
         $config.engine.contextSize = 8192
         $config.limits.defaultTokenBudget = 6000

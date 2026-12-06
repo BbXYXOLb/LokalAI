@@ -39,6 +39,9 @@ jobs:
             Write-Output "::error::$text"
             throw
           }
+      - name: Verify missing WinGet and Cyrillic profile paths
+        shell: pwsh
+        run: ./tests/installer-winget.ps1
       - name: Check JavaScript syntax
         shell: pwsh
         run: |
