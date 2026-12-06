@@ -32,6 +32,16 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Verify the setup privilege guard
+        shell: pwsh
+        run: |
+          try {
+            ./tests/installer-privileges.ps1
+          } catch {
+            $text = ($_ | Out-String).Trim().Replace('%','%25').Replace("`r",'').Replace("`n",'%0A')
+            Write-Output "::error::$text"
+            throw
+          }
       - name: Check JavaScript syntax
         shell: pwsh
         run: |
@@ -92,9 +102,6 @@ jobs:
       - name: Check optional cancellation and offline resume
         shell: powershell
         run: ./tests/installer-optional.ps1
-      - name: Verify the setup privilege guard
-        shell: pwsh
-        run: ./tests/installer-privileges.ps1
       - name: Check first-run Docker initialization and setup resume
         shell: powershell
         run: ./tests/installer-docker.ps1

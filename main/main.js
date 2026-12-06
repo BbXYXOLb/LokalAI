@@ -1965,7 +1965,12 @@ async function controlEngine(action) {
         phase('Остановка');
         sup.writeState({ ...state, desired: 'off', starting: false });
         const result = await engine.stop();
-        if (!result.stopped) throw new Error('Остановка не подтверждена. Внешний процесс завершите через его собственный интерфейс.');
+        if (!result.stopped) {
+          const endpoint = config.getConfig().engine;
+          if (await engine.portOpen(endpoint.host, endpoint.port)) {
+            throw new Error('Остановка не подтверждена. Внешний процесс завершите через его собственный интерфейс.');
+          }
+        }
         if (action === 'stop') { phase(null); return { ok: true, status: await engine.status() }; }
       }
       phase('Запуск движка · ожидание готовности API');

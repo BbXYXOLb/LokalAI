@@ -13,12 +13,27 @@ function Show-LokalAISetupNormalUserMessage { Write-Output 'graphic message requ
     # Deliberately omit Runtime.ps1. The installer must stop before loading it.
     $env:OS = 'Windows_NT'
     $env:PROCESSOR_ARCHITECTURE = 'AMD64'
-    $hostPath = (Get-Process -Id $PID).Path
-    $result = & $hostPath -NoProfile -File (Join-Path $fixture 'Install.ps1')
-    $exitCode = $LASTEXITCODE
-    if ($exitCode -ne 5 -or (@($result) -join "`n").Trim() -ne 'graphic message requested') {
-        throw "Elevated setup returned $exitCode. Output: $($result -join '; ')"
-    }
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = (Get-Process -Id $PID).Path
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.Arguments = '-NoLogo -NoProfile -NonInteractive -File "' + (Join-Path $fixture 'Install.ps1') + '"'
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $child.StandardOutput.ReadToEndAsync()
+        $stderr = $child.StandardError.ReadToEndAsync()
+        if (!$child.WaitForExit(20000)) {
+            $child.Kill()
+            throw 'Elevation test subprocess timed out.'
+        }
+        $outText = $stdout.GetAwaiter().GetResult()
+        $errText = $stderr.GetAwaiter().GetResult()
+        if ($child.ExitCode -ne 5 -or $outText.Trim() -ne 'graphic message requested') {
+            throw "Elevated setup returned $($child.ExitCode). Output: $outText Error: $errText"
+        }
+    } finally { $child.Dispose() }
+    Write-Output 'INSTALLER PRIVILEGE GUARD PASS'
 } finally {
     $env:OS = $oldOS
     $env:PROCESSOR_ARCHITECTURE = $oldArchitecture
