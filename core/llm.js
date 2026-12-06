@@ -24,6 +24,7 @@ function authHeaders() {
 async function health() {
   try {
     if (ollama.enabled(eng())) return (await ollama.tags(eng())).includes(eng().modelId);
+    if (eng().external) return !!(await listModels()).data?.length;
     const r = await net.httpJson('GET', `${base()}/health`, { timeoutMs: 4000 });
     return !!(r.data && r.data.status === 'ok');
   } catch (e) {

@@ -15,8 +15,9 @@ function Show-LokalAISetupNormalUserMessage { Write-Output 'graphic message requ
     $env:PROCESSOR_ARCHITECTURE = 'AMD64'
     $hostPath = (Get-Process -Id $PID).Path
     $result = & $hostPath -NoProfile -File (Join-Path $fixture 'Install.ps1')
-    if ($LASTEXITCODE -ne 5 -or $result -ne 'graphic message requested') {
-        throw 'Elevated setup must show the normal-user message and stop before loading installation code.'
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 5 -or (@($result) -join "`n").Trim() -ne 'graphic message requested') {
+        throw "Elevated setup returned $exitCode. Output: $($result -join '; ')"
     }
 } finally {
     $env:OS = $oldOS

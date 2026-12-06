@@ -1,14 +1,15 @@
 name: Windows installer
 on:
   pull_request:
-    branches: [main]
+    branches: [main, integration/autonomous-stability]
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag (for example, v0.2.0)
-        required: true
+        description: Approved stable tag on main. Leave blank for a Nightly from the selected ref.
+        required: false
         type: string
   push:
+    branches: [integration/autonomous-stability]
     tags:
       - 'v*'
 
@@ -17,17 +18,34 @@ permissions:
 
 jobs:
   build:
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      sha: ${{ steps.version.outputs.sha }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.sha }}
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Check JavaScript syntax
+        shell: pwsh
+        run: |
+          git ls-files '*.js' '*.cjs' | ForEach-Object {
+            node --check $_
+            if ($LASTEXITCODE -ne 0) { throw "Invalid JavaScript: $_" }
+          }
+      - name: Verify the Electron workflow
+        shell: pwsh
+        run: |
+          foreach ($test in @('orchestrator-electron', 'workspace-electron', 'settings-voice-electron', 'provider-electron')) {
+            node "tests/$test.cjs"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Run regression suites
         shell: pwsh
         run: |
@@ -75,7 +93,7 @@ jobs:
         shell: powershell
         run: ./tests/installer-optional.ps1
       - name: Verify the setup privilege guard
-        shell: powershell
+        shell: pwsh
         run: ./tests/installer-privileges.ps1
       - name: Check first-run Docker initialization and setup resume
         shell: powershell
@@ -100,74 +118,109 @@ jobs:
           npx playwright install chromium
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run test:browser-attachments
-  package:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
-      - name: Install NSIS
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nsis
-      - name: Build installer and checksums
-        shell: pwsh
-        run: ./installer/Build-Release.ps1
-      - name: Build in-app update asset
+      - name: Assign release version
+        id: version
+        if: github.event_name != 'pull_request'
+        shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          REQUESTED_TAG: ${{ inputs.tag || '' }}
         run: |
-          if [[ "$RELEASE_TAG" == v* ]]; then
-            test "$RELEASE_TAG" = "v$(node -p "require('./package.json').version")"
+          set -euo pipefail
+          if [[ -n "$REQUESTED_TAG" || "$GITHUB_REF" == refs/tags/* ]]; then
+            git fetch origin main
+            git merge-base --is-ancestor HEAD origin/main
+            node scripts/release-version.js stable "${REQUESTED_TAG:-$GITHUB_REF_NAME}"
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            node scripts/release-version.js nightly
+          else
+            node scripts/release-version.js rc
           fi
-          node core/update-package.js . release/LokalAI-Update-win-x64.json.gz
-      - name: Verify the installer archives
+      - name: Install NSIS
+        if: github.event_name != 'pull_request'
+        run: choco install nsis --yes --no-progress
+      - name: Build and verify Windows packages
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          RELEASE_SHA: ${{ steps.version.outputs.sha }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          cd release
-          sha256sum LokalAI-Update-win-x64.json.gz >> SHA256SUMS.txt
-          sha256sum --check SHA256SUMS.txt
-          unzip -tq LokalAI-Setup-win-x64.zip
-          fixture=$(mktemp -d)
-          unzip -q LokalAI-Setup-win-x64.zip -d "$fixture"
-          node ../tests/packaged-telegram.cjs "$fixture"
-          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          ./installer/Build-Release.ps1
+          node core/update-package.js . release/LokalAI-Update-win-x64.json.gz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $assets = @(Get-ChildItem release -File | Where-Object Name -ne 'SHA256SUMS.txt' | ForEach-Object {
+            @{ name = $_.Name; size = $_.Length; sha256 = (Get-FileHash $_.FullName).Hash.ToLowerInvariant() }
+          })
+          $manifest = @{ version = $env:RELEASE_VERSION; gitSha = $env:RELEASE_SHA; assets = $assets }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content release/update-manifest.json -Encoding utf8
+          (Get-Content CHANGELOG.md -Raw) | Set-Content release/CHANGELOG.md -Encoding utf8
+          @(
+            "LokalAI $env:RELEASE_VERSION"
+            "Git SHA: $env:RELEASE_SHA"
+            'Passed: npm test, Electron, configuration migration and Windows installer checks.'
+            'Hardware GPU, physical microphone and Android emulator were not tested by this runner.'
+          ) | Set-Content release/TEST-REPORT.txt -Encoding utf8
+          $files = Get-ChildItem release -File | Where-Object Name -ne 'SHA256SUMS.txt'
+          $files | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash $_.FullName).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content release/SHA256SUMS.txt -Encoding ascii
+          $fixture = Join-Path $env:RUNNER_TEMP 'lokalai-package-audit'
+          Expand-Archive release/LokalAI-Setup-win-x64.zip $fixture
+          node tests/packaged-telegram.cjs $fixture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content release/SHA256SUMS.txt | Add-Content $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: LokalAI-Setup-win-x64
           path: release/
+          if-no-files-found: error
 
   publish:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name != 'pull_request'
     concurrency:
-      group: windows-release-${{ inputs.tag || github.ref_name }}
-    needs: package
+      group: windows-release-${{ needs.build.outputs.tag }}
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: LokalAI-Setup-win-x64
           path: release
-      - name: Publish validated Windows release
+      - name: Publish validated release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_SHA: ${{ needs.build.outputs.sha }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]
-          files=(release/LokalAI-Setup-win-x64.exe release/LokalAI-Setup-win-x64.zip release/SHA256SUMS.txt release/LokalAI-Update-win-x64.json.gz)
-          if existing=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); then
-            for file in "${files[@]}"; do
-              if ! grep -Fxq -- "${file##*/}" <<<"$existing"; then
-                gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "$file"
-              fi
-            done
+          (cd release && sha256sum --check SHA256SUMS.txt)
+          if git ls-remote --exit-code origin "refs/tags/$RELEASE_TAG" >/dev/null; then
+            git fetch origin "refs/tags/$RELEASE_TAG"
+            test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$RELEASE_SHA"
           else
-            flags=()
-            if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${flags[@]}" "${files[@]}"
+            git tag "$RELEASE_TAG" "$RELEASE_SHA"
+            git push origin "refs/tags/$RELEASE_TAG"
           fi
-          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > published-assets.txt
-          for file in "${files[@]}"; do grep -Fxq -- "${file##*/}" published-assets.txt; done
+          flags=()
+          [[ "$RELEASE_TAG" != *-* ]] || flags+=(--prerelease --latest=false)
+          if ! gh release view "$RELEASE_TAG" --json isDraft >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --draft "${flags[@]}" --notes-file release/TEST-REPORT.txt
+          fi
+          draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')
+          existing=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
+          for file in release/*; do
+            if ! grep -Fxq -- "${file##*/}" <<<"$existing"; then
+              [[ "$draft" == true ]]
+              gh release upload "$RELEASE_TAG" "$file"
+            fi
+          done
+          if [[ "$draft" == true ]]; then
+            gh release edit "$RELEASE_TAG" --draft=false "${flags[@]}"
+          fi
+          gh release view "$RELEASE_TAG" --json url --jq '.url' >> "$GITHUB_STEP_SUMMARY"

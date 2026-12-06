@@ -12,6 +12,8 @@ const intent = require('../core/intent');
 const { settings: orchestrationSettings, projectBudget, shouldPlan, validId } = require('../core/orchestrator');
 const { createProjectOrchestration, projectRoot, access: projectAccess, checkReadiness, androidBuildRequested, discover: discoverAndroid } = require('./project-orchestration');
 const engine = require('../core/engine');
+const engineProfiles = require('../core/engine-profiles');
+let enginePhase = null;
 const sup = require('../core/supervisor');
 const llm = require('../core/llm');
 const ollama = require('../core/ollama');
@@ -209,6 +211,23 @@ let ollamaUpdating = false;
 let engineSwitching = false;
 let updateRestarting = false;
 let updates;
+
+const updateChannels = ['stable', 'rc', 'nightly'];
+const updateModes = ['notify', 'download', 'auto'];
+function updatePreferences() {
+  const saved = config.getConfig().updates || {};
+  return { channel: updateChannels.includes(saved.channel) ? saved.channel : 'stable',
+    mode: updateModes.includes(saved.mode) ? saved.mode : 'notify' };
+}
+
+async function checkPreferredUpdates() {
+  const { channel, mode } = updatePreferences();
+  const result = await updates.check(channel);
+  if (!result.supported || !result.candidate || updatePreferences().channel !== channel || updatePreferences().mode !== mode) return result;
+  if (result.state === 'available' && mode === 'download') return updates.start(false, false, true);
+  if (['available', 'downloaded'].includes(result.state) && mode === 'auto') void updates.start(false, true);
+  return result;
+}
 
 async function applyUpdateWhenIdle(start, defer) {
   const gateFile = path.join(config.ROOT, 'data', 'telegram-turn-lock.sqlite');
@@ -1054,14 +1073,26 @@ function registerIpc() {
   });
 
   handle('updates:state', (evt) => fromMainFrame(evt) ? updates.snapshot() : { ok: false });
-  handle('updates:check', (evt, channel) => fromMainFrame(evt) ? updates.check(channel) : { ok: false });
+  handle('updates:preferences', (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const cfg = config.getConfig();
+    if (input) {
+      if (!updateChannels.includes(input.channel) || !updateModes.includes(input.mode)) return { ok: false };
+      if (['checking', 'downloading', 'waiting', 'installing'].includes(updates.snapshot().state)) return { ok: false, error: 'Дождитесь окончания операции обновления' };
+      const previous = cfg.updates;
+      cfg.updates = { channel: input.channel, mode: input.mode };
+      try { config.saveConfig(); } catch (error) { cfg.updates = previous; throw error; }
+    }
+    return { ok: true, ...updatePreferences() };
+  });
+  handle('updates:check', (evt) => fromMainFrame(evt) ? checkPreferredUpdates() : { ok: false });
   handle('updates:apply', (evt, input) => fromMainFrame(evt) ? updates.start(input?.rollback === true, input?.defer === true) : { ok: false });
 
   handle('engine:status', async () => {
     const es = await engine.status();
     const ss = sup.readState();
     return {
-      engine: es,
+      engine: { ...es, phase: enginePhase, busy: Boolean(currentAbort) },
       desired: ss.desired || 'off',
       managed: !!ss.managed,
       restarts: ss.restarts || 0,
@@ -1208,34 +1239,59 @@ function registerIpc() {
   handle('engine:gguf-select', (evt) => changeGguf(evt, false));
   handle('engine:gguf-restore', (evt) => changeGguf(evt, true));
 
-  handle('engine:start', async () => {
-    if (ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь обновления Ollama' };
-    try {
-      if (config.getConfig().engine.localGguf) {
-        engineSwitching = true;
-        try {
-          const result = await telegramGate.gate(() => engine.startLocal(), { wait: 0 });
-          if (!result.status?.modelLoaded) throw new Error('llama-server не загрузил GGUF. Проверьте data/local-server.log');
-        } finally { engineSwitching = false; }
-      } else await sup.desiredOn();
-      return { ok: true };
-    } catch (e) {
-      return { ok: false, error: String(e && e.message ? e.message : e) };
+  for (const action of ['start', 'stop', 'restart', 'check']) {
+    handle('engine:' + action, (evt) => fromMainFrame(evt) ? controlEngine(action) : { ok: false });
+  }
+  handle('engine:journal', (evt) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const mode = engine.currentMode();
+    const file = path.join(config.ROOT, 'data', ['local', 'native-llama', 'native-ollama'].includes(mode) ? 'local-server.log' :
+      mode === 'wsl' ? 'llama-server.log' : 'supervisor.log');
+    let text = '';
+    if (fs.existsSync(file)) {
+      const fd = fs.openSync(file, 'r');
+      try {
+        const { size } = fs.fstatSync(fd);
+        const bytes = Buffer.alloc(Math.min(size, 24000));
+        fs.readSync(fd, bytes, 0, bytes.length, size - bytes.length);
+        text = bytes.toString('utf8');
+      } finally { fs.closeSync(fd); }
     }
+    const key = config.getConfig().engine.apiKey;
+    if (key) text = text.replaceAll(key, '[скрыто]');
+    return { ok: true, text: delegation?.redact(text) ?? text };
   });
-
-  handle('engine:stop', async () => {
-    if (ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь обновления Ollama' };
-    try {
-      if (config.getConfig().engine.localGguf) {
-        if (currentAbort) return { ok: false, error: 'Дождитесь окончания генерации' };
-        engineSwitching = true;
-        try { await telegramGate.gate(() => engine.stop(), { wait: 0 }); } finally { engineSwitching = false; }
-      } else await sup.desiredOff();
-      return { ok: true };
-    } catch (e) {
-      return { ok: false, error: String(e && e.message ? e.message : e) };
+  handle('engine:profiles', async (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const cfg = config.getConfig();
+    if (input) {
+      if (currentAbort || runningProject || engineSwitching || ollamaUpdating || modelDownload) return { ok: false, error: 'Дождитесь окончания работы' };
+      engineSwitching = true;
+      try {
+        await telegramGate.gate(async () => {
+          const saved = cfg.engineProfiles || {};
+          const entries = { ...saved.entries };
+          const active = saved.active || '';
+          if (input.action === 'save') {
+            const profile = engineProfiles.validate(input.profile);
+            const id = /^[a-f0-9-]{36}$/.test(input.id || '') && Object.hasOwn(entries, input.id) ? input.id : randomUUID();
+            if (id === active) throw new Error('Для редактирования снимите выбор профиля');
+            entries[id] = profile;
+            cfg.engineProfiles = { ...saved, entries };
+          } else if (input.action === 'select') {
+            if (input.id && !Object.hasOwn(entries, input.id)) throw new Error('Нет такого профиля');
+            if (input.id === active) return;
+            const state = await engine.status();
+            if (state.owned || engine.readState().wslLease) throw new Error('Сначала остановите запущенный LokalAI движок');
+            const legacy = active ? saved.legacy : cfg.engine;
+            cfg.engineProfiles = { entries, active: input.id || '', legacy: input.id ? legacy : undefined };
+            cfg.engine = input.id ? engineProfiles.effective(entries[input.id], legacy) : legacy;
+          } else throw new Error('Неизвестное действие');
+          try { config.saveConfig(); } catch (error) { config.resetConfig(); throw error; }
+        }, { wait: 0 });
+      } finally { engineSwitching = false; }
     }
+    return { ok: true, active: cfg.engineProfiles?.active || '', entries: cfg.engineProfiles?.entries || {} };
   });
 
   const chatSendHandler = async (payload, controller, convId, remoteSafe, routed) => {
@@ -1826,8 +1882,13 @@ function updateTrayMenu(statusText) {
     { label: 'Открыть LokalAI', click: () => { if (win) { win.show(); win.focus(); } } },
     { label: 'Статус: ' + statusText, enabled: false },
     { type: 'separator' },
-    { label: 'Загрузить модель', click: () => { sup.desiredOn().catch(() => {}); } },
-    { label: 'Выгрузить модель', click: () => { sup.desiredOff().catch(() => {}); } },
+    { label: 'Запустить модель', click: () => { void controlEngine('start'); } },
+    { label: 'Остановить модель', click: () => { void controlEngine('stop'); } },
+    { label: 'Перезапустить модель', click: () => { void controlEngine('restart'); } },
+    { label: 'Проверить соединение', click: async () => {
+      const result = await controlEngine('check');
+      if (win) void dialog.showMessageBox(win, { message: result.ok ? 'Модель готова' : result.error });
+    } },
     { type: 'separator' },
     { label: voiceService.isActive() ? 'Выключить микрофон' : 'Включить микрофон', click: () => publish('voice:command', 'toggle') },
     { label: 'Активные задачи', click: () => { if (win) { win.show(); win.focus(); publish('voice:command', 'tasks'); } } },
@@ -1867,7 +1928,7 @@ function startMonitorLoop() {
       currentSlotContext = snap.engine ? slotContext(snap.engine) : null;
       if (snap.engine) snap.engine.slotContext = currentSlotContext;
       if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-        win.webContents.send('monitor:tick', snap);
+        win.webContents.send('monitor:tick', { ...snap, engine: { ...snap.engine, phase: enginePhase, busy: Boolean(currentAbort) } });
       }
       const eng = snap.engine || {};
       const statusText = eng.running ? (eng.modelLoaded ? 'модель загружена' : 'сервер работает') : 'выключен';
@@ -1881,6 +1942,46 @@ function startMonitorLoop() {
 }
 
 // ---------- автозапуск модели (config.engine.autoStart) ----------
+async function controlEngine(action) {
+  function phase(value) {
+    enginePhase = value;
+    publish('engine:phase', value);
+  }
+  if (action === 'check') {
+    try {
+      const status = await engine.status();
+      return { ok: status.modelLoaded, status, error: status.modelLoaded ? undefined : 'API не подтвердил готовность модели' };
+    } catch { return { ok: false, error: 'API двигателя недоступен' }; }
+  }
+  if (engineSwitching || currentAbort || runningProject || ollamaUpdating || modelDownload) {
+    return { ok: false, error: 'Дождитесь окончания задачи или приостановите её с сохранением контрольной точки' };
+  }
+  engineSwitching = true;
+  phase('Проверка окружения');
+  try {
+    return await telegramGate.gate(async () => {
+      const state = sup.readState();
+      if (action !== 'start') {
+        phase('Остановка');
+        sup.writeState({ ...state, desired: 'off', starting: false });
+        const result = await engine.stop();
+        if (!result.stopped) throw new Error('Остановка не подтверждена. Внешний процесс завершите через его собственный интерфейс.');
+        if (action === 'stop') { phase(null); return { ok: true, status: await engine.status() }; }
+      }
+      phase('Запуск движка · ожидание готовности API');
+      const result = await engine.start();
+      const status = result.status;
+      if (!status?.modelLoaded) throw new Error(status?.running ? 'Сервер отвечает. Выберите доступную модель.' : 'Модель не ответила. Проверьте журнал.');
+      sup.writeState({ ...sup.readState(), desired: 'on', managed: result.started === true, restarts: 0, lastError: null, lastReady: Date.now() });
+      phase(null);
+      return { ok: true, status, reused: result.reused };
+    }, { wait: 0 });
+  } catch (error) {
+    phase('Ошибка');
+    return { ok: false, error: String(error.message || error).slice(0, 900) };
+  } finally { engineSwitching = false; }
+}
+
 async function autoStartEngine() {
   const cfg = config.getConfig();
   if (!cfg.engine || !cfg.engine.autoStart) return;
@@ -1891,7 +1992,7 @@ async function autoStartEngine() {
       return;
     }
     console.log('[lokalai] запрашиваю запуск движка (autoStart)');
-    await sup.desiredOn();
+    await controlEngine('start');
   } catch (e) {
     console.error('[lokalai] autoStart error:', e);
   }
@@ -2937,7 +3038,10 @@ if (!gotLock) {
         fs.writeFileSync(ready, 'ready', { flag: 'wx' });
       }
       delete process.env.LOKALAI_UPDATE_READY;
-      if (updates.snapshot().supported) void updates.check('stable');
+      if (updates.snapshot().supported) {
+        void checkPreferredUpdates();
+        setInterval(() => { if (!quitting) void checkPreferredUpdates(); }, 6 * 60 * 60 * 1000).unref();
+      }
       void restoreBackgroundProject().catch((error) => diagnose(error, 'recovery'));
     }
   }).catch((error) => diagnose(error, 'submission'));

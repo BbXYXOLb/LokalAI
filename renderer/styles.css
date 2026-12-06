@@ -256,3 +256,7 @@ progress::-webkit-progress-value { transition: width 180ms ease-out; }
 .task-blockers article { margin-block: 8px; }
 .task-blockers p { margin-block: 4px; }
 .task-blockers button { margin: 3px 4px 3px 0; }
+#engine-quick { position: relative; }
+#engine-quick > summary { cursor: pointer; }
+#engine-quick-actions { position: absolute; top: 100%; right: 0; z-index: 20; min-width: 220px; display: grid; padding: 8px; }
+#engine-log { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }

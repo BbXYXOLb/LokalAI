@@ -4,6 +4,9 @@
 //   'wsl'    — реальный сервер в WSL2 через существующий скрипт (по умолчанию, продакшн).
 //   'local'  — команда, запущенная напрямую из проекта (тесты/mock).
 // Состояние локального режима: data/engine-state.json { mode, pid, host, port, log, startedAt }.
+const { randomUUID } = require('node:crypto');
+const { Socket } = require('node:net');
+const profiles = require('./engine-profiles');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
@@ -26,7 +29,7 @@ function writeState(st) {
     fs.writeFileSync(stateFile(), JSON.stringify(st, null, 2));
   } catch (e) { console.error('engine: writeState:', e); }
 }
-function currentMode() { return ollama.enabled(eng()) ? 'ollama' : eng().localGguf ? 'local' : readState().mode || 'wsl'; }
+function currentMode() { if (eng().profile) return eng().profile.type; return ollama.enabled(eng()) ? 'ollama' : eng().localGguf ? 'local' : readState().mode || 'wsl'; }
 function setMode(mode) {
   const st = readState();
   st.mode = mode;
@@ -91,7 +94,7 @@ function wslShell(command, { timeoutMs = 120000 } = {}) {
 function apiHostPort() {
   const e = eng();
   const st = readState();
-  if (!e.localGguf && !ollama.enabled(e) && st.mode === 'local' && st.port) return { host: st.host || '127.0.0.1', port: st.port };
+  if (!e.profile && !e.localGguf && !ollama.enabled(e) && st.mode === 'local' && st.port) return { host: st.host || '127.0.0.1', port: st.port };
   return { host: e.host, port: e.port };
 }
 function apiBase() {
@@ -113,10 +116,10 @@ async function status() {
   if (ollama.enabled(e)) {
     const models = await ollama.tags(e).catch(() => null);
     const model = models?.includes(e.modelId) ? e.modelId : null;
-    return { running: models !== null, modelLoaded: !!model, ok: !!model, model, models: models || [],
+    return { running: models !== null, owned: !!ggufChild, modelLoaded: !!model, ok: !!model, model, models: models || [],
       ctx: e.contextSize || null, host, port, pid: null, mode: 'ollama' };
   }
-  const running = await health();
+  const running = e.external || await health();
   let model = null;
   let ctx = null;
   let ok = running;
@@ -126,7 +129,8 @@ async function status() {
         headers: { Authorization: `Bearer ${e.apiKey}` },
         timeoutMs: 6000,
       });
-      const d = r.data && r.data.data && r.data.data[0];
+      const models = r.status === 200 && Array.isArray(r.data?.data) ? r.data.data : [];
+      const d = e.profile?.modelId ? models.find(({ id }) => id === e.profile.modelId) : models[0];
       if (d) {
         model = d.id || (r.data.models && r.data.models[0] && r.data.models[0].id) || null;
         ctx = d.meta && d.meta.n_ctx;
@@ -147,7 +151,8 @@ async function status() {
       pid = fs.readFileSync(pidFile, 'utf8').trim() || null;
     } catch (err) { /* нет pidfile */ }
   }
-  return { running, modelLoaded: !!model, ok, model, ctx, host, port, pid, mode: e.localGguf ? 'local' : st.mode || 'wsl' };
+  return { running: e.external ? !!model : running, modelLoaded: !!model, ok, model, ctx, host, port, pid,
+    owned: Boolean(ggufChild || (st.wslLease && st.distro === e.distro)), mode: currentMode() };
 }
 
 async function waitForReady(timeoutMs) {
@@ -233,57 +238,86 @@ async function stopLocal() {
 }
 
 // ---------- WSL-режим (реальный сервер) ----------
-async function startWsl({ force = false } = {}) {
+function portOpen(host, port) {
+  return new Promise((resolve) => {
+    const socket = new Socket();
+    const done = (open) => { socket.destroy(); resolve(open); };
+    socket.setTimeout(800);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+    socket.connect(port, host);
+  });
+}
+
+async function startWsl() {
   const e = eng();
   const cur = await status();
-  if (cur.running && cur.modelLoaded && !force) return { started: false, reused: true, status: cur };
+  if (cur.modelLoaded) return { started: false, reused: true, status: cur };
+  if (await portOpen(e.host, e.port)) throw new Error('Порт занят или модель уже загружается. Проверьте соединение и журнал.');
+  if (readState().wslLease) throw new Error('Предыдущий запуск ещё зарегистрирован. Сначала остановите его.');
   const wslRoot = wslProjectRoot();
-  const log = `${wslRoot}/${(e.logPath || 'data/llama-server.log').replace(/[\\/]/g, '/')}`;
-  const pidFile = `${wslRoot}/${(e.pidFile || 'data/llama-server.pid').replace(/[\\/]/g, '/')}`;
-  const ctxExport = e.forceContext ? `export PI2_CTX="${e.contextSize}";` : '';
-  const cmd = [
-    `export PI2_LLAMA_SERVER_BIN="${e.serverBin}"`,
-    `export PI2_LLAMA_MODEL="${e.model}"`,
-    `export PI2_DRAFT_VOCAB="${e.draftVocab}"`,
-    ctxExport,
-    `rm -f "${pidFile}"`,
-    `nohup "${e.launchScript}" > "${log}" 2>&1 &`,
-    `echo $! > "${pidFile}"`,
-    `echo LAUNCHED_PID=$(cat "${pidFile}")`,
-  ].join(' ; ');
-  const launched = await wslShell(cmd, { timeoutMs: 60000 });
-  writeState({ mode: 'wsl', startedAt: Date.now() });
+  const log = wslRoot + '/data/llama-server.log';
+  const token = randomUUID();
+  const pidFile = wslRoot + '/data/engine-wsl-' + token + '.pid';
+  fs.mkdirSync(path.join(root(), 'data'), { recursive: true });
+  const launched = await wslShell(profiles.wslLaunch(e.profile, e, token, log, pidFile), { timeoutMs: 15000 });
+  if (!launched.ok) throw new Error('Не удалось запустить WSL. ' + (launched.stderr || launched.error || '').slice(-512));
+  writeState({ mode: 'wsl', wslLease: token, pidFile, distro: e.distro, startedAt: Date.now() });
   const st = await waitForReady((e.readyTimeoutSec || 300) * 1000);
-  return { started: true, reused: false, launched, status: st };
+  if (!st.modelLoaded) throw new Error('API не подтвердил готовность. Проверьте журнал, CUDA и доступную VRAM.');
+  return { started: true, status: st };
 }
 
 async function stopWsl() {
-  const e = eng();
-  const wslRoot = wslProjectRoot();
-  const pidFile = `${wslRoot}/${(e.pidFile || 'data/llama-server.pid').replace(/[\\/]/g, '/')}`;
-  const modelArg = e.model;
-  const cmd = [
-    `PID=$(cat "${pidFile}" 2>/dev/null || true)`,
-    `if [ -n "$PID" ]; then kill -TERM "$PID" 2>/dev/null || true; fi`,
-    `pkill -f "[l]lama-server --model ${modelArg}" 2>/dev/null || true`,
-    `sleep 2`,
-    `if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then kill -KILL "$PID" 2>/dev/null || true; fi`,
-    `rm -f "${pidFile}"`,
-  ].join(' ; ');
-  const killed = await wslShell(cmd, { timeoutMs: 60000 });
-  writeState({ mode: 'wsl' });
-  const startWait = Date.now();
-  while (Date.now() - startWait < 30000) {
-    const s = await status();
-    if (!s.running) return { stopped: true, killed, status: s };
-    await sleep(1500);
+  const state = readState();
+  if (!state.wslLease || state.distro !== eng().distro) return { stopped: false, status: await status() };
+  const killed = await wslShell(profiles.wslStop(state.wslLease, state.pidFile), { timeoutMs: 15000 });
+  if (!killed.ok && await portOpen(eng().host, eng().port)) throw new Error('Владение процессом WSL не подтверждено');
+  const deadline = Date.now() + 12000;
+  while (Date.now() < deadline && await portOpen(eng().host, eng().port)) await sleep(400);
+  const stopped = !await portOpen(eng().host, eng().port);
+  if (stopped) writeState({ mode: 'wsl' });
+  return { stopped, status: await status() };
+}
+
+async function startNative(profile) {
+  const current = await status();
+  if (current.modelLoaded || (profile.type === 'native-ollama' && current.running)) return { reused: true, status: current };
+  if (ggufChild || await portOpen(profile.host, profile.port)) throw new Error('Порт уже занят или движок запускается');
+  const log = path.join(root(), 'data', 'local-server.log');
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  const fd = fs.openSync(log, 'a');
+  let child;
+  try {
+    child = spawn(profile.executable, profile.args, { cwd: profile.cwd || path.dirname(profile.executable),
+      env: { ...process.env, ...(profile.type === 'native-ollama' ? { OLLAMA_HOST: profile.host + ':' + profile.port } : {}), ...profile.env },
+      stdio: ['ignore', fd, fd], windowsHide: true });
+  } finally { fs.closeSync(fd); }
+  ggufChild = child;
+  const clear = () => { if (ggufChild === child) ggufChild = null; };
+  child.once('exit', clear);
+  child.once('error', clear);
+  await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+  const deadline = Date.now() + profile.readyTimeoutSec * 1000;
+  while (ggufChild === child && Date.now() < deadline) {
+    const result = await status();
+    if (result.modelLoaded || (profile.type === 'native-ollama' && result.running)) return { started: true, status: result };
+    await sleep(500);
   }
-  return { stopped: false, killed, status: await status() };
+  stopOwnedGguf();
+  throw new Error('Нативный движок завершился или не ответил вовремя. Проверьте журнал.');
 }
 
 // ---------- единый интерфейс ----------
 async function start(opts = {}) {
-  if (currentMode() === 'ollama') {
+  const e = eng();
+  if (e.external) return { reused: true, status: await status() };
+  if (e.profile?.type.startsWith('native-')) return startNative(e.profile);
+  if (ollama.enabled(e)) {
+    const existing = await status();
+    if (existing.running) return { reused: true, status: existing };
+    if (await portOpen(e.host, e.port)) throw new Error('Порт Ollama занят другим процессом');
     await ollama.docker(eng(), 'start');
     const deadline = Date.now() + 45000;
     do {
@@ -298,7 +332,16 @@ async function start(opts = {}) {
 }
 
 async function stop() {
-  if (currentMode() === 'ollama') {
+  if (eng().external) return { stopped: false };
+  if (eng().profile?.type.startsWith('native-')) {
+    if (!ggufChild) return { stopped: false };
+    const child = ggufChild;
+    const exited = new Promise((resolve) => child.once('exit', () => resolve(true)));
+    child.kill();
+    return { stopped: await Promise.race([exited, sleep(5000).then(() => false)]) };
+  }
+  if (ollama.enabled(eng())) {
+    if (!eng().container && !eng().dockerContext) return { stopped: false };
     await ollama.docker(eng(), 'stop');
     return { stopped: true, status: await status() };
   }
@@ -312,6 +355,6 @@ function stopOwnedGguf() {
 
 module.exports = {
   status, start, stop, health, wslShell, wslProjectRoot,
-  currentMode, setMode, startLocal, stopLocal, stopOwnedGguf, readState, writeState,
+  portOpen, currentMode, setMode, startLocal, stopLocal, stopOwnedGguf, readState, writeState,
 };
 

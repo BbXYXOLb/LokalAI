@@ -23,7 +23,10 @@ try {
     if (!(Test-Path $compiler)) { throw 'Install NSIS before building the installer.' }
     $exe = Join-Path $output 'LokalAI-Setup-win-x64.exe'
     $flag = if ($env:OS -eq 'Windows_NT') { '/D' } else { '-D' }
-    & $compiler "${flag}OUTPUT=$exe" "${flag}PAYLOAD=$stage" (Join-Path $PSScriptRoot 'Setup.nsi')
+    $version = (Get-Content (Join-Path $source 'package.json') -Raw | ConvertFrom-Json).version
+    if ($version -notmatch '^\d+\.\d+\.\d+(?:-(rc|nightly)\.\d+)?$') { throw 'Unsupported app version' }
+    $fileVersion = ($version -replace '-.*$', '') + '.0'
+    & $compiler "${flag}OUTPUT=$exe" "${flag}PAYLOAD=$stage" "${flag}APP_VERSION=$version" "${flag}FILE_VERSION=$fileVersion" (Join-Path $PSScriptRoot 'Setup.nsi')
     if ($LASTEXITCODE -ne 0 -or !(Test-Path $exe)) { throw 'NSIS build failed' }
     $zip = Join-Path $output 'LokalAI-Setup-win-x64.zip'
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force

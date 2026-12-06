@@ -84,7 +84,7 @@ function createUpdates({ root, current, emit, applyWhenIdle, executable, sqliteF
     }
     catch { return []; }
   };
-  let candidate, state = 'idle', progress = 0, error, active = false;
+  let candidate, staged, state = 'idle', progress = 0, error, active = false;
   const snapshot = () => ({ ok: true, current, supported: !!available, candidate, state, progress, error, history: available ? history() : [],
     canRollback: !!available && fs.existsSync(path.join(home, 'previous', 'package.json')) });
   const publish = () => emit(snapshot());
@@ -100,19 +100,25 @@ function createUpdates({ root, current, emit, applyWhenIdle, executable, sqliteF
         { headers: { Accept: 'application/vnd.github+json' }, redirect: 'error', signal: AbortSignal.timeout(12000) });
       if (!response.ok) throw new Error('GitHub недоступен: HTTP ' + response.status);
       candidate = selectRelease(await response.json(), current, channel);
-      state = candidate ? 'available' : 'current';
+      if (staged && (staged.version !== candidate?.value || staged.sha !== candidate?.sha256)) {
+        fs.rmSync(staged.directory, { force: true, recursive: true });
+        staged = null;
+      }
+      state = candidate ? staged ? 'downloaded' : 'available' : 'current';
     } catch (failure) { state = 'error'; error = failure.message; }
     finally { active = false; publish(); }
     return snapshot();
   }
-  async function start(rollback = false, defer = false) {
+  async function start(rollback = false, defer = false, downloadOnly = false) {
     if (!available || active || (!rollback && !candidate)) return { ...snapshot(), ok: false, error: 'Действие обновления недоступно' };
     active = true;
     error = null;
-    const directory = path.join(home, 'stage-' + randomUUID());
+    const reuse = !rollback && staged?.version === candidate?.value && staged?.sha === candidate?.sha256;
+    const directory = reuse ? staged.directory : path.join(home, 'stage-' + randomUUID());
     try {
       fs.mkdirSync(home, { recursive: true });
       if (path.relative(home, fs.realpathSync.native(home)) !== '') throw new Error('Недопустимая папка обновления');
+      if (reuse) fs.rmSync(directory, { recursive: true, force: true });
       fs.mkdirSync(directory);
       if (rollback) {
         fs.cpSync(path.join(home, 'previous'), directory, { recursive: true });
@@ -122,12 +128,18 @@ function createUpdates({ root, current, emit, applyWhenIdle, executable, sqliteF
         state = 'downloading';
         progress = 0;
         publish();
-        const bytes = await download(candidate, (value) => { if (progress !== value) { progress = value; publish(); } });
+        const bytes = reuse ? staged.bytes : await download(candidate, (value) => { if (progress !== value) { progress = value; publish(); } });
+        if (downloadOnly) staged = { directory, version: candidate.value, sha: candidate.sha256, bytes };
         unpack(bytes, directory);
         const installed = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
         if (installed.version !== candidate.value) throw new Error('Версия пакета не соответствует релизу');
       }
       if (!lockMatches(root, directory)) throw new Error('Для этой версии требуется установщик с новыми зависимостями');
+      if (downloadOnly) {
+        state = 'downloaded';
+        publish();
+        return snapshot();
+      }
       state = 'waiting';
       publish();
       await applyWhenIdle(async (gateFile) => {
@@ -150,6 +162,7 @@ function createUpdates({ root, current, emit, applyWhenIdle, executable, sqliteF
       return snapshot();
     } catch (failure) {
       fs.rmSync(directory, { recursive: true, force: true });
+      if (staged?.directory === directory) staged = null;
       state = 'error';
       error = failure.message;
       publish();

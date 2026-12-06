@@ -406,6 +406,11 @@ async function voiceCommand(text, spoken = true) {
     await refreshProjectPermissions({ action: 'bind', id: matches[0].id });
     return say(directoryState?.active === matches[0].id ? 'Выбрана рабочая директория ' + target : 'Рабочую директорию переключить не удалось.');
   }
+  if (/^engine-(?:start|stop|restart|check)$/.test(action || '')) {
+    const label = await engineAction(action.slice(7));
+    if (label && spoken) window.LokalVoice.speak(label);
+    return;
+  }
   if (action === 'silence') return window.LokalVoice.silence();
   if (action === 'mute') return window.LokalVoice.stop();
   if (action === 'new') return switchConversation('conversations:new');
@@ -1315,8 +1320,12 @@ const loaders = {
     ]);
     if (logging?.ok) $('#diagnostic-verbose').checked = logging.verbose === true;
     if (remoteResult.ok) showRemoteSettings(remoteResult);
+    const preferences = await invoke('updates:preferences');
+    if (preferences.channel) $('#updates-channel').value = preferences.channel;
+    if (preferences.mode) $('#updates-mode').value = preferences.mode;
     showUpdates(await invoke('updates:state'));
     await intentSettings();
+    await loadEngineProfiles();
     await loadOllamaModels();
     if (!result.ok) throw new Error();
     $('#browser-mode').value = result.settings.mode;
@@ -1349,12 +1358,14 @@ function showUpdates(update) {
   $('#updates-notes-text').textContent = candidate?.notes || '';
   $('#updates-install').disabled = busy || !supported || !candidate;
   $('#updates-check').disabled = busy;
+  $('#updates-mode').disabled = busy;
+  $('#updates-channel').disabled = busy;
   $('#updates-rollback').disabled = busy || !supported || !canRollback;
   $('#updates-progress').hidden = !['downloading', 'installing'].includes(state);
   if (state === 'downloading') $('#updates-progress').value = progress;
   else $('#updates-progress').removeAttribute('value');
   const labels = { checking: 'Проверяем GitHub', available: 'Доступно обновление', current: 'Новых версий нет',
-    downloading: 'Скачиваем и проверяем пакет', waiting: 'Ожидаем завершения активных задач', installing: 'Перезапускаем LokalAI для установки' };
+    downloaded: 'Пакет скачан и проверен', downloading: 'Скачиваем и проверяем пакет', waiting: 'Ожидаем завершения активных задач', installing: 'Перезапускаем LokalAI для установки' };
   $('#updates-status').textContent = error || (!supported ? 'Установка обновлений доступна в управляемой версии Windows' : labels[state] || '');
   const statuses = { installed: 'Установлено', restored: 'Восстановлено после сбоя', failed: 'Сбой обновления' };
   $('#updates-history').replaceChildren(...history.map((item) => element('li', '', [
@@ -1366,8 +1377,19 @@ function showUpdates(update) {
   }
 }
 subscribe('updates:state', showUpdates);
-$('#updates-check').onclick = () => run(async () => showUpdates(await invoke('updates:check', $('#updates-channel').value)));
-$('#updates-channel').onchange = $('#updates-check').onclick;
+$('#updates-check').onclick = () => run(async () => showUpdates(await invoke('updates:check')));
+$('#updates-channel').onchange = $('#updates-mode').onchange = () => run(async () => {
+  const previous = await invoke('updates:preferences');
+  const mode = $('#updates-mode').value;
+  if (mode === 'auto' && previous.mode !== 'auto' &&
+      !await ask('Включить автоматическую установку?', 'LokalAI перезапустится после завершения активных задач.', { confirm: 'Включить' })) {
+    $('#updates-mode').value = previous.mode || 'notify';
+    return;
+  }
+  const result = await invoke('updates:preferences', { channel: $('#updates-channel').value, mode });
+  if (result.ok) showUpdates(await invoke('updates:check'));
+  else notify(result.error || 'Не удалось сохранить режим обновления');
+});
 function applyUpdate(rollback) {
   return run(async () => showUpdates(await invoke('updates:apply', { rollback, defer: $('#updates-defer').checked })));
 }
@@ -1786,23 +1808,70 @@ $('#ollama-model').onchange = () => run(async () => {
   await loadOllamaModels();
 });
 
-for (const [id, channel, statusText, done] of [
-  ['#btn-load', 'engine:start', 'Запуск модели…', 'Запуск запрошен'],
-  ['#btn-unload', 'engine:stop', 'Выгрузка модели…', 'Выгрузка запрошена'],
-]) {
-  $(id).onclick = () => run(async () => {
-    const buttons = [$('#btn-load'), $('#btn-unload')];
-    buttons.forEach((button) => { button.disabled = true; });
-    $('#engine-note').textContent = statusText;
-    try {
-      const result = await invoke(channel);
-      $('#engine-note').textContent = result.ok ? done : 'Ошибка управления моделью. См. Журналы.';
-      await loadOllamaModels();
-    } finally {
-      buttons.forEach((button) => { button.disabled = false; });
-    }
+const engineTemplate = {
+  name: 'Пользовательский WSL', type: 'wsl', distro: 'Ubuntu', executable: '/home/user/launch-model',
+  cwd: '', model: '', args: [], env: {}, host: '127.0.0.1', port: 8003, modelId: '', contextSize: null,
+  readyTimeoutSec: 300, keyRef: '', autoStart: false,
+};
+$('#engine-profile-json').value = JSON.stringify(engineTemplate, null, 2);
+async function loadEngineProfiles() {
+  const result = await invoke('engine:profiles');
+  if (!result?.entries) return;
+  const select = $('#engine-profile');
+  select.replaceChildren(new Option('Прежняя конфигурация', ''),
+    ...Object.entries(result.entries).map(([id, profile]) => new Option(profile.name, id)));
+  select.value = result.active;
+}
+$('#engine-select-profile').onclick = () => run(async () => {
+  const result = await invoke('engine:profiles', { action: 'select', id: $('#engine-profile').value });
+  $('#engine-note').textContent = result.ok ? 'Профиль применён' : result.error;
+  await loadEngineProfiles();
+  await loadOllamaModels();
+});
+$('#engine-save-profile').onclick = () => run(async () => {
+  let profile;
+  try { profile = JSON.parse($('#engine-profile-json').value); }
+  catch { $('#engine-note').textContent = 'Проверьте JSON профиля'; return; }
+  const result = await invoke('engine:profiles', { action: 'save', profile });
+  $('#engine-note').textContent = result.ok ? 'Профиль сохранён. Выберите его в списке.' : result.error;
+  await loadEngineProfiles();
+});
+
+async function engineAction(action) {
+  if (action === 'journal') {
+    const result = await invoke('engine:journal');
+    if (!result.ok) return notify(result.error || 'Журнал недоступен');
+    $('#engine-log').textContent = result.text || 'Для этого режима локального журнала пока нет.';
+    $('#engine-log-panel').hidden = false;
+    $('#engine-log-panel').open = true;
+    show('settings');
+    window.SettingsCenter.choose('models');
+    return;
+  }
+  const result = await invoke('engine:' + action);
+  if (result.status) telemetry.engine(result.status);
+  const label = result.ok ? action === 'stop' ? 'Модель остановлена' :
+    result.reused && !result.status?.owned ? 'Подключено к уже запущенному серверу' : 'API подтвердил готовность модели' :
+    result.error || 'Действие недоступно';
+  $('#engine-note').textContent = label;
+  notify(label);
+  return label;
+}
+for (const button of document.querySelectorAll('[data-engine-action]')) {
+  const quick = element('button', '', button.textContent);
+  $('#engine-quick-actions').append(quick);
+  quick.dataset.engineAction = button.dataset.engineAction;
+  button.onclick = quick.onclick = () => run(async () => {
+    $('#engine-quick').open = false;
+    await engineAction(button.dataset.engineAction);
   });
 }
+subscribe('engine:phase', (phase) => {
+  if (phase) $('#engine-state').textContent = phase;
+  for (const button of document.querySelectorAll('[data-engine-action]')) {
+    if (['start', 'stop', 'restart'].includes(button.dataset.engineAction)) button.disabled = Boolean(phase && phase !== 'Ошибка');
+  }
+});
 $('#win-min').onclick = () => run(() => invoke('win:minimize'));
 $('#win-close').onclick = () => run(() => invoke('win:close'));
 $('#quit').onclick = () => run(async () => {

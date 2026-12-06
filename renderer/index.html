@@ -27,6 +27,7 @@
     <span class="top-divider"></span><span class="top-label">Рабочая область</span>
     <div class="top-actions">
       <span class="connection"><span id="status-dot" class="dot"></span><span id="engine-state">Проверка сервера</span></span>
+      <details id="engine-quick"><summary>Управление моделью</summary><div class="card button-row" id="engine-quick-actions"></div></details>
       <button id="btn-emergency" class="danger" type="button" data-icon="stop">Экстренный стоп</button>
       <button id="voice-global" type="button" class="text-button" hidden>● Микрофон включён</button>
       <button id="toggle-inspector" class="icon-button" type="button" title="Свернуть мониторинг" aria-label="Мониторинг" aria-controls="inspector" aria-expanded="true" data-icon="panel"></button>
@@ -354,6 +355,7 @@
             <h2>Обновления</h2>
             <p id="updates-current"></p>
             <label>Канал <select id="updates-channel"><option value="stable">Stable</option><option value="rc">RC</option><option value="nightly">Nightly</option></select></label>
+            <label>Установка <select id="updates-mode"><option value="notify">Только уведомлять</option><option value="download">Скачивать, устанавливать по кнопке</option><option value="auto">Устанавливать после завершения задач</option></select></label>
             <p id="updates-candidate"></p>
             <details id="updates-notes" hidden><summary>Изменения</summary><pre id="updates-notes-text"></pre></details>
             <label><input id="updates-defer" type="checkbox"> Установить после завершения активных задач</label>
@@ -376,7 +378,17 @@
             <button type="button" id="diagnostic-open">Открыть папку журналов</button>
             <p id="diagnostic-settings-status" role="status"></p>
           </article>
-          <article class="card settings-card"><h2>Управление моделью</h2><div class="button-row"><button id="btn-load">Загрузить</button><button id="btn-unload">Выгрузить</button></div><label id="ollama-model-label" hidden>Модель Ollama <select id="ollama-model"></select></label><button id="ollama-add" type="button" hidden>Добавить модель</button>
+          <article class="card settings-card"><h2>Управление моделью</h2><div class="button-row"><button id="btn-load" data-engine-action="start">Запустить модель</button><button id="btn-unload" data-engine-action="stop">Остановить модель</button>
+            <button type="button" data-engine-action="restart">Перезапустить модель</button><button type="button" data-engine-action="check">Проверить соединение</button>
+            <button type="button" data-engine-action="journal">Журнал движка</button></div>
+            <details><summary>Профили запуска</summary>
+              <label>Активный профиль <select id="engine-profile"></select></label>
+              <div class="button-row"><button type="button" id="engine-select-profile">Применить профиль</button></div>
+              <label>Профиль в формате JSON <textarea id="engine-profile-json" rows="8"></textarea></label>
+              <p>Путь должен указывать на доверенный пользователем скрипт или программу. Аргументы и переменные передаются как отдельные значения. Применённый профиль можно выбрать в списке.</p>
+              <button type="button" id="engine-save-profile">Сохранить новый профиль</button>
+            </details>
+            <details id="engine-log-panel" hidden><summary>Вывод движка</summary><pre id="engine-log"></pre></details><label id="ollama-model-label" hidden>Модель Ollama <select id="ollama-model"></select></label><button id="ollama-add" type="button" hidden>Добавить модель</button>
           <form id="ollama-pull" hidden>
             <label>Источник <select id="ollama-source"><option value="hf">Hugging Face GGUF</option><option value="library">Ollama Library</option></select></label>
             <label id="ollama-link-label" for="ollama-link">Ссылка на Hugging Face</label>

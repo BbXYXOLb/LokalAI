@@ -21,6 +21,7 @@ window.SettingsCenter = (() => {
   function matches(text, query) {
     return normalize(query).trim().split(/\s+/).every((word) => normalize(text).includes(word));
   }
+  let select;
   function mount({ navigate, version, catalog = [] }) {
     const nav = document.querySelector('#settings-categories');
     const body = document.querySelector('#settings-content');
@@ -74,8 +75,9 @@ window.SettingsCenter = (() => {
     empty.id = 'settings-no-results';
     empty.textContent = 'Настройки не найдены.';
     body.append(empty);
+    select = choose;
     search.addEventListener('input', draw);
     draw();
   }
-  return { mount, matches };
+  return { mount, matches, choose: (id) => select?.(id) };
 })();

@@ -3,6 +3,13 @@ Unicode true
 !include "Sections.nsh"
 Name "LokalAI Setup"
 OutFile "${OUTPUT}"
+!ifdef APP_VERSION
+VIProductVersion "${FILE_VERSION}"
+VIAddVersionKey "ProductName" "LokalAI"
+VIAddVersionKey "FileDescription" "LokalAI Setup"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
+!endif
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 

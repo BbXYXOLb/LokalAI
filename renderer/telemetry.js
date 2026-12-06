@@ -359,7 +359,8 @@ window.WorkspaceTelemetry = (() => {
         if (!next) return;
         engine = next;
         $('#status-dot').classList.toggle('ok', Boolean(engine.running && engine.modelLoaded));
-        $('#engine-state').textContent = engine.running ? (engine.modelLoaded ? 'Модель готова' : 'Сервер без модели') : 'Сервер недоступен';
+        $('#engine-state').textContent = engine.phase || (engine.busy ? 'Выполняется запрос' :
+          engine.running ? (engine.modelLoaded ? 'Модель готова' : 'Сервер отвечает · модель не готова') : 'Модель не запущена');
         $('#model-name').textContent = engine.model || 'Модель не загружена';
         if (engine.host && engine.port) $('#provider-endpoint').textContent = engine.host + ':' + engine.port;
         schedule();

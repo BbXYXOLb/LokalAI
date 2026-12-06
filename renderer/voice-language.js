@@ -18,6 +18,10 @@
 
   function control(text) {
     switch (normalize(text)) {
+      case 'запусти модель': case 'запусти нейросеть': return 'engine-start';
+      case 'останови модель': case 'выгрузи модель': return 'engine-stop';
+      case 'перезапусти модель': return 'engine-restart';
+      case 'проверь модель': case 'проверь соединение с моделью': return 'engine-check';
       case 'останови озвучивание': case 'замолчи': case 'stop speaking': return 'silence';
       case 'останови задачу': case 'останови выполнение': case 'stop task': return 'stop';
       case 'пауза': case 'приостанови задачу': case 'pause task': return 'pause';
