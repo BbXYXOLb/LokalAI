@@ -176,7 +176,11 @@ async function main() {
     await page.locator('#btn-conv-new').click();
     await page.getByText('Чем помочь?').waitFor();
     await send('Построй план конспектов');
-    await page.getByText(/Планировщик deepseek/).waitFor();
+    await page.getByText(/Планировщик deepseek/).waitFor().catch(async (error) => {
+      const state = await page.evaluate(() => window.api.invoke('app:ready'));
+      const diagnostic = state.diagnostics.map(({ phase, code, httpStatus }) => ({ phase, code, httpStatus }));
+      throw new Error('Внешний планировщик недоступен: ' + JSON.stringify(diagnostic), { cause: error });
+    });
     assert.ok(providerRequests.at(-1).messages.at(-1).content.includes('Разбей исходную цель'));
     failPlanner = true;
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();

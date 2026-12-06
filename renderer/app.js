@@ -347,7 +347,7 @@ async function compileIntent(command) {
     const result = await invoke('intent:compile', { action: reply ? 'reply' : 'compile', command });
     if (chatId !== conversation || field.value.trim() !== command) return false;
     if (!result.ok) { notify(result.error || 'Интерпретация недоступна'); return false; }
-    if (!result.draft) return true;
+    if (!result.draft) return result.passthrough ? 'passthrough' : true;
     showIntent(result.draft);
     if (result.draft.spec.question) {
       field.value = '';
@@ -467,8 +467,9 @@ async function send(continuation = false, retry, approvedIntent = false) {
       input.value = '';
       return voiceCommand(draft, voiceTurn);
     }
-    if (!approvedIntent && !await compileIntent(draft)) return;
-    if (intentDraft) {
+    const interpretation = approvedIntent || await compileIntent(draft);
+    if (!interpretation) return;
+    if (intentDraft && interpretation !== 'passthrough') {
       draft = $('#intent-spec').value.trim();
       if (!draft || draft.length > 12000 || intentDraft.spec.question || intentDraft.blocker) return;
       intentKind = intentDraft.spec.kind;
@@ -900,7 +901,6 @@ function showProjectSettings(result) {
   const bound = $('#orchestration-workspace');
   bound.hidden = !result.workspace;
   bound.textContent = result.workspace ? 'Рабочая директория чата · ' + result.workspace : '';
-  form.elements.project.replaceChildren(new Option('Выберите проект', ''), ...(result.projects || []).map((id) => new Option(id, id)));
   form.elements.planner.replaceChildren(new Option('Локальная модель', 'local'), ...(result.providers || []).map((id) => new Option(id, id)));
   for (const [field, value] of Object.entries(result.settings)) {
     const input = form.elements[field];
@@ -1163,7 +1163,7 @@ async function refreshProjectPermissions(input) {
   select.replaceChildren(new Option('Песочница', ''), ...result.projects.map((dir) =>
     new Option(displayName(dir) + (dir.available ? '' : ' · недоступен'), dir.id)));
   select.value = result.active || '';
-  $('#project-chat-path').textContent = result.projects.find((dir) => dir.id === result.active)?.root || '';
+  $('#project-chat-path').textContent = result.active ? result.projects.find((dir) => dir.id === result.active)?.root || '' : result.sandbox?.root || '';
   $('#project-status').textContent = result.error || '';
   if (result.error && $('#page-project-permissions').hidden) notify(result.error);
   const root = $('#project-permission-list');

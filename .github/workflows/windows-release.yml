@@ -49,9 +49,14 @@ jobs:
       - name: Verify the Electron workflow
         shell: pwsh
         run: |
-          foreach ($test in @('orchestrator-electron', 'workspace-electron', 'settings-voice-electron', 'provider-electron')) {
-            node "tests/$test.cjs"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($test in @('chat-routing-electron', 'orchestrator-electron', 'workspace-electron', 'settings-voice-electron', 'provider-electron')) {
+            node "tests/$test.cjs" 2>&1 | Tee-Object -FilePath "windows-$test.log"
+            $status = $LASTEXITCODE
+            if ($status -ne 0) {
+              $text = (Get-Content "windows-$test.log" -Tail 30) -join "`n"
+              Write-Output ("::error title=$test::" + $text.Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A'))
+              exit $status
+            }
           }
       - name: Run regression suites
         shell: pwsh

@@ -245,12 +245,12 @@ async function main() {
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
     await fs.rename(managed, managed + '-moved');
     const beforeMissing = sent.length;
-    await page.locator('#input').fill('Новая задача для удалённой папки');
+    await page.locator('#input').fill('Разработай приложение в удалённой папке');
     await page.locator('#btn-send').click();
-    await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.includes('Рабочая директория этого чата недоступна'));
+    await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.includes('Рабочая директория проекта отсутствует на диске'));
     assert.equal(sent.length, beforeMissing);
-    assert.equal(await page.locator('#input').inputValue(), 'Новая задача для удалённой папки');
-    assert.ok((await page.evaluate(() => window.api.invoke('app:ready'))).diagnostics.some(({ phase }) => phase === 'workspace'));
+    assert.equal(await page.locator('#input').inputValue(), 'Разработай приложение в удалённой папке');
+    assert.ok((await page.evaluate(() => window.api.invoke('app:ready'))).diagnostics.some(({ code }) => code === 'WORKSPACE_MISSING'));
 
     await page.getByRole('button', { name: 'Подробнее', exact: true }).click();
     await page.getByRole('button', { name: 'Обычный агент', exact: true }).click();
@@ -290,7 +290,14 @@ async function main() {
     const checkpoint = JSON.parse(await fs.readFile(checkpointPath, 'utf8'));
     assert.equal(checkpoint.reason, 'approval-required');
     assert.equal(checkpoint.history.at(-1).tool_call_id, 'waiting-1');
-    assert.equal((await page.evaluate(() => window.api.invoke('agent:continue'))).ok, true);
+    await page.locator('#input').fill('Привет');
+    await page.locator('#btn-send').click();
+    await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.startsWith('Готово'));
+    assert.equal(sent.at(-1).tools, undefined);
+    assert.deepEqual(JSON.parse(await fs.readFile(checkpointPath, 'utf8')), checkpoint);
+    await page.locator('#input').fill('Продолжи предыдущую задачу');
+    await page.locator('#btn-send').click();
+    await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.startsWith('Готово'));
 
     await page.locator('#btn-conv-new').click();
     await page.getByText('Чем помочь?').waitFor();

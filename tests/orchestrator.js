@@ -25,7 +25,7 @@ test('маршрутизация, проверка схемы плана, лим
   assert.equal(shouldPlan('agent', 'Заверши разработку приложения'), false);
   assert.equal(shouldPlan('auto', 'Заверши разработку приложения для создания конспектов лекций'), true);
   assert.equal(shouldPlan('auto', 'Что такое OCR?'), false);
-  assert.equal(shouldPlan('project', 'Привет'), true);
+  assert.equal(shouldPlan('project', 'Привет'), false);
   assert.throws(() => settings({ maxTasks: 100 }), /параметр/);
   const validate = (tasks) => validatePlan({ tasks }, limits, ['deepseek']);
   assert.deepEqual(validate([step('first'), step('second', ['first'])]).tasks[1].dependencies, ['first']);

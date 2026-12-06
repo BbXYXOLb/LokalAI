@@ -200,6 +200,7 @@ function createAgent(opts = {}) {
         partial: resumable && !!(content || lastContent),
         compression,
         ...(error?.blocker ? { blocker: error.blocker } : {}),
+        ...(error?.workspaceCode ? { workspaceCode: error.workspaceCode } : {}),
       };
       if (resumable) r.history = messages.slice(); // для «Продолжить выполнение»
       sendStep({ kind: 'final', reason, ok: r.ok, steps: steps.length, limit: maxAgentSteps });
@@ -432,7 +433,8 @@ function createAgent(opts = {}) {
         return {
           v, waiting, approval: failure,
           succeeded: call.ok && (call.result?.exit === undefined || call.result.exit === 0),
-          denied: call.code === 'ACCESS_DENIED' ? call.error : null,
+          denied: call.code === 'ACCESS_DENIED' ?
+            Object.assign(new Error(call.error), { workspaceCode: call.workspaceCode }) : null,
           message: { role: 'tool', tool_call_id: modelToolCalls[ti].id, content },
         };
       }
@@ -451,7 +453,7 @@ function createAgent(opts = {}) {
         const waiting = verdicts.find((verdict) => verdict.waiting);
         if (waiting) return finish(lastContent, 'approval-required', waiting.waiting);
         const denied = verdicts.find((verdict) => verdict.denied);
-        if (denied) return finish(lastContent, 'workspace-permission', new Error(denied.denied));
+        if (denied) return finish(lastContent, 'workspace-permission', denied.denied);
         const failed = verdicts.find(({ v }) => !v.ok);
         if (failed) return finish(lastContent || null, failed.v.reason); // частичный
       } else {
@@ -468,7 +470,7 @@ function createAgent(opts = {}) {
             }
             if (opts.onCheckpoint && ti !== toolCalls.length - 1) opts.onCheckpoint(messages);
             if (waiting) return finish(lastContent, 'approval-required', waiting);
-            if (denied) return finish(lastContent, 'workspace-permission', new Error(denied));
+            if (denied) return finish(lastContent, 'workspace-permission', denied);
             return finish(lastContent || null, v.reason); // частичный результат
           }
         }

@@ -157,8 +157,17 @@ function createWorkspacePermissions(file) {
       const target = path.resolve(root, raw);
       const project = get(id);
       if (!project || !within(root, target) || protectedUpdatePath(target, requested)) throw denied(target, requested);
-      const identity = probe(root, requested);
-      if (!identity?.isDirectory() || identity.dev !== project.device || identity.ino !== project.inode) throw denied(target, requested);
+      let identity;
+      try { identity = probe(root, requested); }
+      catch (error) {
+        if (['EACCES', 'EPERM', 'ACCESS_DENIED'].includes(error.code)) {
+          error.workspaceCode = error.code === 'ACCESS_DENIED' ? 'WORKSPACE_INVALID' : 'WORKSPACE_PERMISSION';
+        }
+        throw error;
+      }
+      if (!identity?.isDirectory() || identity.dev !== project.device || identity.ino !== project.inode) {
+        throw Object.assign(denied(target, requested), { workspaceCode: identity ? 'WORKSPACE_INVALID' : 'WORKSPACE_MISSING' });
+      }
       const stat = probe(target, requested);
       const operation = requested === 'write' ? stat ? 'edit' : 'create' : requested;
       if ((operation === 'delete' && target === root) || !ceiling.includes(operation)) throw denied(target, operation);

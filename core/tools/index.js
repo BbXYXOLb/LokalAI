@@ -22,7 +22,7 @@ function buildTools(cfg, opts = {}) {
   const webCfg = cfg2.web || {};
   const check = opts.scope?.check;
   const protect = opts.scope ? undefined : opts.protect;
-  const sandboxRoot = opts.scope?.root || config.resolvePath(safety.sandboxRoot || paths.projectsDir || 'data/projects');
+  const sandboxRoot = opts.scope?.root || config.sandboxPath(cfg2);
   const projectsDir = opts.scope?.root || config.resolvePath(paths.projectsDir || 'data/projects');
   const profileDir = config.resolvePath(paths.browserProfile || 'data/browser');
 

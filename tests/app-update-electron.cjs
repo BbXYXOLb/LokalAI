@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const { createServer } = require('node:http');
 const { once } = require('node:events');
 const { realpathSync } = require('node:fs');
 const os = require('node:os');
@@ -17,6 +18,17 @@ async function main() {
   const fixture = await fs.mkdtemp(path.join(realpathSync.native(os.tmpdir()), 'lokalai-update-electron-'));
   const root = path.join(fixture, 'app');
   const sqlite = path.join(root, 'data', 'lokalai.sqlite');
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    if (req.url === '/health') return res.end('{"status":"ok"}');
+    if (req.url === '/props') return res.end('{"default_generation_settings":{"n_ctx":16384}}');
+    if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    calls.push(JSON.parse(Buffer.concat(chunks)));
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end('data: {"choices":[{"delta":{"content":"Модель отвечает"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
   let electron;
   async function launch() {
     electron = await _electron.launch({ args: [root, '--user-data-dir=' + path.join(fixture, 'profile'),
@@ -36,12 +48,14 @@ async function main() {
 
   let window;
   try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
     await fs.cp(previous, root, { recursive: true });
     await fs.symlink(path.join(current, 'node_modules'), path.join(root, 'node_modules'), 'junction');
     const configFile = path.join(root, 'config', 'config.json');
     const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
-    config.engine.autoStart = false;
-    config.engine.modelId = 'retained-local-model';
+    Object.assign(config.engine, { autoStart: false, mode: 'llama', port: server.address().port, modelId: 'retained-local-model' });
+    config.orchestration = { mode: 'autonomous', project: 'old-project' };
     await fs.writeFile(configFile, JSON.stringify(config));
     window = await launch();
     assert.equal((await window.evaluate(() => window.api.invoke('app:ready'))).version, '0.3.0');
@@ -67,12 +81,27 @@ async function main() {
       assert.equal(state.app.modelId, 'retained-local-model');
       assert.ok(state.conversations.items.some(({ title }) => title === 'Сохраняемый диалог'));
       assert.ok(state.memory.some(({ text }) => text === 'Сохраняемая запись памяти'));
+      const id = state.conversations.items.find(({ title }) => title === 'Сохраняемый диалог').id;
+      await window.evaluate(async (id) => {
+        await window.api.invoke('conversations:open', id);
+        const prefs = await window.api.invoke('project:settings');
+        if (prefs.settings.mode !== 'autonomous') throw new Error('Saved autonomous settings were lost');
+      }, id);
+      await window.locator('#input').fill('Привет');
+      await window.locator('#btn-send').click();
+      await window.getByText('Модель отвечает', { exact: true }).waitFor();
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].messages.at(-1).content, 'Привет');
+      const history = await window.evaluate(() => window.api.invoke('app:ready'));
+      assert.ok(history.history.some(({ role, content }) => role === 'user' && content === 'Привет'));
       return true;
     });
     assert.equal(JSON.parse(await fs.readFile(path.join(loc.previous, 'package.json'), 'utf8')).version, '0.3.0');
     console.log('APP UPDATE ELECTRON PASS');
   } finally {
     if (electron) await close(window);
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
     await fs.rm(fixture, { recursive: true, force: true });
   }
 }
