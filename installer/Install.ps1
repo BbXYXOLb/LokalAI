@@ -5,7 +5,9 @@ param(
     [switch]$LibreOffice,
     [switch]$Tesseract,
     [switch]$PythonPdf,
-    [switch]$NoLaunch
+    [switch]$NoLaunch,
+    [switch]$SkipDocker,
+    [switch]$WithDocker
 )
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'LokalAI Setup requires x64 Windows.' }
@@ -29,14 +31,15 @@ function Start-Ollama([int]$Port) {
     $image = 'ollama/ollama:0.13.5@sha256:2c9595c555fd70a28363489ac03bd5bf9e7c5bdf2890373c3a830ffd7252ce6d'
     $binding = "127.0.0.1:${Port}:11434"
     $ErrorActionPreference = 'Continue'
-    $existing = & $script:Docker --context desktop-linux container ls --all --filter 'name=^/lokalai-ollama$' --format '{{.Names}}' 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        $errorDetails = [InvalidOperationException]::new('Could not query containers.')
+    $listing = Invoke-DockerSetupProbe 'container ls --all --filter "name=^/lokalai-ollama$" --format "{{.Names}}"'
+    if (!$listing.Ok) {
+        $script:DockerDiagnostic = $listing.Error
+        $errorDetails = [InvalidOperationException]::new($listing.Error)
         $errorDetails.Data['DockerListingUnavailable'] = $true
         throw $errorDetails
     }
     $ErrorActionPreference = 'Stop'
-    if ($existing -eq $container) {
+    if ($listing.Output -eq $container) {
         $info = & $script:Docker --context desktop-linux inspect --type container $container | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the existing container.' }
         $ports = @($info.HostConfig.PortBindings.'11434/tcp')
@@ -88,8 +91,14 @@ $app = Join-Path $root 'app'
 $previousConfig = Join-Path $app 'config\config.json'
 $old = if (Test-Path $previousConfig) { Get-Content $previousConfig -Raw -Encoding UTF8 | ConvertFrom-Json }
 $previousOllama = if ($old.engine.localGguf) { $old.engine.previousGgufEngine } else { $old.engine }
-if ((Test-Path $app) -and (!$old -or $previousOllama.backend -ne 'ollama')) {
-    throw 'The existing install directory does not contain a managed Ollama installation.'
+if (Test-Path -LiteralPath $app) {
+    $manifestPath = Join-Path $app 'package.json'
+    $installed = if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    }
+    if (!$old -or $old.app.name -ne 'LokalAI' -or $installed.name -ne 'lokalai') {
+        throw 'В папке назначения не обнаружена управляемая установка LokalAI.'
+    }
 }
 function Assert-LokalAIClosed([string]$AppPath) {
     if (Get-CimInstance Win32_Process -Filter "Name = 'electron.exe'" | Where-Object {
@@ -110,14 +119,21 @@ if (!$PSBoundParameters.ContainsKey('Tesseract')) { $Tesseract = $resume.Tessera
 if (!$PSBoundParameters.ContainsKey('PythonPdf')) { $PythonPdf = $resume.PythonPdf -eq $true }
 if (!$PSBoundParameters.ContainsKey('SkipDocumentDependencies')) { $SkipDocumentDependencies = $resume.SkipDocumentDependencies -eq $true }
 if (!$PSBoundParameters.ContainsKey('NoLaunch')) { $NoLaunch = $resume.NoLaunch -eq $true }
+if (!$SkipDocker -and !$WithDocker) { $SkipDocker = $resume.SkipDocker -eq $true }
+if ($old -and ($previousOllama.backend -ne 'ollama' -or
+    ($previousOllama.profile -and $previousOllama.profile.type -ne 'docker-ollama'))) {
+    $SkipDocker = $true
+    Write-Host 'Сохраняем настроенный движок LokalAI.'
+}
 $progress = @{
     Model = $Model; LibreOffice = [bool]$LibreOffice; Tesseract = [bool]$Tesseract; PythonPdf = [bool]$PythonPdf
-    SkipDocumentDependencies = [bool]$SkipDocumentDependencies; NoLaunch = [bool]$NoLaunch; RestartBoot = $resume.RestartBoot
+    SkipDocumentDependencies = [bool]$SkipDocumentDependencies; NoLaunch = [bool]$NoLaunch; SkipDocker = [bool]$SkipDocker; RestartBoot = $resume.RestartBoot
 }
 Save-SetupProgress $resumeFile $progress
 Write-Host 'Step 1/3: Docker Desktop and Ollama'
-$withoutDocker = $false
-do {
+$withoutDocker = [bool]$SkipDocker
+$result = 'Ready'
+while (!$withoutDocker) {
     try { $result = Start-Docker $progress.RestartBoot }
     catch {
         Write-Warning ('Не удалось подготовить Docker или WSL: ' + $_.Exception.Message)
@@ -127,7 +143,7 @@ do {
         else { $result = 'Deferred' }
     }
     break
-} while ($true)
+}
 if ($result -eq 'RestartRequired') {
     $progress.RestartBoot = Get-SetupBootId
     Save-SetupProgress $resumeFile $progress
@@ -149,6 +165,7 @@ while (!$withoutDocker) {
     } catch {
         if (Test-Docker) {
             if (!$_.Exception.Data['DockerListingUnavailable']) { throw }
+            $script:DockerDiagnostic = $_.Exception.Message
             if (!(Show-DockerSetupChoice)) { exit 20 }
         }
         if (!(Wait-DockerEngine)) { exit 20 }

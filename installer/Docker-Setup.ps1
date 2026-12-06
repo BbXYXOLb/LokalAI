@@ -1,38 +1,110 @@
-﻿function Find-Docker {
-    $candidate = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
-    if (Test-Path -LiteralPath $candidate) { return $candidate }
+﻿function Get-DockerRegistryRoots {
+    if ($env:OS -ne 'Windows_NT') { return }
+    foreach ($hive in @('HKCU:', 'HKLM:')) {
+        foreach ($appName in @('Docker Desktop.exe', 'docker.exe')) {
+            $entry = Get-Item -LiteralPath "$hive\Software\Microsoft\Windows\CurrentVersion\App Paths\$appName" -ErrorAction SilentlyContinue
+            if ($entry) {
+                $executable = [Environment]::ExpandEnvironmentVariables([string]$entry.GetValue('')).Trim('"')
+                if ($executable -and [IO.Path]::IsPathRooted($executable)) {
+                    $directory = Split-Path -Parent $executable
+                    if ($directory -match '[\\/]resources[\\/]bin$') { Split-Path -Parent (Split-Path -Parent $directory) }
+                    else { $directory }
+                }
+            }
+        }
+        foreach ($prefix in @('Software', 'Software\WOW6432Node')) {
+            $uninstall = "$hive\$prefix\Microsoft\Windows\CurrentVersion\Uninstall"
+            Get-ItemProperty -Path "$uninstall\*" -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -eq 'Docker Desktop' -and $_.InstallLocation } |
+                ForEach-Object { [Environment]::ExpandEnvironmentVariables([string]$_.InstallLocation).Trim('"') }
+        }
+    }
+}
+
+function Get-DockerInstallRoots {
+    $directories = @(
+        foreach ($process in @(Get-Process -Name 'Docker Desktop','com.docker.backend' -ErrorAction SilentlyContinue)) {
+            if (!$process.Path) { continue }
+            $name = [IO.Path]::GetFileName($process.Path)
+            if ($name -eq 'Docker Desktop.exe') { Split-Path -Parent $process.Path }
+            elseif ($name -eq 'com.docker.backend.exe') {
+                $directory = Split-Path -Parent $process.Path
+                if ((Split-Path -Leaf $directory) -eq 'resources') { Split-Path -Parent $directory }
+            }
+        }
+        Get-DockerRegistryRoots
+        if ($env:LOCALAPPDATA) {
+            Join-Path $env:LOCALAPPDATA 'Programs\DockerDesktop'
+            Join-Path $env:LOCALAPPDATA 'Programs\Docker\Docker'
+        }
+        if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'Docker\Docker' }
+    )
+    $directories | Where-Object { $_ -and [IO.Path]::IsPathRooted($_) } | Select-Object -Unique
+}
+
+function Find-Docker {
+    foreach ($directory in Get-DockerInstallRoots) {
+        $candidate = Join-Path $directory 'resources\bin\docker.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction SilentlyContinue) { return $candidate }
+    }
     $command = Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue
     if ($command) { return @($command)[0].Source }
+}
+
+function Find-DockerDesktop {
+    foreach ($directory in Get-DockerInstallRoots) {
+        $candidate = Join-Path $directory 'Docker Desktop.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction SilentlyContinue) { return $candidate }
+    }
 }
 
 function Set-DockerExecutable {
     $script:Docker = Find-Docker
     if (!$script:Docker) { return }
     $bin = Split-Path $script:Docker -Parent
-    if (($env:Path -split ';')[0] -ne $bin) { $env:Path = "$bin;$env:Path" }
+    $separator = [IO.Path]::PathSeparator
+    $previous = @(($env:Path -split [regex]::Escape([string]$separator)) | Where-Object { $_ -and $_ -ne $bin })
+    $env:Path = (@($bin) + @($previous)) -join $separator
 }
 
-function Test-Docker {
-    if (!$script:Docker) { return $false }
+function Invoke-DockerSetupProbe([string]$Arguments) {
+    if (!$script:Docker) { return @{ Ok = $false; Error = 'docker.exe не найден.' } }
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $script:Docker
-    $start.Arguments = "--context desktop-linux info --format `"{{.OSType}}`""
+    $start.Arguments = "--context desktop-linux $Arguments"
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $start.StandardErrorEncoding = [Text.Encoding]::UTF8
     try {
         $process = [Diagnostics.Process]::Start($start)
         try {
             $output = $process.StandardOutput.ReadToEndAsync()
-            [void]$process.StandardError.ReadToEndAsync()
+            $errors = $process.StandardError.ReadToEndAsync()
             if (!$process.WaitForExit(8000)) {
                 if (!$process.HasExited) { $process.Kill() }
-                return $false
+                return @{ Ok = $false; Error = "Docker CLI не ответил за 8 секунд ($Arguments)." }
             }
-            return $process.ExitCode -eq 0 -and $output.Wait(500) -and $output.Result.Trim() -eq 'linux'
+            $stdout = if ($output.Wait(500)) { $output.Result.Trim() } else { '' }
+            $stderr = if ($errors.Wait(500)) { $errors.Result.Trim() } else { '' }
+            if ($process.ExitCode -ne 0) {
+                $details = if ($stderr) { $stderr } else { $stdout }
+                if ($details.Length -gt 1400) { $details = $details.Substring(0, 1400) }
+                return @{ Ok = $false; Error = "Docker CLI, код $($process.ExitCode). $details" }
+            }
+            return @{ Ok = $true; Output = $stdout }
         } finally { $process.Dispose() }
-    } catch { return $false }
+    } catch { return @{ Ok = $false; Error = "Ошибка запуска docker.exe: $($_.Exception.Message)" } }
+}
+
+function Test-Docker {
+    $probe = Invoke-DockerSetupProbe 'info --format "{{.OSType}}"'
+    $script:DockerDiagnostic = if (!$probe.Ok) { $probe.Error } elseif ($probe.Output -ne 'linux') {
+        "Docker CLI отвечает, но тип движка: '$($probe.Output)'. Нужен Linux Engine."
+    } else { '' }
+    return $probe.Ok -and $probe.Output -eq 'linux'
 }
 
 function Get-SetupBootId {
@@ -81,6 +153,9 @@ function Show-DockerSetupChoice([switch]$RestartRequired) {
         } else {
             'Docker Desktop установлен, но движок Docker ещё не готов. Откройте Docker Desktop, завершите первоначальную настройку и дождитесь запуска движка Linux (WSL 2). Затем нажмите «Повторить проверку». Если требуется перезагрузка, выберите «Продолжить позже» и откройте этот установщик снова.'
         }
+        if (!$RestartRequired -and $script:DockerDiagnostic) {
+            $label.Text += "`r`n`r`n" + $script:DockerDiagnostic
+        }
         $layout.Controls.Add($label)
         if (!$RestartRequired) {
             $retry = [Windows.Forms.Button]::new()
@@ -109,7 +184,7 @@ function Wait-DockerEngine([int]$Attempts = 12, [int]$DelaySeconds = 5) {
                 Write-Host 'Docker Engine (Linux) готов.'
                 return $true
             }
-            Write-Host "Docker Engine пока недоступен. Проверка $i из $Attempts."
+            Write-Host "Проверка Docker $i из ${Attempts}: $script:DockerDiagnostic"
             if ($i -lt $Attempts) { Start-Sleep -Seconds $DelaySeconds }
         }
     } while (Show-DockerSetupChoice)
@@ -127,7 +202,20 @@ function Start-Docker([string]$RestartBoot) {
     Set-DockerExecutable
     if (Test-Docker) { return 'Ready' }
     if ($RestartBoot -and $RestartBoot -eq (Get-SetupBootId)) { return 'RestartRequired' }
-    $desktop = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
+    $desktop = Find-DockerDesktop
+    if (!$desktop -and (Get-Process -Name 'Docker Desktop','com.docker.backend' -ErrorAction SilentlyContinue)) {
+        if (Wait-DockerEngine) { return 'Ready' }
+        return 'Deferred'
+    }
+    if ($desktop) {
+        Write-Host "Docker Desktop найден: $desktop"
+        if (!(Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue)) {
+            try { Start-Process -FilePath $desktop }
+            catch { Write-Host 'Откройте Docker Desktop вручную через меню «Пуск».' }
+        }
+        if (Wait-DockerEngine) { return 'Ready' }
+        return 'Deferred'
+    }
     $wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
     if (!(Test-Path -LiteralPath $wsl)) { throw 'WSL 2 is unavailable. Install a supported Windows 10/11 update.' }
     if (!(Test-SetupWsl $wsl)) {
@@ -142,11 +230,10 @@ function Start-Docker([string]$RestartBoot) {
         if ($process.ExitCode -ne 0) { throw "WSL installation failed: $($process.ExitCode)" }
         if (!(Test-SetupWsl $wsl)) { return 'RestartRequired' }
     }
-    if (!(Test-Path -LiteralPath $desktop)) {
-        Write-Host 'Устанавливаем Docker Desktop.'
-        if ((Install-Package 'Docker.DockerDesktop' -DetectRestart) -eq 'RestartRequired') { return 'RestartRequired' }
-    }
-    if (Test-Path -LiteralPath $desktop) {
+    Write-Host 'Устанавливаем Docker Desktop.'
+    if ((Install-Package 'Docker.DockerDesktop' -DetectRestart) -eq 'RestartRequired') { return 'RestartRequired' }
+    $desktop = Find-DockerDesktop
+    if ($desktop) {
         Write-Host 'Docker Desktop установлен. Проверяем готовность движка Docker.'
         if (!(Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue)) {
             try { Start-Process -FilePath $desktop }

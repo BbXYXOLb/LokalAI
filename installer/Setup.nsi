@@ -30,6 +30,8 @@ Page instfiles
 Section "LokalAI (required)" Core
   SectionIn RO
 SectionEnd
+Section "Docker Desktop и Ollama (локальный движок)" DockerEngine
+SectionEnd
 Section /o "LibreOffice (Office documents)" Office
 SectionEnd
 Section /o "Tesseract (OCR)" Ocr
@@ -42,6 +44,11 @@ Section
   SetOutPath "$PLUGINSDIR\payload"
   File /r "${PAYLOAD_GLOB}"
   StrCpy $2 ""
+  ${If} ${SectionIsSelected} ${DockerEngine}
+    StrCpy $2 "$2 -WithDocker"
+  ${Else}
+    StrCpy $2 "$2 -SkipDocker"
+  ${EndIf}
   ${If} ${SectionIsSelected} ${Office}
     StrCpy $2 "$2 -LibreOffice"
   ${EndIf}
