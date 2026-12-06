@@ -834,7 +834,7 @@ function registerIpc() {
     if (currentAbort || runningProject || engineSwitching || ollamaUpdating) return { ok: false, error: 'Дождитесь окончания активной задачи' };
     const command = typeof input.command === 'string' ? input.command.trim() : '';
     if (!command || command.length > 4000) return { ok: false, error: 'Введите команду до 4000 символов' };
-    if (['conversation', 'resume'].includes(chatIntent(command))) return { ok: true, mode, passthrough: true };
+    if (['conversation', 'question', 'resume'].includes(chatIntent(command))) return { ok: true, mode, passthrough: true };
     const previous = saved?.workspaceId === workspaceId && input.action === 'reply' ? saved : null;
     const original = previous?.spec.original || command;
     const answers = [...(previous?.answers || []), ...(previous ? [{ question: previous.spec.question, answer: command }] : [])].slice(-4);
@@ -1363,8 +1363,8 @@ function registerIpc() {
         reqMsgs = reqMsgs.map((message, index) => index === last ? { ...message, content: routed.text } : message);
         userText = routed.text;
       }
-      // Новый вопрос = новая задача: старое состояние для «Продолжить» не актуально.
-      if (store && convId && userText) deleteAgentResume(convId);
+      const conversationOnly = !routed && chatIntent(userText) === 'conversation';
+      if (store && convId && userText && !conversationOnly) deleteAgentResume(convId);
       const cfg = config.getConfig();
       const profile = payload.profile;
       const gen = generation.resolve(cfg, profile, provider ? null : currentSlotContext, remoteSafe);
@@ -1374,7 +1374,7 @@ function registerIpc() {
       const allowStructured = localOllama && cfg.engine.structuredTools === true;
       const pictures = localOllama && !remoteSafe ? attachmentPreviews(payload.attachments) : [];
       const vision = pictures.length > 0 && caps?.vision === true;
-      const agentEnabled = !!(!lan && toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText &&
+      const agentEnabled = !!(!lan && !conversationOnly && toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText &&
         !vision && (nativeTools || allowStructured));
       let modelNotice = !provider && cfg.engine.localGguf ?
         'Импортированный GGUF через llama.cpp работает в текстовом режиме.' : localOllama && !nativeTools && !allowStructured ?

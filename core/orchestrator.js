@@ -180,7 +180,7 @@ function chatIntent(goal) {
   if (/^(?:продолжи(?:те)? (?:предыдущую |текущую )?(?:задачу|работу|план|выполнение)|continue (?:the )?(?:previous |current )?(?:task|plan))[.!?]*$/iu.test(text)) return 'resume';
   if (/^(?:привет(?:ствую)?|здравствуй(?:те)?|добрый (?:день|вечер)|доброе утро|как дела|что ты умеешь|hello|hi|how are you|what can you do)[.!?\s]*$/iu.test(text)) return 'conversation';
   if (/^(?:какие файлы|что (?:есть|лежит) в|покажи (?:список )?файл|перечисли файл|(?:создай|запиши|прочитай|открой) (?:один |текстовый )?файл|list (?:the )?files)/iu.test(text)) return 'action';
-  if (/^(?:что|как|почему|объясни|what|how|why)(?:\s|[?!,:]|$)/iu.test(text)) return 'conversation';
+  if (/^(?:что|как|почему|объясни|what|how|why)(?:\s|[?!,:]|$)/iu.test(text)) return 'question';
   return null;
 }
 

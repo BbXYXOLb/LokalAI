@@ -290,7 +290,14 @@ async function main() {
     const checkpoint = JSON.parse(await fs.readFile(checkpointPath, 'utf8'));
     assert.equal(checkpoint.reason, 'approval-required');
     assert.equal(checkpoint.history.at(-1).tool_call_id, 'waiting-1');
-    assert.equal((await page.evaluate(() => window.api.invoke('agent:continue'))).ok, true);
+    await page.locator('#input').fill('Привет');
+    await page.locator('#btn-send').click();
+    await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.startsWith('Готово'));
+    assert.equal(sent.at(-1).tools, undefined);
+    assert.deepEqual(JSON.parse(await fs.readFile(checkpointPath, 'utf8')), checkpoint);
+    await page.locator('#input').fill('Продолжи предыдущую задачу');
+    await page.locator('#btn-send').click();
+    await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.startsWith('Готово'));
 
     await page.locator('#btn-conv-new').click();
     await page.getByText('Чем помочь?').waitFor();
