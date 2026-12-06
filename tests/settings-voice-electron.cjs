@@ -21,12 +21,16 @@ function sample() {
 
 async function main() {
   const root = path.resolve(__dirname, '..');
-  const copy = await fs.mkdtemp(path.join(realpathSync.native(os.tmpdir()), 'lokalai-голос-'));
+  const fixture = await fs.mkdtemp(path.join(realpathSync.native(os.tmpdir()), 'lokalai-голос-'));
+  const localAppData = path.join(fixture, 'локальный профиль');
+  const copy = path.join(localAppData, 'LokalAI', 'app');
+  await fs.mkdir(copy, { recursive: true });
+  let expectedKey = 'electron-fixture';
   let audioRequests = 0;
   let intentRequests = 0;
   const server = createServer(async (req, res) => {
     const route = new URL(req.url, 'http://127.0.0.1').pathname;
-    if (route !== '/inference' && req.headers.authorization !== 'Bearer electron-fixture') {
+    if (route !== '/inference' && req.headers.authorization !== 'Bearer ' + expectedKey) {
       return res.writeHead(401).end('Invalid API Key');
     }
     if (route === '/v1/models') return res.end('{"data":[{"id":"mock-model"}]}');
@@ -42,7 +46,10 @@ async function main() {
     for await (const chunk of req) chunks.push(chunk);
     const input = JSON.parse(Buffer.concat(chunks));
     const compiler = input.messages[0]?.content.includes('Ты интерпретатор намерения');
-    if (!compiler) return res.writeHead(400).end();
+    if (!compiler) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      return res.end('data: {"choices":[{"delta":{"content":"Ответ из защищённого чата"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    }
     assert.equal(input.tools, undefined);
     const command = JSON.parse(input.messages[1].content);
     intentRequests++;
@@ -64,14 +71,16 @@ async function main() {
     const configFile = path.join(copy, 'config', 'config.json');
     const cfg = JSON.parse(await fs.readFile(configFile));
     Object.assign(cfg.engine, { autoStart: false, mode: 'llama', apiKey: 'electron-fixture', port: server.address().port, modelId: 'mock-model' });
+    cfg.agent.enabled = false;
     cfg.voice = { port: server.address().port, wake: true };
     cfg.intent = { mode: 'review' };
     await fs.writeFile(configFile, JSON.stringify(cfg));
     const audio = path.join(copy, 'тест.wav');
     await fs.writeFile(audio, sample());
-    app = await _electron.launch({ args: [copy, '--user-data-dir=' + path.join(copy, 'profile'), '--use-fake-device-for-media-stream',
+    const launch = () => _electron.launch({ env: { ...process.env, LOCALAPPDATA: localAppData }, args: [copy, '--user-data-dir=' + path.join(copy, 'profile'), '--use-fake-device-for-media-stream',
       '--use-file-for-fake-audio-capture=' + audio,
       ...(process.env.LOKALAI_TEST_NO_SANDBOX === '1' ? ['--no-sandbox'] : [])] });
+    app = await launch();
     const page = await app.firstWindow();
     page.setDefaultTimeout(15000);
     await page.getByText('Чем помочь?').waitFor();
@@ -112,11 +121,57 @@ async function main() {
     const draft = await page.evaluate(() => window.api.invoke('intent:compile', { action: 'restore' }));
     assert.equal(draft.draft.answers.length, 1);
     assert.equal(intentRequests, 2);
+
+    await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await page.evaluate(() => window.SettingsCenter.choose('autonomy'));
+    const intentForm = page.locator('#intent-settings');
+    await intentForm.getByLabel('Глобальный режим').selectOption('direct');
+    await intentForm.getByRole('button', { name: 'Сохранить', exact: true }).click();
+    await page.locator('#intent-spec').waitFor({ state: 'hidden' });
+    await page.getByRole('button', { name: 'Чаты', exact: true }).click();
+
+    // Reproduce a live GUI with a cached key after the server key has changed.
+    expectedKey = 'rotated-electron-fixture';
+    await page.locator('#input').fill('Привет');
+    await page.locator('#btn-send').click();
+    await page.getByText('HTTP 401: llama-server отклонил API-ключ.', { exact: false }).first().waitFor();
+    const before = await page.evaluate(() => window.api.invoke('engine:auth-diagnostics'));
+    assert.equal(before.managed, process.platform === 'win32');
+    assert.ok(before.authenticatedRequests.some((entry) => entry.route === '/v1/chat/completions' &&
+      entry.target === 'local-engine' && entry.authorization && entry.status === 401));
+    const updated = JSON.parse(await fs.readFile(configFile, 'utf8'));
+    updated.engine.apiKey = expectedKey;
+    await fs.writeFile(configFile + '.next', JSON.stringify(updated));
+    await fs.rename(configFile + '.next', configFile);
+    await page.locator('#input').fill('Как дела?');
+    await page.locator('#btn-send').click();
+    await page.getByText('Ответ из защищённого чата', { exact: true }).waitFor();
+    const after = await page.evaluate(() => window.api.invoke('engine:auth-diagnostics'));
+    assert.ok(after.authenticatedRequests.some((entry) => entry.route === '/v1/chat/completions' &&
+      entry.target === 'local-engine' && entry.authorization && entry.status === 200));
+    assert.doesNotMatch(JSON.stringify(after), /electron-fixture/);
+    assert.equal((await page.evaluate(() => window.api.invoke('engine:check'))).status.model, 'mock-model');
+    if (process.platform === 'win32') {
+      await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+      await page.evaluate(() => window.SettingsCenter.choose('models'));
+      const profiles = page.getByText('Профили запуска', { exact: true });
+      if (!await profiles.evaluate((element) => element.parentElement.open)) await profiles.click();
+      await page.locator('#engine-profile').selectOption({ label: 'WSL fixture' });
+      await form.getByLabel('Авторизация').selectOption('profile');
+      await form.getByLabel('API-ключ профиля').fill(expectedKey);
+      await form.getByRole('button', { name: 'Сохранить авторизацию' }).click();
+      await page.locator('#engine-note').getByText('Настройки профиля сохранены').waitFor();
+      assert.doesNotMatch(await fs.readFile(configFile, 'utf8'), /rotated-electron-fixture/);
+      await app.close();
+      app = await launch();
+      const reopened = await app.firstWindow();
+      assert.equal((await reopened.evaluate(() => window.api.invoke('engine:check'))).status.model, 'mock-model');
+    }
     console.log('SETTINGS-VOICE-ELECTRON PASS (искусственный аудиосигнал, ответы STT и LLM имитируются)');
   } finally {
     await app?.close();
     await new Promise((resolve) => server.close(resolve));
-    await fs.rm(copy, { recursive: true, force: true });
+    await fs.rm(fixture, { recursive: true, force: true });
   }
 }
 

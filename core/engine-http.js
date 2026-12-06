@@ -7,6 +7,25 @@ const credentials = require('./engine-credentials');
 
 const code = 'ENGINE_AUTH_REQUIRED';
 const denied = new Map();
+const recent = new Map();
+
+function trace(route, target, requestHeaders, status) {
+  const label = route.split('?')[0];
+  const key = target + ':' + label;
+  recent.set(key, { route: label, target, authorization: typeof requestHeaders.Authorization === 'string', status, at: Date.now() });
+}
+
+function diagnostics() {
+  const cfg = config.getConfig();
+  const engine = credentials.resolve(cfg);
+  return {
+    managed: config.isManagedInstall(),
+    mode: engine.profile?.type || engine.backend || 'llama',
+    keyConfigured: Boolean(engine.apiKey),
+    credentialSource: engine.profile?.keyRef || (engine.profile?.type === 'wsl' ? 'legacy' : 'engine'),
+    authenticatedRequests: Array.from(recent.values()).sort((a, b) => b.at - a.at),
+  };
+}
 
 function current() { return credentials.resolve(config.getConfig()); }
 
@@ -44,9 +63,11 @@ function headers(engine) {
 function retry(engine) { denied.delete(identity(engine)); }
 
 async function get(engine, route, timeoutMs) {
-  const result = await net.httpJson('GET', endpoint(engine) + route, { headers: headers(engine), timeoutMs });
+  const requestHeaders = headers(engine);
+  const result = await net.httpJson('GET', endpoint(engine) + route, { headers: requestHeaders, timeoutMs });
+  trace(route, 'local-engine', requestHeaders, result.status);
   if (result.status === 401) throw rejectAuthorization(engine);
   return result;
 }
 
-module.exports = { current, endpoint, get, headers, code, retry, rejectAuthorization, failure };
+module.exports = { current, endpoint, get, headers, code, retry, rejectAuthorization, failure, trace, diagnostics };

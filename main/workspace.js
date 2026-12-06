@@ -505,7 +505,9 @@ function createContextProbe(onCapabilities = () => {}) {
     if (!identity || Date.now() < next) return context;
     next = Date.now() + 30000;
     const http = require('../core/engine-http');
-    http.get({ ...http.current(), host: engine.host, port: engine.port }, '/props?model=' + encodeURIComponent(engine.model), 2500).then((result) => {
+    const current = require('../core/engine').apiEngine();
+    if (current.host !== engine.host || current.port !== engine.port) return context;
+    http.get(current, '/props?model=' + encodeURIComponent(engine.model), 2500).then((result) => {
       if (key === identity) {
         const generation = result.data?.default_generation_settings;
         context = asNumber(generation?.n_ctx);

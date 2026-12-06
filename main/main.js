@@ -1254,6 +1254,8 @@ function registerIpc() {
   for (const action of ['start', 'stop', 'restart', 'check']) {
     handle('engine:' + action, (evt) => fromMainFrame(evt) ? controlEngine(action) : { ok: false });
   }
+  handle('engine:auth-diagnostics', (evt) => fromMainFrame(evt) ?
+    { ok: true, ...engineHttp.diagnostics() } : { ok: false });
   handle('engine:journal', async (evt) => {
     if (!fromMainFrame(evt)) return { ok: false };
     const mode = engine.currentMode();

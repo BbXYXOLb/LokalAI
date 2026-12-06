@@ -98,13 +98,14 @@ function completionRequest(messages, opts, stream) {
     transport: target ? https : http,
     url: target ? target.url + '/chat/completions' : engineHttp.endpoint(engine) + '/v1/chat/completions',
     headers: target ? { Authorization: 'Bearer ' + target.apiKey } : engineHttp.headers(engine),
+    route: target ? 'provider' : useOllama ? 'ollama' : 'local-engine',
     errorForStatus: (status, data) => !target && !useOllama && status === 401 ? engineHttp.rejectAuthorization(engine)
       : new Error(`HTTP ${status}: ${target ? 'внешний провайдер' : data}`),
   };
 }
 
 async function rawChatComplete(messages, opts = {}) {
-  const { body, originalName, transport, url, headers, errorForStatus } = completionRequest(messages, opts, false);
+  const { body, originalName, transport, url, headers, route, errorForStatus } = completionRequest(messages, opts, false);
   const payload = JSON.stringify(body);
   const t0 = Date.now();
   const signal = opts.signal || null;
@@ -154,6 +155,7 @@ async function rawChatComplete(messages, opts = {}) {
         ),
       },
       (res) => {
+        engineHttp.trace('/v1/chat/completions', route, headers, res.statusCode);
         let data = '';
         res.on('data', (c) => {
           data += c;
@@ -196,7 +198,7 @@ async function rawChatComplete(messages, opts = {}) {
 
 function rawChatStream(messages, opts = {}) {
   return new Promise((resolve, reject) => {
-    const { body, originalName, transport, url, headers, errorForStatus } = completionRequest(messages, opts, true);
+    const { body, originalName, transport, url, headers, route, errorForStatus } = completionRequest(messages, opts, true);
     if (!opts.provider && !ollama.enabled(eng()) && typeof opts.thinking === 'boolean') body.thinking = opts.thinking;
     body.stream_options = { include_usage: true };
     if (!opts.provider && !ollama.enabled(eng()) && opts.onWorkspaceMetrics) body.timings_per_token = true;
@@ -316,6 +318,7 @@ function rawChatStream(messages, opts = {}) {
         ),
       },
       (res) => {
+        engineHttp.trace('/v1/chat/completions', route, headers, res.statusCode);
         if (res.statusCode !== 200) {
           let errd = '';
           res.on('data', (c) => { if (!opts.provider && errd.length < 8192) errd += c.toString().slice(0, 8192 - errd.length); });

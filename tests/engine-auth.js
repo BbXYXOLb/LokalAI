@@ -72,7 +72,6 @@ test('custom WSL launch, health, models, props and tool streaming use the effect
   const api = require(path.join(temp, 'core', 'engine-http'));
   const llm = require(path.join(temp, 'core', 'llm'));
   const supervisor = require(path.join(temp, 'core', 'supervisor'));
-  const config = require(path.join(temp, 'core', 'config'));
   assert.equal((await engine.start()).status.ctx, 131072);
   assert.equal(launches, 1);
   assert.equal(await engine.health(), true);
@@ -108,7 +107,6 @@ test('custom WSL launch, health, models, props and tool streaming use the effect
   assert.equal(calls.length, after401);
   assert.equal(launches, 1);
   write(required);
-  config.resetConfig();
   assert.equal((await engine.status()).modelLoaded, true);
   assert.equal((await llm.chatComplete(messages)).content, 'Ответ');
   assert.equal(launches, 1);

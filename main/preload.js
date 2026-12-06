@@ -54,7 +54,7 @@ const INVOKE_CHANNELS = [
   'engine:start',
   'engine:restart',
   'engine:check',
-  'engine:journal',
+  'engine:journal', 'engine:auth-diagnostics',
   'engine:profiles',
   'engine:stop',
   'chat:send',

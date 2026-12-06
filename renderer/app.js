@@ -1918,10 +1918,19 @@ $('#engine-save-key').onclick = () => run(() => saveEngineProfile('credentials')
 editEngine('');
 
 async function engineAction(action) {
-  if (action === 'journal') {
-    const result = await invoke('engine:journal');
+  if (['journal', 'auth-diagnostics'].includes(action)) {
+    const result = await invoke('engine:' + action);
     if (!result.ok) return notify(result.error || 'Журнал недоступен');
-    $('#engine-log').textContent = result.text || 'Для этого режима локального журнала пока нет.';
+    if (action === 'auth-diagnostics') {
+      const routes = { 'local-engine': 'локальный движок', provider: 'провайдер или LAN', ollama: 'Ollama' };
+      $('#engine-log').textContent = [
+        'Профиль: ' + result.mode + ' · источник ключа: ' + result.credentialSource,
+        'Ключ в активной конфигурации: ' + (result.keyConfigured ? 'задан' : 'отсутствует'),
+        'Управляемая установка: ' + (result.managed ? 'да' : 'нет'),
+        ...result.authenticatedRequests.map(({ route, target, status, authorization }) =>
+          routes[target] + ' · ' + route + ' · HTTP ' + status + ' · Authorization: ' + (authorization ? 'передан' : 'отсутствует')),
+      ].join('\n');
+    } else $('#engine-log').textContent = result.text || 'Для этого режима локального журнала пока нет.';
     $('#engine-log-panel').hidden = false;
     $('#engine-log-panel').open = true;
     show('settings');

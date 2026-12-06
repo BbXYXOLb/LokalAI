@@ -368,7 +368,7 @@ function stopOwnedGguf() {
 }
 
 module.exports = {
-  status, start, stop, health, wslShell, wslProjectRoot,
+  status, start, stop, health, apiEngine, wslShell, wslProjectRoot,
   portOpen, currentMode, setMode, startLocal, stopLocal, stopOwnedGguf, readState, writeState,
 };
 
