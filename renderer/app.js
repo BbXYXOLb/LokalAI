@@ -1346,17 +1346,20 @@ const loaders = {
 };
 
 let noticedUpdate;
+let migrationAvailable = false;
 function showUpdates(update) {
   if (!update?.current) return;
   const { current, candidate, supported, history, state, progress, error, canRollback } = update;
-  const busy = ['checking', 'downloading', 'waiting', 'installing'].includes(state);
+  migrationAvailable = update.migration === true;
+  const busy = ['checking', 'downloading', 'preparing', 'waiting', 'installing'].includes(state);
   $('#updates-current').textContent = 'Текущая версия · ' + current;
   $('#updates-candidate').textContent = candidate ?
     [candidate.value, candidate.publishedAt ? new Date(candidate.publishedAt).toLocaleDateString('ru') : '',
-      (candidate.size / 1024).toFixed(0) + ' КБ'].filter(Boolean).join(' · ') : '';
+      ((candidate.installer?.size || candidate.size) / 1024).toFixed(0) + ' КБ'].filter(Boolean).join(' · ') : '';
   $('#updates-notes').hidden = !candidate?.notes;
   $('#updates-notes-text').textContent = candidate?.notes || '';
-  $('#updates-install').disabled = busy || !supported || !candidate;
+  $('#updates-install').textContent = migrationAvailable ? 'Перейти на управляемую установку' : 'Скачать и установить';
+  $('#updates-install').disabled = busy || !(supported || migrationAvailable) || !candidate;
   $('#updates-check').disabled = busy;
   $('#updates-mode').disabled = busy;
   $('#updates-channel').disabled = busy;
@@ -1365,8 +1368,8 @@ function showUpdates(update) {
   if (state === 'downloading') $('#updates-progress').value = progress;
   else $('#updates-progress').removeAttribute('value');
   const labels = { checking: 'Проверяем GitHub', available: 'Доступно обновление', current: 'Новых версий нет',
-    downloaded: 'Пакет скачан и проверен', downloading: 'Скачиваем и проверяем пакет', waiting: 'Ожидаем завершения активных задач', installing: 'Перезапускаем LokalAI для установки' };
-  $('#updates-status').textContent = error || (!supported ? 'Установка обновлений доступна в управляемой версии Windows' : labels[state] || '');
+    downloaded: 'Пакет скачан и проверен', preparing: 'Подготавливаем установку Windows', downloading: 'Скачиваем и проверяем пакет', waiting: 'Ожидаем завершения активных задач', installing: 'Перезапускаем LokalAI для установки' };
+  $('#updates-status').textContent = error || (!(supported || migrationAvailable) ? 'Установка обновлений доступна в управляемой версии Windows' : labels[state] || '');
   const statuses = { installed: 'Установлено', restored: 'Восстановлено после сбоя', failed: 'Сбой обновления' };
   $('#updates-history').replaceChildren(...history.map((item) => element('li', '', [
     new Date(item.at).toLocaleString('ru'), statuses[item.status], item.version,
@@ -1393,7 +1396,15 @@ $('#updates-channel').onchange = $('#updates-mode').onchange = () => run(async (
 function applyUpdate(rollback) {
   return run(async () => showUpdates(await invoke('updates:apply', { rollback, defer: $('#updates-defer').checked })));
 }
-$('#updates-install').onclick = () => applyUpdate(false);
+$('#updates-install').onclick = () => {
+  if (!migrationAvailable) return applyUpdate(false);
+  return run(async () => {
+    const confirmed = await ask('Перейти на управляемую установку?',
+      'LokalAI скачает проверенный установщик, создаст отдельную копию данных и перезапустится. Подготовка может занять несколько минут. Перед завершением остановите задачи.',
+      { confirm: 'Перенести данные' });
+    if (confirmed) showUpdates(await invoke('updates:migrate'));
+  });
+};
 $('#updates-rollback').onclick = () => applyUpdate(true);
 
 function run(callback) {

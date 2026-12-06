@@ -229,7 +229,7 @@ async function checkPreferredUpdates() {
   return result;
 }
 
-async function applyUpdateWhenIdle(start, defer) {
+async function applyUpdateWhenIdle(start, defer, migration = false) {
   const gateFile = path.join(config.ROOT, 'data', 'telegram-turn-lock.sqlite');
   const idle = () => !currentAbort && !runningProject && !modelDownload && !ollamaUpdating && !engineSwitching && !providerTest &&
     !delegation?.list().some(({ status }) => status === 'queued' || status === 'running') &&
@@ -241,8 +241,8 @@ async function applyUpdateWhenIdle(start, defer) {
         const started = await telegramGate.gate(async () => {
           if (!idle()) return false;
           updateRestarting = true;
-          try { await start(gateFile); }
-          catch (error) { updateRestarting = false; throw error; }
+          try { if (migration) await closeTools(); await start(gateFile); }
+          catch (error) { updateRestarting = false; if (migration) await initTools(); throw error; }
           quit();
           return true;
         }, { file: gateFile, wait: 0 });
@@ -1086,7 +1086,7 @@ function registerIpc() {
     const cfg = config.getConfig();
     if (input) {
       if (!updateChannels.includes(input.channel) || !updateModes.includes(input.mode)) return { ok: false };
-      if (['checking', 'downloading', 'waiting', 'installing'].includes(updates.snapshot().state)) return { ok: false, error: 'Дождитесь окончания операции обновления' };
+      if (['checking', 'downloading', 'preparing', 'waiting', 'installing'].includes(updates.snapshot().state)) return { ok: false, error: 'Дождитесь окончания операции обновления' };
       const previous = cfg.updates;
       cfg.updates = { channel: input.channel, mode: input.mode };
       try { config.saveConfig(); } catch (error) { cfg.updates = previous; throw error; }
@@ -1094,6 +1094,7 @@ function registerIpc() {
     return { ok: true, ...updatePreferences() };
   });
   handle('updates:check', (evt) => fromMainFrame(evt) ? checkPreferredUpdates() : { ok: false });
+  handle('updates:migrate', (evt) => fromMainFrame(evt) ? updates.migrateInstall() : { ok: false });
   handle('updates:apply', (evt, input) => fromMainFrame(evt) ? updates.start(input?.rollback === true, input?.defer === true) : { ok: false });
 
   handle('engine:status', async () => {
@@ -2253,21 +2254,12 @@ async function initTools() {
 }
 
 function closeTools() {
-  const swallow = (p) => {
-    if (p && typeof p.catch === 'function') p.catch(() => {});
-  };
-  try {
-    if (closeMcp) swallow(closeMcp());
-  } catch (e) {
-    /* ignore */
-  }
-  try {
-    if (toolRegistry) swallow(toolRegistry.close());
-  } catch (e) {
-    /* ignore */
-  }
+  const close = async (handler) => { try { await handler?.(); } catch { /* Continue shutdown. */ } };
+  const registry = toolRegistry;
+  const closing = Promise.all([close(closeMcp), close(registry ? () => registry.close() : null)]);
   closeMcp = null;
   toolRegistry = null;
+  return closing;
 }
 
 // ---------- smoke-тест ----------
@@ -3033,6 +3025,39 @@ if (!gotLock) {
     } else if (SMOKE) {
       runSmoke();
     } else {
+      const migrationBoot = process.env.LOKALAI_MIGRATION_BOOT;
+      delete process.env.LOKALAI_MIGRATION_BOOT;
+      if (migrationBoot && config.isManagedInstall()) {
+        await toolsReady;
+        const { home, migrationId } = require('./git-migration-worker');
+        if (store && migrationId.test(migrationBoot)) {
+          const transaction = path.join(home(), 'git-migrations', migrationBoot);
+          if (!win || win.isDestroyed()) throw new Error('Migration renderer is unavailable');
+          const contents = win.webContents;
+          if (contents.isLoading()) {
+            await new Promise((resolve, reject) => {
+              contents.once('did-finish-load', resolve);
+              contents.once('did-fail-load', (_event, code, message, _url, isMainFrame) => {
+                if (isMainFrame) reject(new Error('Migration renderer failed: ' + code + ' ' + message));
+              });
+            });
+          }
+          if (!contents.getURL().startsWith('file:')) throw new Error('Migration renderer did not open');
+          fs.writeFileSync(path.join(transaction, 'ready'), 'ready', { flag: 'wx' });
+          const completed = path.join(transaction, 'result.json');
+          const deadline = Date.now() + 10000;
+          while (!fs.existsSync(completed) && Date.now() < deadline) {
+            await require('node:timers/promises').setTimeout(100);
+          }
+          if (!fs.existsSync(completed) || JSON.parse(fs.readFileSync(completed, 'utf8')).status !== 'done') return;
+          try {
+            const desktopShortcut = path.join(app.getPath('desktop'), 'LokalAI.lnk');
+            if (!fs.existsSync(desktopShortcut)) shell.writeShortcutLink(desktopShortcut, 'create', {
+              target: path.join(config.ROOT, 'launcher', 'LokalAI.bat'), cwd: config.ROOT, description: 'LokalAI',
+            });
+          } catch { /* The application can still be opened from its installed directory. */ }
+        } else return;
+      }
       const telegramEnabled = telegramSettings.read().enabled;
       if (remoteSettings.mode !== 'client' || telegramEnabled || modelSettings.listener) autoStartEngine();
       if (telegramEnabled) {

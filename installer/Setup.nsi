@@ -1,6 +1,7 @@
 ﻿Unicode true
 !include "x64.nsh"
 !include "Sections.nsh"
+!include "FileFunc.nsh"
 Name "LokalAI Setup"
 OutFile "${OUTPUT}"
 !ifdef APP_VERSION
@@ -43,6 +44,13 @@ Section
   InitPluginsDir
   SetOutPath "$PLUGINSDIR\payload"
   File /r "${PAYLOAD_GLOB}"
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/LOKALAIMIGRATION" $R1
+  IfErrors normal_setup
+  StrCpy $2 " -MigrationPrepare"
+  Goto exec_setup
+  normal_setup:
   StrCpy $2 ""
   ${If} ${SectionIsSelected} ${DockerEngine}
     StrCpy $2 "$2 -WithDocker"
@@ -58,6 +66,7 @@ Section
   ${If} ${SectionIsSelected} ${Pdf}
     StrCpy $2 "$2 -PythonPdf"
   ${EndIf}
+  exec_setup:
   StrCpy $1 "$SYSDIR\cmd.exe"
   ${If} ${RunningX64}
     StrCpy $1 "$WINDIR\Sysnative\cmd.exe"

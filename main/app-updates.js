@@ -3,10 +3,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
-const { spawn } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
 const { isManagedInstall } = require('../core/config');
 const { maxAsset, maxDecoded, unpack } = require('../core/update-package');
 
+const migration = require('./git-migration-worker');
+const migrationMarker = 'LokalAI-Git-Migration-v1.json';
+const installerName = 'LokalAI-Setup-win-x64.exe';
+const maxInstaller = 32 * 1024 * 1024;
 const assetName = 'LokalAI-Update-win-x64.json.gz';
 const repository = 'BbXYXOLb/LokalAI';
 const channels = ['stable', 'rc', 'nightly'];
@@ -23,26 +27,34 @@ function compare(a, b) {
   return 0;
 }
 
-function selectRelease(releases, current, channel) {
+function trustedAsset(release, name, limit) {
+  const matches = Array.isArray(release.assets) ? release.assets.filter((asset) => asset?.name === name) : [];
+  if (matches.length !== 1) return null;
+  const asset = matches[0];
+  const url = 'https://github.com/' + repository + '/releases/download/' + release.tag_name + '/' + name;
+  if (asset.browser_download_url !== url || !/^sha256:[a-f0-9]{64}$/i.test(asset.digest) ||
+      !Number.isInteger(asset.size) || asset.size < 1 || asset.size > limit) return null;
+  return { url, size: asset.size, sha256: asset.digest.slice(7).toLowerCase() };
+}
+
+function selectRelease(releases, current, channel, forMigration = false) {
   const local = version(current);
   if (!local || !channels.includes(channel) || !Array.isArray(releases)) throw new Error('Некорректный канал или номер версии');
   return releases.flatMap((release) => {
     const candidate = typeof release.tag_name === 'string' && release.tag_name.startsWith('v') && version(release.tag_name.slice(1));
     if (!candidate || release.draft || Boolean(release.prerelease) !== (candidate.channel !== 'stable') ||
-        channels.indexOf(candidate.channel) > channels.indexOf(channel) || compare(candidate, local) <= 0) return [];
-    const assets = Array.isArray(release.assets) ? release.assets.filter(({ name }) => name === assetName) : [];
-    if (assets.length !== 1) return [];
-    const asset = assets[0];
-    const url = 'https://github.com/' + repository + '/releases/download/' + release.tag_name + '/' + assetName;
-    if (asset.browser_download_url !== url || !/^sha256:[a-f0-9]{64}$/i.test(asset.digest) ||
-        !Number.isInteger(asset.size) || asset.size < 1 || asset.size > maxAsset) return [];
-    return [{ ...candidate, url, size: asset.size, sha256: asset.digest.slice(7).toLowerCase(),
+        channels.indexOf(candidate.channel) > channels.indexOf(channel) || compare(candidate, local) < (forMigration ? 0 : 1)) return [];
+    const update = trustedAsset(release, assetName, maxAsset);
+    const installer = forMigration ? trustedAsset(release, installerName, maxInstaller) : null;
+    const marker = forMigration ? trustedAsset(release, migrationMarker, 4096) : null;
+    if (!update || (forMigration && (!installer || !marker))) return [];
+    return [{ ...candidate, ...update, ...(forMigration ? { installer, marker } : {}),
       publishedAt: typeof release.published_at === 'string' ? release.published_at : '',
       notes: typeof release.body === 'string' ? release.body.slice(0, 10000) : '' }];
   }).sort((a, b) => compare(b, a))[0] || null;
 }
 
-async function download(candidate, onProgress, request = fetch) {
+async function download(candidate, onProgress, request = fetch, limit = maxAsset) {
   const signal = AbortSignal.timeout(120000);
   let url = new URL(candidate.url);
   for (let redirects = 0; redirects < 5; redirects++) {
@@ -60,7 +72,7 @@ async function download(candidate, onProgress, request = fetch) {
     let size = 0;
     for await (const chunk of response.body) {
       size += chunk.length;
-      if (size > candidate.size || size > maxAsset) throw new Error('Размер пакета не совпадает');
+      if (size > candidate.size || size > limit) throw new Error('Размер пакета не совпадает');
       chunks.push(chunk);
       onProgress(Math.floor(size / candidate.size * 100));
     }
@@ -77,6 +89,12 @@ function createUpdates({ root, current, emit, applyWhenIdle, executable, sqliteF
   const home = path.join(path.dirname(root), 'app-updates');
   const runtime = path.join(root, 'runtime', 'node', 'node.exe');
   const available = isManagedInstall(root) && fs.existsSync(runtime);
+  const sourceGit = process.platform === 'win32' && !available && fs.existsSync(path.join(root, '.git'));
+  let migrationBase;
+  if (sourceGit) {
+    try { migrationBase = migration.home(); } catch { /* Missing a supported LocalAppData directory. */ }
+  }
+  const eligible = !!migrationBase && !fs.existsSync(path.join(migrationBase, 'app'));
   const history = () => {
     try {
       const entries = JSON.parse(fs.readFileSync(path.join(home, 'history.json'), 'utf8'));
@@ -85,7 +103,7 @@ function createUpdates({ root, current, emit, applyWhenIdle, executable, sqliteF
     catch { return []; }
   };
   let candidate, staged, state = 'idle', progress = 0, error, active = false;
-  const snapshot = () => ({ ok: true, current, supported: !!available, candidate, state, progress, error, history: available ? history() : [],
+  const snapshot = () => ({ ok: true, current, supported: !!available, migration: eligible, candidate, state, progress, error: error ?? (migrationBase ? migration.lastResult(migrationBase, root)?.error : undefined), history: available ? history() : [],
     canRollback: !!available && fs.existsSync(path.join(home, 'previous', 'package.json')) });
   const publish = () => emit(snapshot());
   async function check(channel) {
@@ -99,7 +117,7 @@ function createUpdates({ root, current, emit, applyWhenIdle, executable, sqliteF
       const response = await fetch('https://api.github.com/repos/' + repository + '/releases?per_page=100',
         { headers: { Accept: 'application/vnd.github+json' }, redirect: 'error', signal: AbortSignal.timeout(12000) });
       if (!response.ok) throw new Error('GitHub недоступен: HTTP ' + response.status);
-      candidate = selectRelease(await response.json(), current, channel);
+      candidate = selectRelease(await response.json(), current, channel, eligible);
       if (staged && (staged.version !== candidate?.value || staged.sha !== candidate?.sha256)) {
         fs.rmSync(staged.directory, { force: true, recursive: true });
         staged = null;
@@ -169,7 +187,63 @@ function createUpdates({ root, current, emit, applyWhenIdle, executable, sqliteF
       return { ...snapshot(), ok: false };
     } finally { active = false; }
   }
-  return { snapshot, check, start };
+  async function migrateInstall() {
+    if (!eligible || active || !candidate?.installer || !candidate?.marker) {
+      return { ...snapshot(), ok: false, error: 'Действие миграции недоступно' };
+    }
+    active = true;
+    error = null;
+    const id = randomUUID();
+    let transaction;
+    try {
+      transaction = migration.prepareFolder(migrationBase, id);
+      state = 'downloading';
+      progress = 0;
+      publish();
+      const manifest = JSON.parse((await download(candidate.marker, () => {}, fetch, 4096)).toString('utf8').replace(/^\uFEFF/, ''));
+      if (manifest.format !== 1 || manifest.version !== candidate.value || !/^[a-f0-9]{40}$/.test(manifest.gitSha)) {
+        throw new Error('В релизе отсутствует корректный манифест миграции');
+      }
+      const installer = path.join(transaction, installerName);
+      const bytes = await download(candidate.installer, (value) => { if (progress !== value) { progress = value; publish(); } }, fetch, maxInstaller);
+      fs.writeFileSync(installer, bytes, { flag: 'wx' });
+      state = 'preparing';
+      publish();
+      await new Promise((resolve, reject) => {
+        execFile(installer, ['/S', '/LOKALAIMIGRATION'], {
+          cwd: transaction, env: { ...process.env, LOKALAI_MIGRATION_ID: id }, windowsHide: true, timeout: 20 * 60 * 1000,
+        }, (failure) => failure ? reject(new Error('Установщик завершился с кодом ' + (failure.code ?? 'запуска'))) : resolve());
+      });
+      const prepared = path.join(transaction, 'prepared');
+      if (!fs.existsSync(path.join(prepared, 'runtime', 'node', 'node.exe')) ||
+          !fs.existsSync(path.join(prepared, 'node_modules', 'electron', 'dist', 'electron.exe'))) {
+        throw new Error('Установщик не подготовил управляемую копию');
+      }
+      state = 'waiting';
+      publish();
+      await applyWhenIdle(async () => {
+        const worker = path.join(root, 'main', 'git-migration-worker.js');
+        const runtime = path.join(prepared, 'runtime', 'node', 'node.exe');
+        // The worker stays outside the tree it will rename.
+        const workerRuntime = path.join(transaction, 'migration-node.exe');
+        fs.copyFileSync(runtime, workerRuntime, fs.constants.COPYFILE_EXCL);
+        const child = spawn(workerRuntime, [worker, root, id, String(process.pid), executable, candidate.value],
+          { cwd: transaction, detached: true, stdio: 'ignore', windowsHide: true });
+        await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+        child.unref();
+        state = 'installing';
+        publish();
+      }, false, true);
+      return snapshot();
+    } catch (failure) {
+      if (transaction) { try { fs.rmSync(transaction, { recursive: true, force: true }); } catch { /* Preserve setup failure. */ } }
+      state = 'error';
+      error = failure.message;
+      publish();
+      return { ...snapshot(), ok: false };
+    } finally { active = false; }
+  }
+  return { snapshot, check, start, migrateInstall };
 }
 
 function lockMatches(root, stage) {

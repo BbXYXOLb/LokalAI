@@ -28,5 +28,5 @@ if not "%RESULT%"=="0" (
 set "RESULT=%ERRORLEVEL%"
 if "%RESULT%"=="5" exit /b 5
 if "%RESULT%"=="20" exit /b 20
-if not "%RESULT%"=="0" pause
+if not "%RESULT%"=="0" if not defined LOKALAI_MIGRATION_ID pause
 exit /b %RESULT%

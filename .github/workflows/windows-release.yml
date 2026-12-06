@@ -192,6 +192,8 @@ jobs:
               (Get-Content release/TEST-REPORT.txt -Raw) + [Environment]::NewLine +
               ((Get-Content CHANGELOG.md -TotalCount 22) -join [Environment]::NewLine)
             $notes | Set-Content release/RELEASE-NOTES.md -Encoding utf8
+            @{ format = 1; version = $env:RELEASE_VERSION; gitSha = $env:RELEASE_SHA } |
+              ConvertTo-Json | Set-Content release/LokalAI-Git-Migration-v1.json -Encoding utf8
             $files = Get-ChildItem release -File | Where-Object Name -ne 'SHA256SUMS.txt'
             $files | ForEach-Object {
               '{0}  {1}' -f (Get-FileHash $_.FullName).Hash.ToLowerInvariant(), $_.Name

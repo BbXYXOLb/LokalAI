@@ -7,7 +7,8 @@ param(
     [switch]$PythonPdf,
     [switch]$NoLaunch,
     [switch]$SkipDocker,
-    [switch]$WithDocker
+    [switch]$WithDocker,
+    [switch]$MigrationPrepare
 )
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'LokalAI Setup requires x64 Windows.' }
@@ -87,6 +88,39 @@ function Choose-Model {
 
 $source = Split-Path $PSScriptRoot -Parent
 $root = Join-Path $env:LOCALAPPDATA 'LokalAI'
+function Initialize-SetupStage([string]$Stage, [string]$InstalledNode) {
+    $downloads = Join-Path $Stage 'downloads'
+    New-Item -ItemType Directory -Path $downloads -Force | Out-Null
+    foreach ($item in @('core','config','main','renderer','telegram','launcher','package.json','package-lock.json','STABILITY_0.3.0_RU.md','tests')) {
+        Copy-Item (Join-Path $source $item) -Destination $Stage -Recurse
+    }
+    New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'installer') | Out-Null
+    foreach ($helper in @('Runtime.ps1', 'update-worker.js')) {
+        Copy-Item (Join-Path $PSScriptRoot $helper) (Join-Path $Stage 'installer')
+    }
+    $cache = Join-Path $root 'cache'
+    Install-Node $Stage $downloads -Cache $cache -ExistingRuntime $InstalledNode
+    Remove-SetupDirectory $downloads
+    Install-AppDependencies $Stage -Cache $cache
+
+}
+if ($MigrationPrepare) {
+    $migrationId = $env:LOKALAI_MIGRATION_ID
+    if ($migrationId -notmatch '^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$') { throw 'Invalid migration ID.' }
+    $transaction = Join-Path $root ('git-migrations\' + $migrationId)
+    if (!(Test-Path -LiteralPath $transaction -PathType Container)) { throw 'Migration session is missing.' }
+    foreach ($directory in @($root, (Split-Path -Parent $transaction), $transaction)) {
+        if ((Get-Item -LiteralPath $directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Linked migration directory is not allowed.'
+        }
+    }
+    $prepared = Join-Path $transaction 'prepared'
+    if (Test-Path -LiteralPath $prepared) { throw 'Migration package was already prepared.' }
+    New-Item -ItemType Directory -Path $prepared | Out-Null
+    try { Initialize-SetupStage $prepared }
+    catch { Remove-SetupDirectory $prepared; throw }
+    exit 0
+}
 $app = Join-Path $root 'app'
 $previousConfig = Join-Path $app 'config\config.json'
 $old = if (Test-Path $previousConfig) { Get-Content $previousConfig -Raw -Encoding UTF8 | ConvertFrom-Json }
@@ -198,21 +232,9 @@ Save-SetupProgress $resumeFile $progress
 Write-Host 'Step 2/3: Application runtime and supporting tools'
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 $stage = Join-Path $root ('setup-' + [guid]::NewGuid().ToString('N'))
-$downloads = Join-Path $stage 'downloads'
-New-Item -ItemType Directory -Path $downloads -Force | Out-Null
 try {
-    foreach ($item in @('core','config','main','renderer','telegram','launcher','package.json','package-lock.json','STABILITY_0.3.0_RU.md','tests')) {
-        Copy-Item (Join-Path $source $item) -Destination $stage -Recurse
-    }
-    New-Item -ItemType Directory -Force -Path (Join-Path $stage 'installer') | Out-Null
-    foreach ($helper in @('Runtime.ps1', 'update-worker.js')) {
-        Copy-Item (Join-Path $PSScriptRoot $helper) (Join-Path $stage 'installer')
-    }
-    $cache = Join-Path $root 'cache'
     $installedNode = if ($old) { Join-Path $app 'runtime\node' }
-    Install-Node $stage $downloads -Cache $cache -ExistingRuntime $installedNode
-    Remove-SetupDirectory $downloads
-    Install-AppDependencies $stage -Cache $cache
+    Initialize-SetupStage $stage $installedNode
 
     Write-Host 'Step 3/3: Install LokalAI and create a shortcut'
     $config = if ($old) { $old } else { Get-Content (Join-Path $stage 'config\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json }

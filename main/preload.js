@@ -39,6 +39,7 @@ const INVOKE_CHANNELS = [
   'updates:check',
   'updates:preferences',
   'updates:apply',
+  'updates:migrate',
   'engine:status',
   'engine:gguf-state',
   'engine:gguf-select',
