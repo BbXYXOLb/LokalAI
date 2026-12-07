@@ -111,10 +111,15 @@ function createWorkspacePermissions(file) {
     update(() => { get(id).terminalPolicy = policy; });
   }
   function setAndroidPolicy(id, value) {
-    if (!get(id) || !value || (value.image !== '' && !/^sha256:[a-f0-9]{64}$/.test(value.image || '')) ||
-        ['emulator', 'physicalInstall', 'exportApk'].some((key) => typeof value[key] !== 'boolean') ||
-        (value.emulator && !value.image)) throw new Error('Проверьте разрешения Android и ID образа');
-    update(() => { get(id).androidPolicy = { image: value.image, emulator: value.emulator,
+    const reject = (code) => { throw Object.assign(new Error(code), { code }); };
+    if (!get(id)) reject('WORKSPACE_UNREGISTERED');
+    if (!value || ['emulator', 'physicalInstall', 'exportApk'].some((key) => typeof value[key] !== 'boolean')) {
+      reject('ANDROID_POLICY_INVALID');
+    }
+    const image = value.image ?? '';
+    if (image !== '' && (typeof image !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(image))) reject('ANDROID_POLICY_IMAGE_INVALID');
+    if (value.emulator && !image) reject('ANDROID_POLICY_IMAGE_REQUIRED');
+    update(() => { get(id).androidPolicy = { image, emulator: value.emulator,
       physicalInstall: value.physicalInstall, exportApk: value.exportApk }; });
   }
 

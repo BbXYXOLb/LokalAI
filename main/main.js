@@ -716,7 +716,7 @@ function registerIpc() {
         if (picked.canceled) return projectState();
         input = { ...input, action: 'add', root: picked.filePaths[0] };
       }
-      if (input.activate && (convId !== currentConvId || remoteConversation(convId) || !convId || currentAbort)) {
+      if (input.action === 'add' && input.activate && (convId !== currentConvId || remoteConversation(convId) || !convId || currentAbort)) {
         throw new Error('Выбор проекта доступен в локальном чате без активной задачи');
       }
       if (input.action === 'add') {
@@ -771,8 +771,8 @@ function registerIpc() {
       }
       return projectState();
     } catch (error) {
-      const diagnostic = diagnose(error, 'workspace', { convId });
-      return { ...projectState(), ok: false, error: diagnostic.message, diagnostic };
+      const diagnostic = diagnose(error, 'workspace', { convId: input.action === 'bind' || input.activate ? convId : null });
+      return { ...projectState(), ok: false, code: diagnostic.code, error: diagnostic.message, diagnostic };
     }
   });
 

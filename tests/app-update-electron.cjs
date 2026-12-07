@@ -10,13 +10,16 @@ const path = require('node:path');
 const { _electron } = require('playwright');
 const { pack, unpack } = require('../core/update-package');
 const { apply, layout } = require('../installer/update-worker');
+const { createWorkspacePermissions } = require('../core/workspace-permissions');
 
 async function main() {
   const previous = process.env.LOKALAI_UPDATE_FROM;
   if (!previous) throw new Error('Set LOKALAI_UPDATE_FROM to a checkout of the previous release');
   const current = path.resolve(__dirname, '..');
   const fixture = await fs.mkdtemp(path.join(realpathSync.native(os.tmpdir()), 'lokalai-update-electron-'));
-  const root = path.join(fixture, 'app');
+  const localAppData = path.join(fixture, 'LocalAppData');
+  const root = path.join(localAppData, 'LokalAI', 'app');
+  const project = path.join(fixture, 'Внешний проект');
   const sqlite = path.join(root, 'data', 'lokalai.sqlite');
   const calls = [];
   const server = createServer(async (req, res) => {
@@ -31,7 +34,7 @@ async function main() {
   });
   let electron;
   async function launch() {
-    electron = await _electron.launch({ args: [root, '--user-data-dir=' + path.join(fixture, 'profile'),
+    electron = await _electron.launch({ env: { ...process.env, LOCALAPPDATA: localAppData }, args: [root, '--user-data-dir=' + path.join(fixture, 'profile'),
       ...(process.env.LOKALAI_TEST_NO_SANDBOX === '1' ? ['--no-sandbox'] : [])] });
     const window = await electron.firstWindow();
     await window.getByText('Чем помочь?').waitFor();
@@ -50,6 +53,8 @@ async function main() {
   try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
+    await fs.mkdir(path.dirname(root), { recursive: true });
+    await fs.mkdir(project);
     await fs.cp(previous, root, { recursive: true });
     await fs.symlink(path.join(current, 'node_modules'), path.join(root, 'node_modules'), 'junction');
     const configFile = path.join(root, 'config', 'config.json');
@@ -59,12 +64,17 @@ async function main() {
     await fs.writeFile(configFile, JSON.stringify(config));
     window = await launch();
     assert.equal((await window.evaluate(() => window.api.invoke('app:ready'))).version, '0.3.0');
-    await window.evaluate(async () => {
+    const convId = await window.evaluate(async () => {
       const entry = await window.api.invoke('conversations:new');
       await window.api.invoke('conversations:title', { id: entry.current, title: 'Сохраняемый диалог' });
       await window.api.invoke('memory:add', { text: 'Сохраняемая запись памяти' });
+      return entry.current;
     });
     await close(window);
+    const permissions = createWorkspacePermissions(path.join(root, 'data', 'workspace-permissions.json'));
+    const workspaceId = permissions.add(project);
+    permissions.setAndroidPolicy(workspaceId, { image: '', emulator: false, physicalInstall: false, exportApk: true });
+    permissions.bind(convId, workspaceId);
     const bundle = path.join(fixture, 'update.gz');
     const loc = layout(root);
     const stage = path.join(loc.home, 'stage-1');
@@ -87,6 +97,11 @@ async function main() {
         const prefs = await window.api.invoke('project:settings');
         if (prefs.settings.mode !== 'autonomous') throw new Error('Saved autonomous settings were lost');
       }, id);
+      const workspace = await window.evaluate(() => window.api.invoke('project:permissions'));
+      assert.equal(workspace.active, workspaceId);
+      assert.equal(workspace.projects[0].root, project);
+      assert.equal(workspace.projects[0].available, true);
+      assert.equal(workspace.projects[0].androidPolicy.exportApk, true);
       await window.locator('#input').fill('Привет');
       await window.locator('#btn-send').click();
       await window.getByText('Модель отвечает', { exact: true }).waitFor();

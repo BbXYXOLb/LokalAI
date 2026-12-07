@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const { createHash } = require('node:crypto');
 const { createOrchestrator, projectBudget, validId, relative, plannerPrompt, validatePlan, parseModelJson, planPath } = require('../core/orchestrator');
 const { readCheckedFile } = require('../core/workspace-permissions');
-const { createAndroidTools, detect, discover } = require('../core/tools/android');
+const { createAndroidTools, detect, discover, localGradleTask, localBuildProblem } = require('../core/tools/android');
 const { createTerminalTools } = require('../core/tools/terminal');
 const { createFsTools } = require('../core/tools/fs');
 const { createRegistry } = require('../core/tools/registry');
@@ -83,7 +83,7 @@ function access(run, manager) {
   if (run.workspaceId) {
     const scope = manager?.scope(run.workspaceId);
     if (!scope) throw workspaceError('WORKSPACE_UNREGISTERED');
-    if (run.root && scope.root !== run.root) throw workspaceError('WORKSPACE_BINDING_CHANGED');
+    if (run.root && path.relative(scope.root, run.root) !== '') throw workspaceError('WORKSPACE_BINDING_CHANGED');
     const inherited = scope.inherit();
     return { ...inherited, check(file, operation) {
       try { return inherited.check(file, operation); }
@@ -306,6 +306,11 @@ function inventory(scope) {
 }
 
 function checkedTestTool(scope, cmd, signal) {
+  if (localGradleTask(cmd)) {
+    const problem = localBuildProblem(scope);
+    if (problem) throw blocked(problem);
+    return createAndroidTools({ scope, root: config.resolvePath('data/android') }).find(({ name }) => name === 'android.local_gradle');
+  }
   if (scope.sandbox) throw workspaceError('WORKSPACE_TERMINAL_REQUIRED');
   const tool = createTerminalTools({ sandboxRoot: scope.root, check: scope.id && scope.check, scope, signal, maxOutputChars: 2000,
     blockedPatterns: config.getConfig().safety?.blockedCommandPatterns })[0];
@@ -326,8 +331,9 @@ async function checkReadiness(scope, command, { android = false, skipPendingFile
   if (!scope?.id || !scope.permissions().includes('terminal')) {
     return blocker('approval', 'В проекте отсутствует разрешение терминала', { component, permission: 'terminal' });
   }
+  if (localGradleTask(command)) return localBuildProblem(scope);
   if (!/^lokalai-(?:test|project)\s/.test(command)) {
-    return blocker('test', 'Изолированная команда проверки проекта не задана', { component });
+    return blocker('test', 'Укажите проверку проекта. Для локального Android Gradle Wrapper доступны lokalai-android-local apk и lokalai-android-local unit.', { component });
   }
   if (android && !/^lokalai-project\s+sha256:[a-f0-9]{64}\s+android-/.test(command)) {
     return blocker('image', 'Для сборки Android нужна команда lokalai-project с ID образа и сценарием android-*', { component });
@@ -470,6 +476,16 @@ function activity(run, target, save) {
 }
 
 function createProjectOrchestration({ store, model, tools, providers, changed, context, toolMode = async () => 'allow', reasoningSupport = () => false, workspacePermissions, failure, redact = (value) => value }) {
+  async function runVerification(run, scope, cmd, signal, observe) {
+    const task = localGradleTask(cmd);
+    const tool = checkedTestTool(scope, cmd, signal);
+    const registry = createRegistry().register(tool);
+    // Only the exact verifier selected in settings may ask for a one-time manual approval.
+    const unattended = run.config.mode === 'autonomous' && !task;
+    return tools(run.convId, registry, signal, scope, unattended, observe).call(tool.name,
+      task ? { task } : { cmd, cwd: scope.root });
+  }
+
   async function local(run, messages, options, save) {
     options.signal?.throwIfAborted();
     const schema = options.tools?.length ? [{ role: 'system', content: JSON.stringify(options.tools) }] : [];
@@ -526,8 +542,9 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       const android = task ? androidBuildRequested(scope, task.title + ' ' + task.goal) :
         androidBuildRequested(scope, run.goal);
       if (task && !android && !task.criteria.some(({ type }) => type === 'test')) return null;
-      const tool = task && android ? 'android.gradle' : 'terminal.run';
-      const needed = task && android && task.criteria.some(({ type }) => type === 'test') ? [tool, 'terminal.run'] : [tool];
+      const local = localGradleTask(run.config.testCommand.trim());
+      const tool = local ? 'android.local_gradle' : task && android ? 'android.gradle' : 'terminal.run';
+      const needed = !local && task && android && task.criteria.some(({ type }) => type === 'test') ? [tool, 'terminal.run'] : [tool];
       for (const name of needed) {
         if (await toolMode(name) === 'deny') return {
           ...blocker('approval', 'Инструмент запрещён в настройках LokalAI', { tool: name, permission: name }),
@@ -553,8 +570,8 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       for (const task of run.tasks) verifyContracts(scope, task.contracts);
       const cmd = run.config.testCommand.trim();
       const executable = artifacts.some((file) => /\.(?:py|[cm]?jsx?|tsx?|html?|php|rb|go|rs|java|kt|kts|xml|gradle|cs|cpp|sh)$/i.test(file));
-      if (executable && ((run.config.mode === 'autonomous' && !/^lokalai-(?:test|project)\s/.test(cmd)) || (run.tasks.length > 1 && !cmd))) {
-        const message = run.config.mode === 'autonomous' ? 'Укажите изолированный итоговый тест lokalai-test в настройках проекта' :
+      if (executable && ((run.config.mode === 'autonomous' && !localGradleTask(cmd) && !/^lokalai-(?:test|project)\s/.test(cmd)) || (run.tasks.length > 1 && !cmd))) {
+        const message = run.config.mode === 'autonomous' ? 'Укажите изолированный итоговый тест или явно выберите lokalai-android-local apk либо unit в настройках проекта' :
           'Укажите команду итоговой интеграционной проверки в настройках проекта';
         throw blocked(blocker('test', message, { component: 'Итоговая проверка' }));
       }
@@ -564,8 +581,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
           const problem = await checkReadiness(scope, cmd, { signal });
           if (problem) throw blocked(problem);
         }
-        const registry = createRegistry().register(checkedTestTool(scope, cmd, signal));
-        const response = await tools(run.convId, registry, signal, scope, run.config.mode === 'autonomous', tracker.tool).call('terminal.run', { cmd, cwd: scope.root });
+        const response = await runVerification(run, scope, cmd, signal, tracker.tool);
         signal?.throwIfAborted();
         if (!response.ok || response.result?.exit !== 0) {
           if (response.blocker) throw blocked(response.blocker);
@@ -591,9 +607,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
         const problem = await checkReadiness(scope, cmd, { signal });
         if (problem) throw blocked(problem);
       }
-      const testTool = checkedTestTool(scope, cmd, signal);
-      const registry = createRegistry().register(testTool);
-      const response = await tools(run.convId, registry, signal, scope, run.config.mode === 'autonomous', tracker.tool).call('terminal.run', { cmd, cwd: root });
+      const response = await runVerification(run, scope, cmd, signal, tracker.tool);
       if (!response.ok || response.result?.exit !== 0) {
         if (response.blocker) throw blocked(response.blocker);
         throw Object.assign(new Error('Проверка командой не прошла: ' + (response.error || (response.result?.timeout ? 'тайм-аут' : 'код ' + response.result?.exit))), { code: response.code });
