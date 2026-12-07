@@ -17,8 +17,17 @@ const maxInput = 25 * 1024 * 1024;
 const maxFlat = 40 * 1024 * 1024;
 const formatOf = (file) => path.extname(file).slice(1).toLowerCase();
 
+async function documentSettings() {
+  const configured = config.getConfig().documents;
+  if (process.platform !== 'win32') return configured || {};
+  try {
+    const installed = JSON.parse(await fs.readFile(config.resolvePath('data/document-tools.json'), 'utf8'));
+    return { ...configured, ...installed };
+  } catch { return configured || {}; }
+}
+
 async function executable(name) {
-  const override = process.env['LOKALAI_' + name.toUpperCase()] || config.getConfig().documents?.[name];
+  const override = process.env['LOKALAI_' + name.toUpperCase()] || (await documentSettings())[name];
   if (override) return override;
   if (name === 'soffice' && process.platform === 'win32') {
     for (const root of [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean)) {
@@ -145,7 +154,11 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
 
   const tool = (name, description, properties, required, run, parallel) => ({
     name: 'document.' + name, description,
-    inputSchema: { type: 'object', properties, required }, run,
+    inputSchema: { type: 'object', properties, required },
+    async run(args) {
+      if (Object.hasOwn(properties, 'output')) await verifyPath(args.output, true);
+      return run(args);
+    },
     // read-only инструменты (read/ocr) — можно исполнять параллельно (§8).
     parallel: parallel === true,
   });
@@ -161,7 +174,7 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
       let text;
       if (format === 'pdf') {
         const range = pageRange(firstPage, lastPage);
-        text = config.getConfig().documents?.pdfBackend === 'pymupdf'
+        text = (await documentSettings()).pdfBackend === 'pymupdf'
           ? await runPdf(dir, { operation: 'read', input: copy, first: firstPage, last: lastPage })
           : await command('pdftotext', ['-layout', '-enc', 'UTF-8', ...range, copy, '-']);
       } else {
@@ -184,7 +197,7 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
         const target = path.join(dir, 'ocr');
         const range = pageRange(page, page);
         image = target + '.png';
-        if (config.getConfig().documents?.pdfBackend === 'pymupdf') {
+        if ((await documentSettings()).pdfBackend === 'pymupdf') {
           await runPdf(dir, { operation: 'raster', input: copy, output: image, page });
         } else {
           await command('pdftoppm', [...range, '-scale-to', '2500', '-singlefile', '-png', copy, target]);
@@ -195,9 +208,10 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
         const stat = await fs.stat(source);
         if (!stat.isFile() || stat.size > maxInput) throw new Error('Требуется файл до 25 МиБ');
         image = path.join(dir, 'ocr.' + format);
-        await fs.copyFile(source, image);
+        if (check) await fs.writeFile(image, readCheckedFile(check, source, maxInput), { flag: 'wx' });
+        else await fs.copyFile(source, image);
       }
-      const tessdata = config.getConfig().documents?.tessdataDir;
+      const tessdata = (await documentSettings()).tessdataDir;
       const languageFiles = tessdata ? ['--tessdata-dir', config.resolvePath(tessdata)] : [];
       const text = await command('tesseract', [image, 'stdout', ...languageFiles, '-l', lang]);
       return { page, content: text.slice(0, 20000), truncated: text.length > 20000 };
@@ -238,7 +252,8 @@ function createDocumentTools({ sandboxRoot, allowedReadPaths = [], allowedWriteP
         total += (await fs.stat(source)).size;
         if (total > maxInput) throw new Error('Совокупный размер входных PDF превышает 25 МиБ');
         const file = path.join(dir, 'part-' + sources.length + '.pdf');
-        await fs.copyFile(source, file);
+        if (check) await fs.writeFile(file, readCheckedFile(check, source, maxInput), { flag: 'wx' });
+        else await fs.copyFile(source, file);
         sources.push({ file, first, last, rotate });
       }
       const result = await pdfOperation(dir, { operation: 'pages', inputs: sources });

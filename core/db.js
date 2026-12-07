@@ -98,6 +98,10 @@ function createStore(file) {
   const db = openDb(file);
   migrate(db);
 
+  db.exec('CREATE TABLE IF NOT EXISTS intent_dialogue (conv_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE, state TEXT NOT NULL)');
+  const readIntent = db.prepare('SELECT state FROM intent_dialogue WHERE conv_id = ?');
+  const writeIntent = db.prepare('INSERT INTO intent_dialogue (conv_id, state) VALUES (?, ?) ON CONFLICT(conv_id) DO UPDATE SET state = excluded.state');
+  const deleteIntent = db.prepare('DELETE FROM intent_dialogue WHERE conv_id = ?');
   db.exec('CREATE TABLE IF NOT EXISTS orchestration (conv_id INTEGER PRIMARY KEY, state TEXT NOT NULL)');
   const readOrchestration = db.prepare('SELECT state FROM orchestration WHERE conv_id = ?');
   const writeOrchestration = db.prepare(`INSERT INTO orchestration (conv_id, state) VALUES (?, ?)
@@ -112,6 +116,13 @@ function createStore(file) {
       }
     },
 
+    getIntent(convId) { return jsonCol(readIntent.get(convId)?.state); },
+    saveIntent(convId, state) { writeIntent.run(convId, JSON.stringify(state)); },
+    clearIntent(convId) { deleteIntent.run(convId); },
+    recentIntentMessages(convId) {
+      return db.prepare("SELECT role, content FROM messages WHERE conv_id = ? AND role IN ('user','assistant') ORDER BY id DESC LIMIT 6")
+        .all(convId).reverse().map(({ role, content }) => ({ role, content: String(content || '').slice(-500) }));
+    },
     getOrchestration(convId) {
       return jsonCol(readOrchestration.get(convId)?.state);
     },
@@ -165,6 +176,15 @@ function createStore(file) {
     hasTelegramPrompt(convId, root) {
       return !!db.prepare(`SELECT 1 FROM messages WHERE conv_id=? AND role='user' AND CASE WHEN json_valid(meta) THEN
         (json_extract(meta,'$.source')='telegram' AND coalesce(json_extract(meta,'$.root'),json_extract(meta,'$.job'))=?) ELSE 0 END LIMIT 1`).get(convId,root);
+    },
+    hasSubmission(convId, requestId) {
+      return !!db.prepare(`SELECT 1 FROM messages WHERE conv_id = ? AND role = 'user' AND json_valid(meta)
+        AND json_extract(meta, '$.requestId') = ? LIMIT 1`).get(convId, requestId);
+    },
+    diagnostics(convId) {
+      return db.prepare(`SELECT meta FROM messages WHERE conv_id = ? AND role = 'system' AND json_valid(meta)
+        AND json_extract(meta, '$.kind') = 'diagnostic' ORDER BY id DESC LIMIT 50`)
+        .all(convId).reverse().map(({ meta }) => jsonCol(meta).report);
     },
     addMessage(convId, { role, content, reasoning, usage, meta }) {
       const r = db

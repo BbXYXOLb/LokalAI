@@ -4,6 +4,18 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { AsyncLocalStorage } = require('node:async_hooks');
+
+const { ROOT, isManagedInstall } = require('./config');
+const managedRoot = isManagedInstall();
+
+function protectedUpdatePath(target, operation) {
+  if (!managedRoot || ['read', 'list', 'share'].includes(operation)) return false;
+  const targets = ['main', 'renderer', 'core', 'telegram', 'installer', 'launcher', 'runtime', 'node_modules',
+    'package.json', 'package-lock.json'].map((name) => path.join(ROOT, name));
+  targets.push(path.join(path.dirname(ROOT), 'app-updates'));
+  return targets.some((root) => within(root, target) || within(target, root));
+}
 
 const kinds = ['read', 'list', 'create', 'edit', 'delete', 'terminal', 'git', 'share'];
 
@@ -44,6 +56,7 @@ function createWorkspacePermissions(file) {
     data = { projects: {}, chats: {} };
   }
   const session = new Map();
+  const commandSession = new Map();
   function save() {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const temp = file + '.' + randomUUID() + '.tmp';
@@ -91,6 +104,49 @@ function createWorkspacePermissions(file) {
     if (!project) throw new Error('Рабочая директория недоступна');
     update(() => { project.permissions = Object.fromEntries(kinds.map((kind) => [kind, permissions?.[kind] === true])); });
     session.delete(id);
+    commandSession.delete(id);
+  }
+  function setTerminalPolicy(id, policy) {
+    if (!get(id) || !['confirm', 'approved-only'].includes(policy)) throw new Error('Недопустимая политика терминала');
+    update(() => { get(id).terminalPolicy = policy; });
+  }
+  function setAndroidPolicy(id, value, section) {
+    const reject = (code) => { throw Object.assign(new Error(code), { code }); };
+    const project = get(id);
+    if (!project) reject('WORKSPACE_UNREGISTERED');
+    if (!value || ![undefined, 'local', 'docker'].includes(section)) reject('ANDROID_POLICY_INVALID');
+    const policy = { ...project.androidPolicy };
+    if (section !== 'docker') {
+      const flags = section === 'local' ? ['localGradle', 'physicalInstall', 'exportApk'] : ['physicalInstall', 'exportApk'];
+      if (flags.some((key) => typeof value[key] !== 'boolean')) reject('ANDROID_POLICY_INVALID');
+      for (const key of flags) policy[key] = value[key];
+    }
+    if (section !== 'local') {
+      if (typeof value.emulator !== 'boolean') reject('ANDROID_POLICY_INVALID');
+      const image = value.image ?? '';
+      if (image !== '' && (typeof image !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(image))) reject('ANDROID_POLICY_IMAGE_INVALID');
+      if (value.emulator && !image) reject('ANDROID_POLICY_IMAGE_REQUIRED');
+      Object.assign(policy, { image, emulator: value.emulator });
+    }
+    try { update(() => { project.androidPolicy = policy; }); }
+    catch (error) {
+      throw Object.assign(new Error('Не удалось записать правила Android', { cause: error }), { code: 'ANDROID_POLICY_SAVE_FAILED' });
+    }
+  }
+
+  function setDiagnostics(id, enabled) {
+    if (!get(id) || typeof enabled !== 'boolean') throw new Error('Недопустимая политика диагностики');
+    update(() => { get(id).diagnosticsAllowed = enabled; });
+  }
+
+  function trustCommands(id, enabled) {
+    if (!get(id)) throw new Error('Рабочая директория недоступна');
+    update(() => {
+      const project = get(id);
+      project.trustedCommands = enabled === true;
+      if (!enabled) delete project.commandApprovals;
+    });
+    if (!enabled) commandSession.delete(id);
   }
   function remove(id) {
     if (!get(id)) return;
@@ -100,12 +156,13 @@ function createWorkspacePermissions(file) {
       for (const state of Object.values(data.chats)) if (state.active === id) state.active = null;
     });
     session.delete(id);
+    commandSession.delete(id);
   }
   function scope(id, ceiling = kinds) {
     const root = get(id)?.root;
     if (!root) return null;
-    const single = new Set();
-    const rejected = new Set();
+    const singleAccess = new AsyncLocalStorage();
+    const rejected = new Map();
     const available = (kind) => ceiling.includes(kind) && !!get(id) &&
       (get(id).permissions[kind] === true || session.get(id)?.has(kind));
     function check(raw, requested) {
@@ -115,53 +172,91 @@ function createWorkspacePermissions(file) {
             raw.split(/[\\/]/).some((part) => part !== '.' && /[ .]$/.test(part))))) throw denied(String(raw), requested);
       const target = path.resolve(root, raw);
       const project = get(id);
-      if (!project || !within(root, target)) throw denied(target, requested);
-      const identity = probe(root, requested);
-      if (!identity?.isDirectory() || identity.dev !== project.device || identity.ino !== project.inode) throw denied(target, requested);
+      if (!project || !within(root, target) || protectedUpdatePath(target, requested)) throw denied(target, requested);
+      let identity;
+      try { identity = probe(root, requested); }
+      catch (error) {
+        if (['EACCES', 'EPERM', 'ACCESS_DENIED'].includes(error.code)) {
+          error.workspaceCode = error.code === 'ACCESS_DENIED' ? 'WORKSPACE_INVALID' : 'WORKSPACE_PERMISSION';
+        }
+        throw error;
+      }
+      if (!identity?.isDirectory() || identity.dev !== project.device || identity.ino !== project.inode) {
+        throw Object.assign(denied(target, requested), { workspaceCode: identity ? 'WORKSPACE_INVALID' : 'WORKSPACE_MISSING' });
+      }
       const stat = probe(target, requested);
       const operation = requested === 'write' ? stat ? 'edit' : 'create' : requested;
       if ((operation === 'delete' && target === root) || !ceiling.includes(operation)) throw denied(target, operation);
-      if (!available(operation) && !single.has(operation + '\0' + target)) throw denied(target, operation, true);
+      if (!available(operation) && !singleAccess.getStore()?.has(operation + '\0' + target)) throw denied(target, operation, true);
       return target;
     }
     return {
       id, root, check,
+      androidPolicy: () => get(id)?.androidPolicy || {},
+      diagnosticsAllowed: () => get(id)?.diagnosticsAllowed !== false,
+      terminalPolicy: () => get(id)?.terminalPolicy || 'confirm',
+      commandAllowed(key, exact = false) {
+        const project = get(id);
+        return available('terminal') && !!((!exact && project?.trustedCommands) || project?.commandApprovals?.includes(key) ||
+          commandSession.get(id)?.has(key));
+      },
+      rememberCommand(key, choice) {
+        if (!available('terminal') || !/^[a-f0-9]{64}$/.test(key)) return;
+        if (choice === 'session') {
+          if (!commandSession.has(id)) commandSession.set(id, new Set());
+          commandSession.get(id).add(key);
+        }
+        if (choice === 'always') update(() => {
+          const project = get(id);
+          project.commandApprovals = [...new Set([...(project.commandApprovals || []), key])];
+        });
+      },
       permissions: () => kinds.filter(available),
       inherit: () => scope(id, kinds.filter(available)),
-      async run(call, ask) {
-        const refused = new Set();
-        try {
-          for (;;) {
-            const result = await call();
-            if (result.code !== 'ACCESS_DENIED' || !result.grantable || !get(id)) return result;
-            const key = result.operation + '\0' + result.path;
-            if (refused.has(key) || rejected.has(result.operation)) return result;
-            refused.add(key);
-            const choice = await ask(result);
-            if (!get(id) || !choice) {
-              rejected.add(result.operation);
-              return result;
+      run(call, ask) {
+        const single = new Set();
+        return singleAccess.run(single, async () => {
+          const refused = new Set();
+          try {
+            for (;;) {
+              const result = await call();
+              if (result.code !== 'ACCESS_DENIED' || !result.grantable || !get(id)) return result;
+              const key = result.operation + '\0' + result.path;
+              if (rejected.has(result.operation)) return rejected.get(result.operation) || result;
+              if (refused.has(key)) return result;
+              refused.add(key);
+              const choice = await ask(result);
+              if (choice?.code) {
+                const refusal = { ok: false, code: choice.code, error: choice.error };
+                if (choice.code === 'APPROVAL_DENIED') rejected.set(result.operation, refusal);
+                return refusal;
+              }
+              if (!get(id) || !choice) {
+                rejected.set(result.operation, null);
+                return result;
+              }
+              if (choice === 'once') single.add(key);
+              if (choice === 'session') {
+                if (!session.has(id)) session.set(id, new Set());
+                session.get(id).add(result.operation);
+              }
+              if (choice === 'always') {
+                update(() => { get(id).permissions[result.operation] = true; });
+              }
             }
-            if (choice === 'once') single.add(key);
-            if (choice === 'session') {
-              if (!session.has(id)) session.set(id, new Set());
-              session.get(id).add(result.operation);
-            }
-            if (choice === 'always') {
-              update(() => { get(id).permissions[result.operation] = true; });
-            }
-          }
-        } finally { single.clear(); }
+          } finally { single.clear(); }
+        });
       },
     };
   }
   return {
-    add, bind, set, remove, get, chat, scope,
+    add, bind, set, remove, get, chat, scope, trustCommands, setTerminalPolicy, setDiagnostics, setAndroidPolicy,
     chatsFor: (id) => Object.entries(data.chats).filter(([, state]) => state.used.includes(id)).map(([chatId]) => chatId),
     hasProjects: () => Object.keys(data.projects).length > 0 || !!data.retiredRoots?.length,
     protect(target, operation) {
       const roots = [...Object.values(data.projects).map(({ root }) => root), ...(data.retiredRoots || [])];
-      if (!roots.length) return target;
+      if (protectedUpdatePath(target, operation)) throw denied(target, operation);
+      if (!roots.length && !managedRoot) return target;
       // Resolve the closest existing ancestor to catch aliases through junctions and links.
       let ancestor = target;
       let info;
@@ -178,6 +273,7 @@ function createWorkspacePermissions(file) {
       let canonical;
       try { canonical = path.join(fs.realpathSync.native(ancestor), path.relative(ancestor, target)); }
       catch { throw denied(target, operation); }
+      if (protectedUpdatePath(canonical, operation)) throw denied(target, operation);
       if (roots.some((root) => within(root, target) || within(root, canonical) ||
           (['delete', 'edit'].includes(operation) && (within(target, root) || within(canonical, root))))) throw denied(target, operation);
       return target;
@@ -185,6 +281,7 @@ function createWorkspacePermissions(file) {
     canShare: (convId) => chat(convId).used.every((id) => get(id)?.permissions.share === true),
     list: () => Object.values(data.projects).map((project) => ({
       ...project,
+      sessionCommandCount: commandSession.get(project.id)?.size || 0,
       sessionPermissions: [...(session.get(project.id) || [])],
       available: (() => { try { const identity = probe(project.root, 'list'); return !!identity?.isDirectory() && identity.dev === project.device && identity.ino === project.inode; } catch { return false; } })(),
       chats: Object.entries(data.chats).filter(([, state]) => state.active === project.id).map(([id]) => id),

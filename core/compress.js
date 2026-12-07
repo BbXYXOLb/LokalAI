@@ -35,7 +35,9 @@ function estimateTokens(messages) {
   let n = 0;
   for (const m of messages || []) {
     n++;
-    chars += textLen(m.content);
+    chars += Array.isArray(m.content)
+      ? m.content.reduce((sum, part) => sum + (part?.type === 'image_url' ? 512 * CHARS_PER_TOKEN : textLen(part?.text)), 0)
+      : textLen(m.content);
     if (m.tool_calls) chars += JSON.stringify(m.tool_calls).length;
     if (m.reasoning) chars += textLen(m.reasoning);
   }

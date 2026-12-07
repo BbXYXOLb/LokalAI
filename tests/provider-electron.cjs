@@ -27,6 +27,11 @@ async function main() {
   const cert = path.join(dir, 'ca.pem');
   const key = path.join(dir, 'key.pem');
   const token = 'provider-only-electron-mock-key';
+  let failPlanner = false;
+  const plan = JSON.stringify({ tasks: [{
+    id: 'notes', title: 'Проверить конспект', goal: 'Записать конспект', priority: 3, model: 'local',
+    dependencies: [], files: ['notes.txt'], artifacts: ['notes.txt'], criteria: [{ type: 'changed', path: 'notes.txt' }],
+  }] });
   const localRequests = [];
   const providerRequests = [];
   const servers = [];
@@ -51,7 +56,9 @@ async function main() {
       localRequests.push(data);
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       const last = data.messages.at(-1);
-      if (last.content === 'Запусти задачи') {
+      if (!data.tools && last.content.includes('Разбей исходную цель')) {
+        event(res, { content: plan });
+      } else if (last.content === 'Запусти задачи') {
         event(res, { tool_calls: ['первая', 'вторая'].map((text, index) => ({
           index, id: 'submit-' + index,
           function: { name: 'delegate.submit', arguments: JSON.stringify({ provider: 'deepseek', text }) },
@@ -68,7 +75,9 @@ async function main() {
       if (req.headers.authorization !== 'Bearer ' + token) return res.writeHead(401).end();
       const data = await body(req);
       providerRequests.push(data);
-      const content = 'Ответ провайдера';
+      const planning = data.messages.at(-1).content.includes('Разбей исходную цель');
+      if (planning && failPlanner) return res.writeHead(503).end('DO_NOT_EXPORT_THIS_PROVIDER_BODY');
+      const content = planning ? plan : 'Ответ провайдера';
       const usage = { total_tokens: 12 };
       if (!data.stream) {
         const reply = () => res.end(JSON.stringify({ choices: [{ message: { content } }], usage }));
@@ -159,6 +168,29 @@ async function main() {
     await closed;
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
     await page.locator('#activity-list').getByText('Фоновая задача · deepseek', { exact: true }).first().waitFor();
+    await fs.mkdir(path.join(dir, 'data', 'projects', 'planner-demo'), { recursive: true });
+    const planner = await page.evaluate(() => window.api.invoke('project:settings', {
+      mode: 'project', planner: 'deepseek', project: 'planner-demo', autoContinue: false,
+    }));
+    assert.equal(planner.ok, true);
+    await page.locator('#btn-conv-new').click();
+    await page.getByText('Чем помочь?').waitFor();
+    await send('Построй план конспектов');
+    await page.getByText(/Планировщик deepseek/).waitFor().catch(async (error) => {
+      const state = await page.evaluate(() => window.api.invoke('app:ready'));
+      const diagnostic = state.diagnostics.map(({ phase, code, httpStatus }) => ({ phase, code, httpStatus }));
+      throw new Error('Внешний планировщик недоступен: ' + JSON.stringify(diagnostic), { cause: error });
+    });
+    assert.ok(providerRequests.at(-1).messages.at(-1).content.includes('Разбей исходную цель'));
+    failPlanner = true;
+    await page.getByRole('button', { name: 'Чаты', exact: true }).click();
+    await page.locator('#btn-conv-new').click();
+    await page.getByText('Чем помочь?').waitFor();
+    await send('Построй резервный план');
+    await page.getByText(/Планировщик local/).waitFor();
+    const history = await page.evaluate(() => window.api.invoke('app:ready'));
+    assert.ok(history.diagnostics.some(({ phase, httpStatus }) => phase === 'external-planner' && httpStatus === 503));
+    assert.doesNotMatch(JSON.stringify(history.diagnostics), /DO_NOT_EXPORT_THIS_PROVIDER_BODY/);
     assert.deepEqual(errors, []);
     console.log('PROVIDER-ELECTRON PASS');
   } finally {

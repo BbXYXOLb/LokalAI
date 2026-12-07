@@ -7,11 +7,11 @@ const { execFile } = require('node:child_process');
 const { performance } = require('node:perf_hooks');
 const { scrub, errorsFile } = require('../core/error-log');
 const config = require('../core/config');
-const net = require('../core/net');
+const { createApprovalQueue } = require('./approval');
 
 // read-only инструменты авто-одобряются (mode «allow»), если пользователь не
 // выбрал для них другой режим вручную (data/workspace-tool-policy.json).
-const READ_ONLY = new Set(['fs.read', 'fs.list', 'project.list', 'web.search', 'web.read', 'weather', 'document.read', 'document.ocr']);
+const READ_ONLY = new Set(['android.discover', 'android.project', 'system.which', 'system.environment', 'system.version', 'fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'document.read', 'document.ocr']);
 const DEFAULT_ALLOW = new Set([...READ_ONLY, 'delegate.list', 'delegate.list_tasks', 'delegate.status', 'delegate.result',
   'delegate.cancel', 'delegate.ask', 'delegate.review', 'delegate.submit']);
 const AUTOMATION_KEY = '$automatic';
@@ -114,8 +114,10 @@ function attachmentPreviews(value) {
   });
 }
 
-function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindow, getContext = () => null, redactSecrets = (text) => text, dialog, shell }) {
-  const policyPath = path.join(config.ROOT, 'data', 'workspace-tool-policy.json');
+function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindow, getContext = () => null, redactSecrets = (text) => text, dialog, shell,
+  policyPath = path.join(config.ROOT, 'data', 'workspace-tool-policy.json') }) {
+  const confirm = createApprovalQueue(getWindow, dialog);
+  const { blocker } = require('../core/task-blockers');
   let policy;
   let writes = Promise.resolve();
   async function readPolicy() {
@@ -151,12 +153,13 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     return save.catch(() => ({ ok: false, error: 'Не удалось сохранить разрешение' }));
   }
 
-  async function previewScreenshot(file) {
+  async function previewScreenshot(file, android = false) {
     if (typeof file !== 'string') return null;
     try {
-      const root = await fs.realpath(config.resolvePath(config.getConfig().paths?.browserProfile || 'data/browser'));
+      const root = await fs.realpath(config.resolvePath(android ? 'data/android' : config.getConfig().paths?.browserProfile || 'data/browser'));
       const target = await fs.realpath(file);
-      if (path.dirname(target) !== root || !/^shot-\d+\.png$/.test(path.basename(target))) return null;
+      if (android ? path.dirname(path.dirname(target)) !== root || !/^[a-f0-9-]{36}\.png$/.test(path.basename(target)) :
+        path.dirname(target) !== root || !/^shot-\d+\.png$/.test(path.basename(target))) return null;
       const handle = await fs.open(target, 'r');
       try {
         const stat = await handle.stat();
@@ -173,18 +176,21 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     }
   }
 
-  function turn(convId) {
+  function turn(convId, observe) {
     const journal = [];
     const stats = [];
     const started = Date.now();
     let calls = 0;
+    let totalModelCalls = 0;
     let limit = null;
     let seq = 0;
     let previews = 0;
     let lastLive = 0;
     function event(kind, payload) {
+      observe?.(kind, payload);
       const entry = { kind, ...payload, seq: ++seq, at: Date.now() };
       journal.push(entry);
+      if (journal.length > 240) journal.shift();
       emit('workspace:event', { convId, entry });
       return entry;
     }
@@ -202,6 +208,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     }
     async function modelCall(invoke, opts, { summary = false, agent = false } = {}) {
       if (!summary) calls++;
+      totalModelCalls++;
       const id = seq + 1;
       const t0 = performance.now();
       const reserve = asNumber(opts.reserveTokens ?? opts.maxTokens);
@@ -231,7 +238,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
         throw error;
       }
     }
-    function tools(registry, signal, scope, hasProjects = false) {
+    function tools(registry, signal, scope, hasProjects = false, autonomousProject = false, unattended = false, scopedSandbox = false) {
       return {
         openai: () => registry.openai(),
         // Метаданные инструмента для агента (ARCHITECTURE.md §8): parallel —
@@ -250,65 +257,119 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           const provider = name.startsWith('delegate.') && typeof args?.provider === 'string' ? redactText(args.provider) : undefined;
           event('tool', { id, state: 'running', name, provider, description, args: redactSecrets(argsPreview.text), step: calls, limit });
           const start = performance.now();
-          const policy = await mode(name);
-          const unrestricted = /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
-          const selected = policy !== 'deny' && unrestricted && hasProjects ? 'confirm' : policy;
+          let selected = await mode(name);
+          if (unattended) {
+            const saved = await readPolicy();
+            selected = individualMode(saved, name);
+            if (!saved[name] && (scope?.id || scopedSandbox) && ['fs.write', 'fs.edit'].includes(name)) selected = 'allow';
+          }
+          const restricted = (config.isManagedInstall() || hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
+          const approvedOnly = restricted && scope?.terminalPolicy?.() === 'approved-only' &&
+            (autonomousProject || (await readPolicy())[AUTOMATION_KEY] === true);
+          const safe = !signal.aborted && selected !== 'deny' && restricted && scope?.id ? tool?.safeCommand?.(args) : null;
+          if (selected !== 'deny') {
+            if (name === 'fs.edit' && scope?.id && scope.permissions().includes('edit') &&
+                !(await readPolicy())[name]) selected = 'allow';
+            if (restricted) selected = safe && (scope.commandAllowed(safe.key, safe.exact) ||
+                (safe.diagnostic && scope.diagnosticsAllowed?.() !== false &&
+                  (unattended || approvedOnly || (await readPolicy())[AUTOMATION_KEY] === true))) ? 'allow' : 'confirm';
+            if (scope?.diagnosticsAllowed?.() === false && (name.startsWith('system.') || safe?.diagnostic)) selected = 'deny';
+            if (scope?.id && ['fs.delete', 'fs.move'].includes(name)) selected = 'confirm';
+          }
+          if (tool?.selfApproval && selected !== 'deny') selected = unattended ? 'confirm' : 'allow';
+          const fail = (details) => {
+            event('tool', { id, name, state: 'denied', step: calls, limit, result: details.reason });
+            return { ok: false, code: details.code, error: details.reason, blocker: details };
+          };
+          if (tool?.projectPolicy && selected !== 'deny') {
+            if (!tool.projectPolicy(args)) {
+              return fail(tool.projectBlocker?.(args) || blocker('approval', 'Действие Android не разрешено политикой проекта',
+                { tool: name, permission: name, alternatives: ['android.readiness'] }));
+            }
+            selected = tool.manualOnly ? 'confirm' : 'allow';
+          }
+          if (!signal.aborted && unattended && selected === 'confirm') {
+            const alternatives = restricted ? ['system.which', 'system.version', 'system.environment', 'fs.edit', 'lokalai-project'] : [];
+            const details = blocker('approval', 'Действие требует предварительно согласованных прав проекта',
+              { tool: name, permission: restricted ? 'terminal' : name, alternatives });
+            return { ...fail(details), ...(restricted ? { alternatives } : {}) };
+          }
+          if (!signal.aborted && selected !== 'deny' && ((tool?.restrictedToSafe && !safe) ||
+              (approvedOnly && selected === 'confirm'))) {
+            const error = 'Команда недоступна без подтверждения. Для диагностики используйте system.which/system.version, для правок fs.edit, для чтения fs.read/fs.search. Пропущенную проверку укажите в результате.';
+            return fail(blocker('terminal', error, { tool: name, permission: 'terminal', alternatives: ['system.which', 'fs.edit'] }));
+          }
           let response;
           let state;
+          let denial;
+          let denialCode;
+          let manualApproved = false;
           if (signal.aborted) state = 'stopped';
-          else if (selected === 'deny') state = 'denied';
+          else if (selected === 'deny') {
+            state = 'denied';
+            denial = 'Инструмент запрещён политикой';
+          }
           else if (selected === 'confirm' && tool) {
             event('tool', { id, state: 'approval', name, step: calls, limit });
-            try {
-              const owner = getWindow();
-              const exact = inspect(args, 24000);
-              if (!owner || owner.isDestroyed() || !owner.isVisible() || exact.clipped) state = 'denied';
-              else {
-                const answer = await dialog.showMessageBox(owner, {
-                  type: 'warning',
-                  title: 'Подтверждение действия',
-                  message: name,
-                  detail: (unrestricted && hasProjects
-                    ? 'Команда получает права процесса LokalAI и может читать, изменять и передавать данные за пределами проекта. Проверьте команду и её скрипты.\n\n' : '') +
-                    description + '\n\n' + exact.text,
-                  buttons: ['Отклонить', 'Выполнить один раз'],
-                  defaultId: 0,
-                  cancelId: 0,
-                  noLink: true,
-                  signal,
-                });
-                if (answer.response !== 1) state = 'denied';
-              }
-            } catch {
+            const exact = inspect(args, 24000);
+            if (exact.clipped) {
               state = 'denied';
+              denialCode = 'APPROVAL_ARGUMENTS';
+              denial = 'Аргументы слишком велики для безопасного подтверждения';
+            } else {
+              const answer = await confirm({
+                type: 'warning',
+                title: 'Подтверждение действия',
+                message: name,
+                detail: (tool.approvalDetail?.(args) || '') + (safe ? 'Проверенная команда в папке ' + safe.cwd + '\n\n' : restricted
+                  ? 'Команда получает права процесса LokalAI и может читать, изменять и передавать данные за пределами проекта. Проверьте команду и её скрипты.\n\n' : '') +
+                  description + '\n\n' + exact.text,
+                buttons: safe ? ['Отклонить', 'Разрешить один раз', 'На текущую сессию', 'Всегда для проекта'] :
+                  ['Отклонить', 'Выполнить один раз'],
+                defaultId: 0, cancelId: 0, noLink: true,
+              }, signal);
+              const choice = [null, 'once', 'session', 'always'][answer.response];
+              if (!choice || (!safe && choice !== 'once')) {
+                state = 'denied';
+                denialCode = answer.code || 'APPROVAL_DENIED';
+                denial = answer.code === 'APPROVAL_UNAVAILABLE' ? 'Окно подтверждения недоступно' : 'Пользователь не подтвердил действие';
+              } else if (!signal.aborted) {
+                manualApproved = true;
+                if (safe) scope.rememberCommand(safe.key, choice);
+              }
             }
           }
           if (signal.aborted) state = 'stopped';
           if (!state) {
-            const call = () => signal.aborted ? { ok: false, error: 'Действие остановлено' } : registry.call(name, args);
+            const call = () => {
+              if (signal.aborted) return { ok: false, code: 'ABORTED', error: 'Действие остановлено' };
+              observe?.('tool', { id, name, state: 'executing' });
+              return registry.call(name, args, { signal, scope, convId, manualApproved, ...(safe ? { safeOnly: safe.key } : {}) });
+            };
             response = scope ? await scope.run(call, async (request) => {
-              const owner = getWindow();
-              if (signal.aborted || !owner || owner.isDestroyed() || !owner.isVisible()) return null;
+              if (unattended) return { code: 'APPROVAL_REQUIRED', error: 'Действие требует предварительно согласованных прав проекта' };
+              if (approvedOnly) return { code: 'TERMINAL_SCOPE', error: 'Права проекта для команды изменились' };
               event('tool', { id, state: 'approval', name, step: calls, limit });
-              try {
-                const answer = await dialog.showMessageBox(owner, {
-                  type: 'warning', title: 'Доступ к рабочей директории',
-                  message: request.operation + ' · ' + request.path,
-                  detail: 'Доступ на сессию или постоянно применяется ко всей папке ' + scope.root,
-                  buttons: ['Отклонить', 'Один раз', 'На сессию', 'Постоянно'], defaultId: 0, cancelId: 0, noLink: true, signal,
-                });
-                return signal.aborted ? null : [null, 'once', 'session', 'always'][answer.response];
-              } catch { return null; }
+              const answer = await confirm({
+                type: 'warning', title: 'Доступ к рабочей директории',
+                message: request.operation + ' · ' + request.path,
+                detail: 'Доступ на сессию или постоянно применяется ко всей папке ' + scope.root,
+                buttons: ['Отклонить', 'Один раз', 'На сессию', 'Постоянно'], defaultId: 0, cancelId: 0, noLink: true,
+              }, signal);
+              if (answer.code) return { code: answer.code, error: 'Окно подтверждения доступа недоступно' };
+              return [null, 'once', 'session', 'always'][answer.response] ||
+                { code: 'APPROVAL_DENIED', error: 'Пользователь не подтвердил доступ к рабочей директории' };
             }) : await call();
             state = signal.aborted ? 'stopped' :
               response.ok && !(typeof response.result?.exit === 'number' && response.result.exit !== 0) ? 'done' : 'error';
           } else {
-            response = { ok: false, error: state === 'stopped' ? 'Действие остановлено' : 'Действие отклонено' };
+            response = { ok: false, error: state === 'stopped' ? 'Действие остановлено' : denial || 'Действие отклонено',
+              code: state === 'stopped' ? 'ABORTED' : denialCode || 'TOOL_DENIED' };
           }
           const ms = performance.now() - start;
           let image = null;
-          if (response.ok && name === 'browser.screenshot' && !args?.path && previews < 4) {
-            image = await previewScreenshot(response.result?.path);
+          if (response.ok && ['browser.screenshot', 'android.screenshot'].includes(name) && !args?.path && previews < 4) {
+            image = await previewScreenshot(response.result?.path, name === 'android.screenshot');
             if (image) previews++;
           }
           event('tool', { id, state, name, provider: provider || response.result?.provider, step: calls, limit, ms, result: redactSecrets(inspect(response.ok ? response.result : response.error).text), image });
@@ -322,7 +383,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
         journal,
         ms: Date.now() - started,
         total: observed.length ? observed.reduce((total, m) => total + m.total, 0) : null,
-        partialUsage: observed.length !== journal.filter((item) => item.kind === 'model' && item.state === 'running').length,
+        partialUsage: observed.length !== totalModelCalls,
       };
     }
     return { event, legacyStep, modelCall, tools, snapshot, setLimit: (value) => { limit = value; } };
@@ -381,7 +442,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     });
   }
 
-  return { register, turn };
+  return { register, turn, confirm, mode };
 }
 
 function cpuCounters() {
@@ -429,7 +490,7 @@ function safeHistory(messages) {
   });
 }
 
-function createContextProbe() {
+function createContextProbe(onCapabilities = () => {}) {
   let key;
   let context = null;
   let next = 0;
@@ -438,21 +499,22 @@ function createContextProbe() {
     if (identity !== key) {
       key = identity;
       context = null;
+      onCapabilities(false);
       next = 0;
     }
     if (!identity || Date.now() < next) return context;
     next = Date.now() + 30000;
-    const host = engine.host.includes(':') && !engine.host.startsWith('[') ? '[' + engine.host + ']' : engine.host;
-    let target;
-    try { target = new URL('http://' + host + ':' + engine.port + '/props'); } catch { return null; }
-    target.searchParams.set('model', engine.model);
-    net.httpJson('GET', target.href, {
-      timeoutMs: 2500,
-      headers: { Authorization: 'Bearer ' + config.getConfig().engine.apiKey },
-    }).then((result) => {
-      if (key === identity) context = asNumber(result.data?.default_generation_settings?.n_ctx);
+    const http = require('../core/engine-http');
+    const current = require('../core/engine').apiEngine();
+    if (current.host !== engine.host || current.port !== engine.port) return context;
+    http.get(current, '/props?model=' + encodeURIComponent(engine.model), 2500).then((result) => {
+      if (key === identity) {
+        const generation = result.data?.default_generation_settings;
+        context = asNumber(generation?.n_ctx);
+        onCapabilities(generation != null && Object.hasOwn(generation, 'reasoning_budget_tokens'));
+      }
     }).catch(() => {
-      if (key === identity) context = null;
+      if (key === identity) { context = null; onCapabilities(false); }
     });
     return context;
   };

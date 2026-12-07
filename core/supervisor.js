@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const config = require('./config');
 const engine = require('./engine');
+const { gate } = require('../telegram/gate');
 
 const ROOT = config.ROOT;
 const MAX_BACKOFF_RESTARTS = 10;
@@ -77,6 +78,16 @@ async function desiredOff() {
 
 // Один цикл проверки: привести реальное состояние к желаемому.
 async function tick() {
+  // Desktop jobs, LAN and Telegram use this same cross-process lock.
+  if (readState().desired !== 'on') return reconcileEngine();
+  try {
+    return await gate(reconcileEngine, { wait: 0 });
+  } catch (error) {
+    if (!/database (?:is )?(?:locked|busy)/i.test(error.message)) throw error;
+  }
+}
+
+async function reconcileEngine() {
   const st = readState();
   if (st.starting) return; // предыдущий цикл ещё запускает/останавливает
   let es;
@@ -89,8 +100,13 @@ async function tick() {
   const desired = st.desired || 'off';
 
   if (desired === 'on') {
+    if (es.code === require('./engine-http').code) {
+      if (st.lastError !== es.error) writeState({ ...st, lastError: es.error });
+      return;
+    }
     if (es.running && (es.modelLoaded || es.mode === 'ollama')) {
-      if (!st.lastReady) {
+      if (!st.lastReady || st.lastError) {
+        st.lastError = null;
         st.lastReady = Date.now();
         writeState(st);
       }
@@ -110,7 +126,7 @@ async function tick() {
       const s = r && r.status;
       const ready = !!(s && s.running && (s.modelLoaded || s.mode === 'ollama'));
       st.lastReady = ready ? Date.now() : null;
-      st.lastError = ready ? null : s ? 'статус после start: ' + JSON.stringify(s) : 'нет статуса';
+      st.lastError = ready ? null : s?.error || (s ? 'статус после start: ' + JSON.stringify(s) : 'нет статуса');
     } catch (e) {
       st.lastError = String(e);
     }
@@ -143,6 +159,7 @@ async function run() {
   process.on('SIGINT', stopHandler);
   process.on('SIGTERM', stopHandler);
   while (!stopping) {
+    config.resetConfig();
     try { await tick(); } catch (e) { logEvent('tick-error', { error: String(e) }); }
     await new Promise((r) => setTimeout(r, tickMs));
   }

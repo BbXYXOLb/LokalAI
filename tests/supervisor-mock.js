@@ -7,6 +7,7 @@
 const path = require('path');
 const engine = require('../core/engine');
 const sup = require('../core/supervisor');
+const { gate } = require('../telegram/gate');
 
 function assert(cond, msg) {
   if (!cond) {
@@ -49,6 +50,12 @@ function assert(cond, msg) {
     await new Promise((r) => setTimeout(r, 2000));
     const st3 = await engine.status();
     assert(st3.running === false, 'mock упал (имитация)');
+
+    await gate(async () => {
+      await sup.tick();
+      assert((await engine.status()).running === false, 'supervisor: активная задача откладывает перезапуск');
+      assert(sup.readState().restarts === 0, 'supervisor: отложенный перезапуск не расходует лимит');
+    });
 
     // 4) tick -> supervisor перезапускает
     await sup.tick();

@@ -100,7 +100,11 @@ function createProjectTools(opts = {}) {
         },
         required: ['name'],
       },
-      async run(args) {
+      safeCommand(args) {
+        try { return args?.cmd ? opts.safeTerminal?.(args.cmd, existingProjectDir(args.name)) : null; }
+        catch { return null; }
+      },
+      async run(args, context) {
         const dir = existingProjectDir(args.name);
         let cmd;
         if (args.cmd) {
@@ -112,7 +116,7 @@ function createProjectTools(opts = {}) {
         } else {
           throw new Error('не определён способ запуска (нет package.json/main.py), передайте cmd');
         }
-        const r = await runTerminal(cmd, dir);
+        const r = await runTerminal(cmd, dir, context);
         return { cmd, dir, stdout: r.stdout, stderr: r.stderr, exit: r.exit, ms: r.ms };
       },
     },
@@ -127,7 +131,11 @@ function createProjectTools(opts = {}) {
         },
         required: ['name'],
       },
-      async run(args) {
+      safeCommand(args) {
+        try { return args?.cmd ? opts.safeTerminal?.(args.cmd, existingProjectDir(args.name)) : null; }
+        catch { return null; }
+      },
+      async run(args, context) {
         const dir = existingProjectDir(args.name);
         const cmd = args.cmd
           ? String(args.cmd)
@@ -137,7 +145,7 @@ function createProjectTools(opts = {}) {
               ? 'python -m pytest'
               : null;
         if (!cmd) throw new Error('не определён способ запуска тестов, передайте cmd');
-        const r = await runTerminal(cmd, dir);
+        const r = await runTerminal(cmd, dir, context);
         return { cmd, dir, stdout: r.stdout, stderr: r.stderr, exit: r.exit, ms: r.ms };
       },
     },

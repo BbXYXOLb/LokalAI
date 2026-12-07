@@ -1,7 +1,7 @@
 {
   "name": "lokalai",
   "productName": "LokalAI",
-  "version": "0.2.0",
+  "version": "0.4.0-rc.1",
   "description": "LokalAI — локальная агентная оболочка для локальной LLM (llama.cpp в WSL2)",
   "main": "main/main.js",
   "private": true,
@@ -13,7 +13,9 @@
     "engine:stop": "node core/engine-cli.js stop",
     "engine:chat": "node core/llm-cli.js",
     "test": "node tests/run-all.js",
-    "test:workspace": "node --test tests/workspace-main.cjs && node tests/workspace-ui.cjs"
+    "test:browser-attachments": "node --test tests/browser-attachments.cjs",
+    "test:workspace": "node --test tests/workspace-main.cjs && node tests/workspace-ui.cjs",
+    "test:orchestrator-live": "node tests/orchestrator-live.cjs"
   },
   "license": "MIT",
   "devDependencies": {

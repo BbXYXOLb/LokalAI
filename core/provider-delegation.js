@@ -5,6 +5,8 @@ const { DatabaseSync } = require('node:sqlite');
 const network = require('./model-network');
 const llm = require('./llm');
 
+const { textError, maxTextBytes, providerContext, budgetError } = require('./input-budget');
+const { estimateTokens } = require('./compress');
 const maxText = 8000;
 const maxTokens = 2048;
 
@@ -43,6 +45,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
   let running = 0;
   let closed = false;
   let dbClosed = false;
+  const shutdown = Promise.withResolvers();
 
   const configKeys = () => settings().providers.map(({ keyEnv }) => process.env[keyEnv]).filter(Boolean);
   const redact = (text) => clean(text, configKeys());
@@ -112,6 +115,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
         usage: Number.isSafeInteger(tokens) && tokens >= 0 ? { total_tokens: tokens } : null,
         timing: { ms: Date.now() - started } };
     } catch (error) {
+      if (error.code === 'INPUT_BUDGET') throw error;
       const http = /^HTTP (\d{3})\b/.exec(error.message)?.[1];
       const message = signal?.aborted ? 'Запрос отменён' :
         deadline.aborted || error.message === 'timeout' ? 'Истекло время ожидания провайдера' :
@@ -124,17 +128,22 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     }
   }
 
-  async function prepare(id, text, { signal, check, maxLength = maxText } = {}) {
+  async function prepare(id, text, { signal, check, maxLength = maxText, instruction } = {}) {
     const target = resolve(settings(), id);
     if (!target) throw new Error('Выберите внешнего провайдера');
     const input = textOnly(text, maxLength);
+    const invalid = textError(input);
+    if (invalid) throw new Error(invalid);
+    const limit = providerContext(target) - maxTokens;
+    const tokens = estimateTokens([{ content: input }, { content: instruction || 'Ответь на запрос пользователя текстом.' }]);
+    if (tokens > limit) throw budgetError(tokens, Math.max(0, limit));
     if (!check && !await authorize({ provider: id, model: target.model, text: input, signal })) throw new Error('Отправка отклонена');
     signal?.throwIfAborted();
     return { target, input };
   }
 
   async function direct(id, text, options = {}) {
-    const { target, input } = await prepare(id, text, options);
+    const { target, input } = await prepare(id, text, { ...options, maxLength: maxTextBytes });
     return request(target, input, { ...options, stream: options.stream && target.stream !== false });
   }
 
@@ -248,7 +257,12 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
       );
     }
     return {
-      tools, sendWorker, count: () => count,
+      tools, sendWorker,
+      async plan(provider, text) {
+        const { target, input } = await claim(provider, text, maxTextBytes);
+        return request(target, input, { signal });
+      },
+      count: () => count,
       takeUpdates: () => db.prepare(`SELECT id AS task_id, provider, status FROM provider_tasks
         WHERE scope = ? AND notified = 0 AND finished IS NOT NULL ORDER BY finished LIMIT 20`).all(scope),
       ackUpdates(ids) {
@@ -266,11 +280,12 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     if (!running && !dbClosed) {
       dbClosed = true;
       db.close();
+      shutdown.resolve();
     }
   }
 
   function stop() {
-    if (closed) return;
+    if (closed) return shutdown.promise;
     closed = true;
     for (const [id, job] of jobs) {
       finish(id, 'interrupted', null, 'Приложение завершает работу');
@@ -278,6 +293,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
       if (!job.running) jobs.delete(id);
     }
     closeWhenIdle();
+    return shutdown.promise;
   }
 
   return { providers, direct, list, turn, pump, cancel, cancelAll, clearStats: () => stats.clear(), redact, stop };

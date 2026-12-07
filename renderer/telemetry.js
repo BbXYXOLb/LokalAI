@@ -149,6 +149,7 @@ window.WorkspaceTelemetry = (() => {
     }
 
     function eventTitle(item) {
+      if (item.kind === 'diagnostic') return 'Диагностика · ' + item.name;
       if (item.kind === 'tool') return [item.name || 'Инструмент', item.provider].filter(Boolean).join(' · ');
       if (item.kind === 'model') return item.summary ? 'Суммаризация' : 'Запрос к модели' + (item.step ? ' №' + item.step : '');
       if (item.kind === 'compression') return 'Сжатие контекста';
@@ -334,6 +335,11 @@ window.WorkspaceTelemetry = (() => {
         ingest(entry, 'live-' + prefix, true);
         schedule();
       },
+      diagnostic(report) {
+        ingest({ kind: 'diagnostic', id: report.id || 'ipc', state: 'error', name: report.component, at: report.at,
+          error: report.message, result: JSON.stringify(report, null, 2) }, 'diagnostic', false);
+        schedule();
+      },
       delegation(entry) {
         ingest(entry, 'delegation', false);
         schedule();
@@ -353,7 +359,8 @@ window.WorkspaceTelemetry = (() => {
         if (!next) return;
         engine = next;
         $('#status-dot').classList.toggle('ok', Boolean(engine.running && engine.modelLoaded));
-        $('#engine-state').textContent = engine.running ? (engine.modelLoaded ? 'Модель готова' : 'Сервер без модели') : 'Сервер недоступен';
+        $('#engine-state').textContent = (engine.modelLoaded && engine.phase === 'Ошибка' ? null : engine.phase) || (engine.code === 'ENGINE_AUTH_REQUIRED' ? 'Ошибка авторизации API' : engine.busy ? 'Выполняется запрос' :
+          engine.running ? (engine.modelLoaded ? (engine.mode === 'wsl' && !engine.owned ? 'Модель готова · внешний WSL' : 'Модель готова') : engine.loading ? 'Модель загружается' : 'Сервер отвечает · модель не готова') : 'Модель не запущена');
         $('#model-name').textContent = engine.model || 'Модель не загружена';
         if (engine.host && engine.port) $('#provider-endpoint').textContent = engine.host + ':' + engine.port;
         schedule();

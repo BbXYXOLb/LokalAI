@@ -201,3 +201,81 @@ dialog .button-row { justify-content: flex-end; margin: 10px 0 0; }
 #orchestration-settings details label, #orchestration-edit-form label { display: block; margin-top: 8px; }
 #orchestration-json, #orchestration-settings textarea { display: block; width: 100%; }
 #orchestration-goal { overflow-wrap: anywhere; }
+
+#diagnostic-dialog { max-width: min(760px, 90vw); color: var(--text); background: var(--panel); }
+#diagnostic-report { max-height: 48vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.inspector-tabs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.inspector-tabs button { padding-inline: 2px; }
+.task-progress-compact { padding: 8px clamp(12px, 3vw, 36px); border-bottom: 1px solid var(--line); }
+.task-progress-meter { min-width: 0; overflow-wrap: anywhere; }
+.task-progress-meter > span { color: var(--muted); font-size: 12px; }
+.task-progress-meter p, #task-progress-panel details p { margin-block: 6px; }
+.task-progress-number { display: block; font-size: 30px; }
+.task-progress-meter progress, #task-progress-panel details progress { display: block; width: 100%; height: 7px; accent-color: var(--accent); margin-block: 5px; }
+progress::-webkit-progress-value { transition: width 180ms ease-out; }
+@media (prefers-reduced-motion: reduce) { progress::-webkit-progress-value { transition: none; } }
+#task-progress-panel details { padding: 6px; border-left: 1px solid var(--line); overflow-wrap: anywhere; }
+#task-progress-panel > button { margin-block: 8px; }
+#background-progress:not([hidden]) { margin-bottom: 14px; }
+.progress-status-done { color: var(--accent); }
+.progress-status-running, .progress-status-verifying, .progress-status-retrying { color: #90b4ff; }
+.progress-status-blocked, .progress-status-error { color: #f79696; }
+.progress-status-approval, .progress-status-paused { color: #edc484; }
+
+#settings-center { display: grid; grid-template-columns: minmax(145px, 220px) minmax(0, 1fr); gap: 18px; align-items: start; }
+.settings-navigation { display: grid; gap: 7px; }
+.settings-navigation nav { display: grid; gap: 4px; }
+.settings-navigation button { border-color: transparent; background: transparent; justify-content: flex-start; text-align: left; }
+.settings-navigation [aria-pressed="true"] { color: var(--accent); background: var(--accent-bg); }
+#settings-content > section { display: grid; align-content: start; gap: 10px; }
+#settings-content > section > h2 { margin: 0; font-size: 19px; }
+#settings-content > section > button { justify-self: start; }
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f6f7; --panel: #fff; --surface: #edf1f3; --raised: #e3eaee; --line: #c3ced4;
+  --text: #17252d; --muted: #465d69; --dim: #506572; --accent: #006c55; --accent-ink: #fff;
+  --accent-bg: #d3eee3; --danger: #a32c32; --warning: #805100;
+}
+@media (prefers-color-scheme: light) {
+  :root[data-theme="system"] {
+    color-scheme: light;
+    --bg: #f4f6f7; --panel: #fff; --surface: #edf1f3; --raised: #e3eaee; --line: #c3ced4;
+    --text: #17252d; --muted: #465d69; --dim: #506572; --accent: #006c55; --accent-ink: #fff;
+    --accent-bg: #d3eee3; --danger: #a32c32; --warning: #805100;
+  }
+}
+
+#voice-toolbar { padding: 5px clamp(12px, 3vw, 36px); border-bottom: 1px solid var(--line); }
+#voice-listen[aria-pressed="true"], #voice-level:not([hidden]) + #voice-status { color: var(--accent); }
+#voice-status { font-size: 12px; overflow-wrap: anywhere; min-width: 0; }
+#intent-card { max-height: 235px; overflow: auto; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+#intent-card textarea { width: 100%; }
+#intent-card pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-blockers { margin-block: 10px; padding: 8px; border: 1px solid var(--warning); border-radius: 7px; overflow-wrap: anywhere; }
+.task-blockers article { margin-block: 8px; }
+.task-blockers p { margin-block: 4px; }
+.task-blockers button { margin: 3px 4px 3px 0; }
+#engine-quick { position: relative; }
+#engine-quick > summary { cursor: pointer; }
+#engine-quick-actions { position: absolute; top: 100%; right: 0; z-index: 20; min-width: 220px; display: grid; padding: 8px; }
+#engine-log { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }
+
+#engine-profile-form fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px 14px;
+  min-inline-size: 0;
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+#engine-profile-form label:has(input:is([name="executable"], [name="cwd"], [name="model"], [type="password"])) {
+  grid-column: 1 / -1;
+}
+#engine-profile-form label > :is(input:not([type="checkbox"]), select, textarea) {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+}

@@ -13,6 +13,10 @@
   <script defer src="../node_modules/@highlightjs/cdn-assets/highlight.min.js"></script>
   <script defer src="chat-view.js"></script>
   <script defer src="telemetry.js"></script>
+  <script defer src="task-progress.js"></script>
+  <script defer src="settings-center.js"></script>
+  <script defer src="voice-language.js"></script>
+  <script defer src="voice.js"></script>
   <script defer src="app.js"></script>
   <script defer src="telegram-panel.js"></script>
 </head>
@@ -23,7 +27,9 @@
     <span class="top-divider"></span><span class="top-label">Рабочая область</span>
     <div class="top-actions">
       <span class="connection"><span id="status-dot" class="dot"></span><span id="engine-state">Проверка сервера</span></span>
+      <details id="engine-quick"><summary>Управление моделью</summary><div class="card button-row" id="engine-quick-actions"></div></details>
       <button id="btn-emergency" class="danger" type="button" data-icon="stop">Экстренный стоп</button>
+      <button id="voice-global" type="button" class="text-button" hidden>● Микрофон включён</button>
       <button id="toggle-inspector" class="icon-button" type="button" title="Свернуть мониторинг" aria-label="Мониторинг" aria-controls="inspector" aria-expanded="true" data-icon="panel"></button>
     </div>
   </header>
@@ -61,6 +67,14 @@
             <button id="jump-end" class="icon-button" title="К последнему сообщению" aria-label="К последнему сообщению" data-icon="down"></button>
           </div>
         </div>
+        <div id="voice-toolbar" class="button-row">
+          <button type="button" id="voice-record">Диктовать</button>
+          <button type="button" id="voice-listen" aria-pressed="false">Слушать имя</button>
+          <button type="button" id="voice-silence" hidden>Остановить озвучивание</button>
+          <meter id="voice-level" min="0" max="1" value="0" aria-label="Уровень микрофона" hidden></meter>
+          <span id="voice-status" role="status"></span>
+        </div>
+        <div id="chat-task-progress" class="task-progress-compact" hidden></div>
         <div id="messages" tabindex="0" aria-label="История сообщений"></div>
         <div id="chat-empty" hidden>
           <span class="empty-mark" aria-hidden="true">✳</span>
@@ -74,8 +88,21 @@
               <select id="project-chat-select" aria-label="Рабочая директория чата"><option value="">Песочница</option></select>
               <small id="project-chat-path"></small>
             </div>
+            <details id="intent-card" hidden>
+              <summary>Как агент понял задачу</summary>
+              <p id="intent-question" role="status"></p>
+              <label>Техническое задание <textarea id="intent-spec" rows="6"></textarea></label>
+              <details><summary>Использованный контекст</summary><pre id="intent-context"></pre></details>
+              <div class="button-row">
+                <button type="button" id="intent-accept">Запустить по заданию</button>
+                <button type="button" id="intent-fix-settings" hidden>Открыть настройку</button>
+                <button type="button" id="intent-readiness" hidden>Повторить проверку готовности</button>
+                <button type="button" id="intent-reset">Отменить интерпретацию</button>
+              </div>
+            </details>
             <div id="attachments" hidden></div>
             <textarea id="input" rows="3" aria-label="Сообщение" placeholder="Напишите сообщение…"></textarea>
+            <small id="message-size" title="Оценка только для текста в поле. Перед отправкой учитываются история, инструменты и резерв ответа."></small>
             <div class="composer-actions">
               <input id="file-input" type="file" accept=".txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.ini,.py,.js,.css,.html,.png,.jpg,.jpeg,.docx,.doc,.odt,.rtf,.pptx,.ppt,.odp,.pdf,.pages,.xlsx,.xls,.ods,.odg" multiple hidden>
               <button id="attach" class="text-button" type="button" data-icon="clip">Прикрепить</button>
@@ -86,13 +113,14 @@
             </div>
           </div>
           <div class="composer-footer">
-            <span id="chat-meta" role="status"></span><span class="key-tip">Enter — отправить · Shift+Enter — новая строка</span>
+            <span id="chat-meta" role="status"></span>
+            <button type="button" id="diagnostic-details" hidden>Подробнее</button><span class="key-tip">Enter — отправить · Shift+Enter — новая строка</span>
           </div>
         </div>
       </section>
       <section id="page-tasks" class="page collection-page" hidden>
         <div class="section-heading"><h1>Задачи</h1></div>
-        <div class="page-content"><form id="task-add" class="inline-form"><input id="task-title" required placeholder="Название задачи" aria-label="Название задачи"><button class="primary">Добавить</button></form><div id="tasks-list" class="collection"></div></div>
+        <div class="page-content"><form id="task-add" class="inline-form"><input id="task-title" required placeholder="Название задачи" aria-label="Название задачи"><button class="primary">Добавить</button></form><div id="background-progress" class="collection" hidden></div><div id="tasks-list" class="collection"></div></div>
       </section>
       <section id="page-projects" class="page collection-page" hidden>
         <div class="section-heading"><h1>Проекты</h1><button data-refresh="projects" data-icon="refresh">Обновить</button></div>
@@ -126,12 +154,15 @@
         <div class="page-content">
           <form id="orchestration-settings" class="card settings-card">
             <h2>Планирование и оркестрация</h2>
-            <label for="orchestration-mode">Режим выполнения проекта</label><select id="orchestration-mode" name="mode"><option value="agent">Обычный агент</option><option value="auto">Автоматический</option><option value="project">Проектный</option></select>
-            <label for="orchestration-project">Проект</label><select id="orchestration-project" name="project"></select>
+            <label for="orchestration-mode">Режим выполнения проекта</label><select id="orchestration-mode" name="mode"><option value="agent">Обычный агент</option><option value="auto">Автоматический</option><option value="project">Проектный</option><option value="autonomous">Полностью автономный</option></select>
+            <p id="orchestration-workspace" hidden></p>
             <label for="orchestration-planner">Планировщик</label><select id="orchestration-planner" name="planner"></select>
             <label>Ограничения проекта <textarea name="constraints" rows="2" maxlength="4000"></textarea></label>
-            <label>Команда для критерия «тест» <input name="testCommand" type="text" maxlength="300"></label>
+            <label>Команда для критерия «тест» <input name="testCommand" type="text" maxlength="98304"></label>
+            <small>Для локальной проверки Android укажите <code>lokalai-android-local apk</code> или <code>lokalai-android-local unit</code>. Gradle Wrapper запускается без Docker после подтверждения.</small>
             <details><summary>Бюджеты и запуск</summary>
+              <label>Общий бюджет локальных токенов проекта <input name="tokenBudget" type="number" min="30000" max="10000000" step="1" required></label>
+              <label>Лимит одного автономного запуска, минуты <input name="wallMinutes" type="number" min="1" max="1440" required></label>
               <label>Максимум этапов <input name="maxTasks" type="number" min="1" max="24" required></label>
               <label>Входных токенов на этап <input name="context" type="number" min="2048" max="32000" required></label>
               <label>Выходных токенов на запрос <input name="output" type="number" min="256" max="4096" required></label>
@@ -147,6 +178,16 @@
           <article class="card settings-card">
             <h2 id="orchestration-goal">Текущий план</h2>
             <p id="orchestration-progress" role="status"></p>
+            <p id="orchestration-budget" hidden></p>
+            <p id="orchestration-provider-budget" hidden></p>
+            <form id="orchestration-increase-budget" class="button-row" hidden>
+              <label>Новый бюджет текущего плана <input name="limit" type="number" min="30000" max="10000000" step="1" required></label>
+              <button type="submit">Увеличить бюджет</button>
+            </form>
+            <details id="orchestration-diagnostics" hidden>
+              <summary>Ответы планировщика и ошибки проверки</summary>
+              <div id="orchestration-attempts"></div>
+            </details>
             <div class="button-row">
               <button type="button" id="orchestration-resume" hidden>Продолжить план</button>
               <button type="button" id="orchestration-pause" hidden>Приостановить проект</button>
@@ -240,17 +281,164 @@
         </div>
       </section>
       <section id="page-settings" class="page collection-page" hidden>
-        <div class="section-heading"><h1>Настройки</h1><div class="button-row"><button data-page="generation">Контекст и генерация</button><button data-page="project-permissions">Рабочие директории</button></div></div>
-        <div class="page-content">
-          <article class="card settings-card"><h2>Управление моделью</h2><div class="button-row"><button id="btn-load">Загрузить</button><button id="btn-unload">Выгрузить</button></div><label id="ollama-model-label" hidden>Модель Ollama <select id="ollama-model"></select></label><button id="ollama-add" type="button" hidden>Добавить модель</button>
+        <div class="section-heading"><h1>Настройки</h1></div>
+        <div id="settings-center" class="page-content">
+          <div class="settings-navigation">
+            <label for="settings-search">Поиск настроек</label>
+            <input id="settings-search" type="search" placeholder="Например, контекст">
+            <nav id="settings-categories" aria-label="Категории настроек"></nav>
+          </div>
+          <div id="settings-content">
+          <form id="window-settings" class="card settings-card">
+            <h2>Оформление и запуск</h2>
+            <label>Тема <select name="theme"><option value="dark">Тёмная</option><option value="light">Светлая</option><option value="system">Системная</option></select></label>
+            <label>При закрытии окна <select name="close"><option value="tray">Скрыть в трей</option><option value="exit">Выйти</option></select></label>
+            <label id="login-setting"><input name="autoStart" type="checkbox"> Запускать вместе с Windows</label>
+            <button type="submit">Сохранить</button>
+            <button type="button" id="window-settings-reset">Сбросить категорию</button>
+            <p id="window-settings-status" role="status"></p>
+          </form>
+          <form id="intent-settings" class="card settings-card">
+            <h2>Интерпретация задачи</h2>
+            <label>Глобальный режим <select name="global">
+              <option value="direct">Прямой</option><option value="auto">Автоматический</option>
+              <option value="review">Согласование задания</option><option value="collaborate">Совместное планирование</option>
+            </select></label>
+            <label id="intent-project-label">Режим активного проекта <select name="project">
+              <option value="">Использовать глобальный</option><option value="direct">Прямой</option>
+              <option value="auto">Автоматический</option><option value="review">Согласование задания</option>
+              <option value="collaborate">Совместное планирование</option>
+            </select></label>
+            <p id="intent-settings-status" role="status"></p>
+            <button type="submit">Сохранить</button>
+          </form>
+          <form id="voice-settings" class="card settings-card">
+            <h2>Голосовой ассистент</h2>
+            <p>Распознавание через локальный whisper-server. Имя ищется в начале распознанной фразы.</p>
+            <label>Имя <input name="name" maxlength="40" required></label>
+            <label>Псевдонимы и варианты произношения через запятую <input name="aliases" maxlength="240"></label>
+            <label>Микрофон <select name="microphone"><option value="">Системный</option></select></label>
+            <label>Язык распознавания <select name="language"><option value="ru">Русский</option><option value="en">English</option><option value="auto">Автоматически</option></select></label>
+            <label>Порт whisper-server на 127.0.0.1 <input name="port" type="number" min="1024" max="65535" required></label>
+            <label>Чувствительность VAD <input name="sensitivity" type="range" min="0" max="100"></label>
+            <label>Пауза окончания речи (мс) <input name="pauseMs" type="number" min="300" max="2400" required></label>
+            <label><input name="wake" type="checkbox"> Разрешить активацию по имени</label>
+            <label><input name="background" type="checkbox"> Разрешить запись при скрытом окне после включения микрофона</label>
+            <label><input name="speak" type="checkbox"> Озвучивать голосовые ответы</label>
+            <label>Локальный системный голос <select name="voice"><option value="">Автоматически</option></select></label>
+            <label>Скорость речи <input name="rate" type="number" step="0.05" min="0.6" max="1.8"></label>
+            <label>Громкость <input name="volume" type="range" step="0.05" min="0" max="1"></label>
+            <fieldset><legend>Голосовые уведомления</legend>
+              <label><input type="checkbox" name="notice" value="accepted"> Задача принята</label>
+              <label><input type="checkbox" name="notice" value="started"> Начало работы</label>
+              <label><input type="checkbox" name="notice" value="stage"> Этап завершён</label>
+              <label><input type="checkbox" name="notice" value="error"> Ошибка</label>
+              <label><input type="checkbox" name="notice" value="approval"> Требуется подтверждение</label>
+              <label><input type="checkbox" name="notice" value="paused"> Задача приостановлена</label>
+              <label><input type="checkbox" name="notice" value="done"> Задача завершена</label>
+            </fieldset>
+            <label>Тихие часы, с <input name="quietFrom" type="time"></label>
+            <label>До <input name="quietTo" type="time"></label>
+            <p id="voice-shortcut"></p>
+            <div class="button-row" id="voice-engine-controls">
+              <button type="button" data-voice-engine="configure">Выбрать whisper-server и модель</button>
+              <button type="button" data-voice-engine="start">Запустить STT</button>
+              <button type="button" data-voice-engine="stop">Остановить STT</button>
+            </div>
+            <p id="voice-engine-status" role="status"></p>
+            <div class="button-row">
+              <button type="submit">Сохранить голосовые настройки</button>
+              <button type="button" id="voice-test-mic">Проверить микрофон</button>
+              <button type="button" id="voice-test-tts">Проверить голос</button>
+            </div>
+            <p id="voice-result" role="status"></p>
+          </form>
+          <article class="card settings-card">
+            <h2>Обновления</h2>
+            <p id="updates-current"></p>
+            <label>Канал <select id="updates-channel"><option value="stable">Stable</option><option value="rc">RC</option><option value="nightly">Nightly</option></select></label>
+            <label>Установка <select id="updates-mode"><option value="notify">Только уведомлять</option><option value="download">Скачивать, устанавливать по кнопке</option><option value="auto">Устанавливать после завершения задач</option></select></label>
+            <p id="updates-candidate"></p>
+            <details id="updates-notes" hidden><summary>Изменения</summary><pre id="updates-notes-text"></pre></details>
+            <label><input id="updates-defer" type="checkbox"> Установить после завершения активных задач</label>
+            <div class="button-row">
+              <button type="button" id="updates-check">Проверить обновления</button>
+              <button type="button" id="updates-install" disabled>Скачать и установить</button>
+              <button type="button" id="updates-rollback" disabled>Восстановить предыдущую версию</button>
+            </div>
+            <progress id="updates-progress" max="100" hidden></progress>
+            <p id="updates-status" role="status"></p>
+            <details><summary>История обновлений</summary><ul id="updates-history"></ul></details>
+          </article>
+          <article class="card settings-card" id="document-setup-card" hidden>
+            <h2>Обработка документов</h2>
+            <button type="button" id="document-setup">Установить компоненты документов</button>
+            <p id="document-setup-status" role="status"></p>
+          </article>
+          <article class="card settings-card"><h2>Диагностика</h2>
+            <label><input id="diagnostic-verbose" type="checkbox"> Расширенное логирование</label>
+            <button type="button" id="diagnostic-open">Открыть папку журналов</button>
+            <p id="diagnostic-settings-status" role="status"></p>
+          </article>
+          <article class="card settings-card"><h2>Управление моделью</h2><div class="button-row"><button id="btn-load" data-engine-action="start">Запустить модель</button><button id="btn-unload" data-engine-action="stop">Остановить модель</button>
+            <button type="button" data-engine-action="restart">Перезапустить модель</button><button type="button" data-engine-action="check">Проверить соединение</button>
+            <button type="button" data-engine-action="journal">Журнал движка</button>
+            <button type="button" data-engine-action="auth-diagnostics">Диагностика авторизации</button></div>
+            <details><summary>Профили запуска</summary>
+              <label>Профиль <select id="engine-profile"></select></label>
+              <div class="button-row"><button type="button" id="engine-select-profile">Применить профиль</button></div>
+              <form id="engine-profile-form" autocomplete="off">
+                <fieldset><legend>Запуск</legend>
+                <label>Название <input name="name" maxlength="100" required></label>
+                <label>Тип <select name="type">
+                  <option value="wsl">llama.cpp в WSL</option><option value="native-llama">Локальный llama.cpp</option>
+                  <option value="native-ollama">Локальная Ollama</option><option value="docker-ollama">Ollama в Docker</option>
+                  <option value="external">Существующий OpenAI-совместимый сервер</option>
+                </select></label>
+                <label data-engine-types="wsl">Дистрибутив WSL <input name="distro" placeholder="Ubuntu-24.04"></label>
+                <label data-engine-types="wsl native-llama native-ollama">Скрипт или исполняемый файл <input name="executable"></label>
+                <label data-engine-types="wsl native-llama native-ollama">Рабочая директория <input name="cwd"></label>
+                <label data-engine-types="wsl native-llama">Путь к весам <input name="model"></label>
+                <label data-engine-types="docker-ollama">Имя контейнера <input name="container"></label>
+                <label data-engine-types="docker-ollama">Контекст Docker <input name="dockerContext"></label>
+                <label><input name="autoStart" type="checkbox"> Запускать при открытии LokalAI</label>
+                </fieldset>
+                <fieldset><legend>Подключение к API</legend>
+                <label>Адрес API <input name="host" placeholder="127.0.0.1"></label>
+                <label>Порт <input name="port" type="number" min="1" max="65535"></label>
+                <label>Идентификатор модели из /v1/models <input name="modelId"></label>
+                <label>Контекст, токенов <input name="contextSize" type="number" min="256" max="1048576"></label>
+                <label>Ожидание запуска, секунд <input name="readyTimeoutSec" type="number" min="5" max="1800"></label>
+                <label>Авторизация <select name="keyRef"><option value="">По умолчанию для типа профиля</option>
+                  <option value="legacy">Ключ прежней конфигурации</option><option value="profile">Отдельный защищённый ключ</option>
+                  <option value="none">Сервер без ключа</option></select></label>
+                <label id="engine-profile-key-label" hidden>API-ключ профиля <input id="engine-profile-key" type="password" maxlength="2048" placeholder="Оставьте пустым, чтобы сохранить текущий" autocomplete="new-password"></label>
+                </fieldset>
+                <details id="engine-profile-advanced"><summary>Расширенный JSON</summary>
+                  <label>Параметры профиля, включая args и env <textarea id="engine-profile-json" rows="8"></textarea></label>
+                </details>
+                <div class="button-row"><button type="submit" id="engine-save-profile">Сохранить профиль</button>
+                  <button type="button" id="engine-new-profile">Новый профиль</button>
+                  <button type="button" id="engine-save-key">Сохранить авторизацию</button></div>
+              </form>
+            </details>
+            <details id="engine-log-panel" hidden><summary>Вывод движка</summary><pre id="engine-log"></pre></details><label id="ollama-model-label" hidden>Модель Ollama <select id="ollama-model"></select></label><button id="ollama-add" type="button" hidden>Добавить модель</button>
           <form id="ollama-pull" hidden>
-            <label for="ollama-link">Ссылка на Hugging Face</label>
+            <label>Источник <select id="ollama-source"><option value="hf">Hugging Face GGUF</option><option value="library">Ollama Library</option></select></label>
+            <label id="ollama-link-label" for="ollama-link">Ссылка на Hugging Face</label>
             <input id="ollama-link" type="url" placeholder="https://huggingface.co/автор/модель-GGUF" required>
             <button id="ollama-download" type="submit">Скачать</button>
             <button id="ollama-cancel" type="button" hidden>Отменить загрузку</button>
             <progress id="ollama-progress" max="100" hidden></progress>
             <p id="ollama-pull-status" role="status"></p>
-          </form><p id="engine-note" role="status"></p></article>
+          </form><ul id="ollama-model-details" hidden></ul>
+          <div id="ollama-capability-settings" hidden>
+            <p id="ollama-capability-note" role="status"></p>
+            <button type="button" id="ollama-compatible" hidden>Выбрать модель с Tools</button>
+            <label><input id="ollama-structured-tools" type="checkbox"> Инструменты через структурированный JSON (экспериментально)</label>
+            <button type="button" id="ollama-update-engine">Обновить нативную Ollama</button>
+            <p id="ollama-update-status" role="status"></p>
+          </div><div class="button-row"><button type="button" id="gguf-select">Импорт GGUF через llama.cpp</button><button type="button" id="gguf-restore" hidden>Вернуть предыдущий движок</button></div><p id="gguf-status" role="status"></p><p id="engine-note" role="status"></p></article>
           <form id="remote-settings" class="card settings-card">
             <h2>Remote control</h2>
             <label for="remote-mode">Режим подключения</label>
@@ -289,16 +477,21 @@
             <p id="browser-settings-status" role="status"></p>
           </form>
           <article class="card settings-card"><h2>Окно LokalAI</h2><div class="button-row"><button id="win-min">Свернуть</button><button id="win-close">Скрыть в трей</button><button id="quit">Выйти</button></div></article>
+          </div>
         </div>
       </section>
     </section>
     <aside id="inspector" aria-label="Мониторинг">
       <div class="inspector-heading"><span data-icon="activity"></span><h2>Мониторинг</h2></div>
       <div class="inspector-tabs" role="group" aria-label="Виды мониторинга">
+        <button data-inspect="progress" aria-pressed="false">Прогресс</button>
         <button data-inspect="activity" aria-pressed="true">Агент</button>
         <button data-inspect="model" aria-pressed="false">Модель</button>
         <button data-inspect="host" aria-pressed="false">Система</button>
       </div>
+      <section id="inspect-progress" class="inspector-content" hidden>
+        <div id="task-progress-panel"></div>
+      </section>
       <section id="inspect-activity" class="inspector-content">
         <div class="panel-heading"><h3>Хронология</h3><span id="agent-progress" class="metric-chip">—</span></div>
         <div id="activity-list"><p class="muted">Действия появятся после запуска задачи.</p></div>
@@ -328,5 +521,16 @@
     <div class="button-row"><button value="cancel">Отмена</button><button class="primary" value="accept" id="action-accept">Подтвердить</button></div>
   </form></dialog>
   <div id="notification" role="status" hidden></div>
+  <dialog id="diagnostic-dialog" aria-labelledby="diagnostic-title">
+    <h2 id="diagnostic-title">Диагностика запроса</h2>
+    <pre id="diagnostic-report"></pre>
+    <div class="button-row">
+      <button type="button" id="diagnostic-copy">Копировать отчёт</button>
+      <button type="button" id="diagnostic-retry" hidden>Повторить запрос</button>
+      <button type="button" id="diagnostic-agent" hidden>Обычный агент</button>
+      <form method="dialog"><button>Закрыть</button></form>
+    </div>
+    <p id="diagnostic-status" role="status"></p>
+  </dialog>
 </body>
 </html>

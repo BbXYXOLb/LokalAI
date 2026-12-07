@@ -73,7 +73,10 @@ function validateSettings(input) {
   const parsedProviders = providers.map((p) => {
     if (!p || typeof p.model !== 'string' || !p.model.trim() || p.model.length > 200) throw new Error('Укажите имя модели');
     if (p.stream != null && typeof p.stream !== 'boolean') throw new Error('Параметр stream должен быть логическим');
-    return { id: id(p.id), url: endpoint(p.url, false).replace(/\/chat\/completions$/, ''), model: p.model.trim(),
+    if (p.contextSize != null && (!Number.isSafeInteger(p.contextSize) || p.contextSize < 256 || p.contextSize > 1048576)) {
+      throw new Error('Контекст провайдера должен быть от 256 до 1048576 токенов');
+    }
+    return { ...(p.contextSize != null ? { contextSize: p.contextSize } : {}), id: id(p.id), url: endpoint(p.url, false).replace(/\/chat\/completions$/, ''), model: p.model.trim(),
       keyEnv: p.keyEnv === 'TIMEWEB_AI_TOKEN' ? p.keyEnv : envName(p.keyEnv),
       ...(p.stream === false ? { stream: false } : {}) };
   });

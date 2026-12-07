@@ -1,93 +1,46 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Model,
     [switch]$SkipDocumentDependencies,
-    [switch]$NoLaunch
+    [switch]$LibreOffice,
+    [switch]$Tesseract,
+    [switch]$PythonPdf,
+    [switch]$NoLaunch,
+    [switch]$SkipDocker,
+    [switch]$WithDocker,
+    [switch]$MigrationPrepare
 )
 $ErrorActionPreference = 'Stop'
+if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'LokalAI Setup requires x64 Windows.' }
+. (Join-Path $PSScriptRoot 'Setup-Privileges.ps1')
+if (Test-LokalAISetupElevated) {
+    Show-LokalAISetupNormalUserMessage
+    exit 5
+}
 $ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Console]::OutputEncoding
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-function Invoke-Checked([string]$Executable, [string[]]$Arguments) {
-    & $Executable @Arguments | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $Executable" }
-}
+. (Join-Path $PSScriptRoot 'Runtime.ps1')
 
-function Refresh-Path {
-    $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-    $user = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $env:Path = "$machine;$user;$env:Path"
-}
-
-function Install-Package([string]$Id, [string[]]$Options = @()) {
-    $ErrorActionPreference = 'Continue'
-    & winget list --id $Id --exact --source winget --accept-source-agreements *> $null
-    if ($LASTEXITCODE -eq 0) { return }
-    $ErrorActionPreference = 'Stop'
-    Invoke-Checked 'winget' (@('install','--id',$Id,'--exact','--source','winget',
-        '--accept-source-agreements','--accept-package-agreements','--disable-interactivity') + $Options)
-    Refresh-Path
-}
-
-function Test-Docker {
-    $ErrorActionPreference = 'Continue'
-    if (!$script:Docker) { return $false }
-    & $script:Docker --context desktop-linux info --format '{{.OSType}}' 2>$null | Out-Null
-    return $LASTEXITCODE -eq 0
-}
-
-function Find-Docker {
-    $candidate = Join-Path $env:ProgramFiles 'Docker\Docker\resources\bin\docker.exe'
-    if (Test-Path $candidate) { return $candidate }
-    $command = Get-Command docker.exe -ErrorAction SilentlyContinue
-    if ($command) { return $command.Source }
-}
-
-function Add-DockerToPath {
-    if (!$script:Docker) { return }
-    $bin = Split-Path $script:Docker -Parent
-    if (($env:Path -split ';')[0] -ne $bin) { $env:Path = "$bin;$env:Path" }
-}
-
-function Start-Docker {
-    if (!(Test-Docker)) {
-        $wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
-        if (!(Test-Path $wsl)) { throw 'WSL 2 is unavailable. Install a supported Windows 10/11 update.' }
-        $ErrorActionPreference = 'Continue'
-        & $wsl --status *> $null
-        $wslStatus = $LASTEXITCODE
-        $ErrorActionPreference = 'Stop'
-        if ($wslStatus -ne 0) {
-            Write-Host 'Preparing WSL 2. Approve the Windows elevation prompt.'
-            $process = Start-Process $wsl -ArgumentList '--install','--no-distribution' -Verb RunAs -PassThru -Wait
-            if ($process.ExitCode -notin @(0, 3010)) { throw "WSL installation failed: $($process.ExitCode)" }
-            throw 'Restart Windows if requested and run this installer again to continue after WSL setup.'
-        }
-        if (!$script:Docker) {
-            Install-Package 'Docker.DockerDesktop'
-            $script:Docker = Find-Docker
-            Add-DockerToPath
-        }
-        $desktop = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
-        if (!(Test-Path $desktop)) { throw 'Docker Desktop was not found in the standard installation directory.' }
-        Start-Process -FilePath $desktop
-        Write-Host 'Waiting for Docker Desktop. If prompted, review its license in the Docker window.'
-        $limit = (Get-Date).AddMinutes(5)
-        while (!(Test-Docker)) {
-            if ((Get-Date) -ge $limit) { throw 'Docker is not ready. Resolve the message in Docker Desktop, then rerun Setup.' }
-            Start-Sleep -Seconds 3
-        }
-    }
-}
+. (Join-Path $PSScriptRoot 'Docker-Setup.ps1')
 
 function Start-Ollama([int]$Port) {
     $container = 'lokalai-ollama'
     $volume = 'lokalai-ollama-models'
     $image = 'ollama/ollama:0.13.5@sha256:2c9595c555fd70a28363489ac03bd5bf9e7c5bdf2890373c3a830ffd7252ce6d'
     $binding = "127.0.0.1:${Port}:11434"
-    $existing = & $script:Docker --context desktop-linux container ls --all --filter 'name=^/lokalai-ollama$' --format '{{.Names}}'
-    if ($LASTEXITCODE -ne 0) { throw 'Could not query containers.' }
-    if ($existing -eq $container) {
+    $ErrorActionPreference = 'Continue'
+    $listing = Invoke-DockerSetupProbe 'container ls --all --filter "name=^/lokalai-ollama$" --format "{{.Names}}"'
+    if (!$listing.Ok) {
+        $script:DockerDiagnostic = $listing.Error
+        $errorDetails = [InvalidOperationException]::new($listing.Error)
+        $errorDetails.Data['DockerListingUnavailable'] = $true
+        throw $errorDetails
+    }
+    $ErrorActionPreference = 'Stop'
+    if ($listing.Output -eq $container) {
         $info = & $script:Docker --context desktop-linux inspect --type container $container | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the existing container.' }
         $ports = @($info.HostConfig.PortBindings.'11434/tcp')
@@ -98,7 +51,11 @@ function Start-Ollama([int]$Port) {
         }
         Invoke-Checked $script:Docker @('--context','desktop-linux','start',$container)
     } else {
-        Invoke-Checked $script:Docker @('--context','desktop-linux','pull',$image)
+        $ErrorActionPreference = 'Continue'
+        & $script:Docker --context desktop-linux image inspect $image *> $null
+        $cachedImage = $LASTEXITCODE -eq 0
+        $ErrorActionPreference = 'Stop'
+        if (!$cachedImage) { Invoke-Checked $script:Docker @('--context','desktop-linux','pull',$image) }
         Invoke-Checked $script:Docker @('--context','desktop-linux','run','--detach','--restart','unless-stopped',
             '--label','app.lokalai.managed=ollama','--name',$container,'--publish',$binding,
             '--mount',"type=volume,source=$volume,target=/root/.ollama",'--env','OLLAMA_CONTEXT_LENGTH=8192',$image)
@@ -129,125 +86,180 @@ function Choose-Model {
     }
 }
 
-function Install-Node([string]$Stage, [string]$Downloads) {
-    $version = '24.22.3'
-    $name = "node-v$version-win-x64.zip"
-    $url = "https://nodejs.org/dist/v$version"
-    $archive = Join-Path $Downloads $name
-    Invoke-WebRequest -UseBasicParsing "$url/$name" -OutFile $archive
-    $sums = (Invoke-WebRequest -UseBasicParsing "$url/SHASUMS256.txt").Content
-    $pattern = "(?m)^([a-f0-9]{64})\s+" + [regex]::Escape($name) + "\s*$"
-    $match = [regex]::Match([string]$sums, $pattern)
-    if (!$match.Success -or (Get-FileHash $archive -Algorithm SHA256).Hash -ne $match.Groups[1].Value) {
-        throw 'Node.js SHA-256 verification failed.'
-    }
-    Expand-Archive -LiteralPath $archive -DestinationPath $Downloads
-    $runtime = Join-Path $Stage 'runtime'
-    New-Item -ItemType Directory -Path $runtime -Force | Out-Null
-    Move-Item (Join-Path $Downloads "node-v$version-win-x64") (Join-Path $runtime 'node')
-}
-
-if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'LokalAI Setup requires x64 Windows.' }
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = New-Object Security.Principal.WindowsPrincipal($identity)
-if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Launch Setup as your usual user. Windows will ask for elevation only for system packages.'
-}
-if (!(Get-Command winget -ErrorAction SilentlyContinue)) { throw 'Install or update Microsoft App Installer (winget) and rerun Setup.' }
 $source = Split-Path $PSScriptRoot -Parent
 $root = Join-Path $env:LOCALAPPDATA 'LokalAI'
+function Initialize-SetupStage([string]$Stage, [string]$InstalledNode) {
+    $downloads = Join-Path $Stage 'downloads'
+    New-Item -ItemType Directory -Path $downloads -Force | Out-Null
+    foreach ($item in @('core','config','main','renderer','telegram','launcher','package.json','package-lock.json','STABILITY_0.3.0_RU.md','tests')) {
+        Copy-Item (Join-Path $source $item) -Destination $Stage -Recurse
+    }
+    New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'installer') | Out-Null
+    foreach ($helper in @('Runtime.ps1', 'update-worker.js')) {
+        Copy-Item (Join-Path $PSScriptRoot $helper) (Join-Path $Stage 'installer')
+    }
+    $cache = Join-Path $root 'cache'
+    Install-Node $Stage $downloads -Cache $cache -ExistingRuntime $InstalledNode
+    Remove-SetupDirectory $downloads
+    Install-AppDependencies $Stage -Cache $cache
+
+}
+if ($MigrationPrepare) {
+    $migrationId = $env:LOKALAI_MIGRATION_ID
+    if ($migrationId -notmatch '^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$') { throw 'Invalid migration ID.' }
+    $transaction = Join-Path $root ('git-migrations\' + $migrationId)
+    if (!(Test-Path -LiteralPath $transaction -PathType Container)) { throw 'Migration session is missing.' }
+    foreach ($directory in @($root, (Split-Path -Parent $transaction), $transaction)) {
+        if ((Get-Item -LiteralPath $directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Linked migration directory is not allowed.'
+        }
+    }
+    $prepared = Join-Path $transaction 'prepared'
+    if (Test-Path -LiteralPath $prepared) { throw 'Migration package was already prepared.' }
+    New-Item -ItemType Directory -Path $prepared | Out-Null
+    try { Initialize-SetupStage $prepared }
+    catch { Remove-SetupDirectory $prepared; throw }
+    exit 0
+}
 $app = Join-Path $root 'app'
 $previousConfig = Join-Path $app 'config\config.json'
 $old = if (Test-Path $previousConfig) { Get-Content $previousConfig -Raw -Encoding UTF8 | ConvertFrom-Json }
-if ((Test-Path $app) -and (!$old -or $old.engine.backend -ne 'ollama')) {
-    throw 'The existing install directory does not contain a managed Ollama installation.'
-}
-if (Get-CimInstance Win32_Process -Filter "Name = 'electron.exe'" | Where-Object {
-    $_.ExecutablePath -eq (Join-Path $app 'node_modules\electron\dist\electron.exe')
-}) { throw 'Exit LokalAI from its tray menu before updating.' }
-
-$script:Docker = Find-Docker
-Add-DockerToPath
-Write-Host 'Step 1/3: Docker Desktop and Ollama'
-Start-Docker
-$port = if ($old) { [int]$old.engine.port } else { 11435 }
-$url = Start-Ollama $port
-if (!$PSBoundParameters.ContainsKey('Model')) {
-    $Model = if ($old -and $old.engine.modelId) { $old.engine.modelId } elseif ($old) { 'none' } else { Choose-Model }
-}
-if ($Model -ne 'none') {
-    if ($Model -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]{0,140}(:[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$') {
-        throw 'Enter a valid Ollama model identifier.'
+$previousOllama = if ($old.engine.localGguf) { $old.engine.previousGgufEngine } else { $old.engine }
+if (Test-Path -LiteralPath $app) {
+    $manifestPath = Join-Path $app 'package.json'
+    $installed = if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
     }
-    if ($Model -notlike '*:*') { $Model += ':latest' }
-    Invoke-Checked $script:Docker @('--context','desktop-linux','exec','-e','OLLAMA_HOST=127.0.0.1:11434','lokalai-ollama','ollama','pull',$Model)
-    $models = (Invoke-RestMethod "$url/api/tags" -TimeoutSec 5).models
-    if ($Model -notin @($models.name)) { throw 'The downloaded model is not listed by Ollama.' }
-} else { $Model = '' }
+    if (!$old -or $old.app.name -ne 'LokalAI' -or $installed.name -ne 'lokalai') {
+        throw 'В папке назначения не обнаружена управляемая установка LokalAI.'
+    }
+}
+function Assert-LokalAIClosed([string]$AppPath) {
+    if (Get-CimInstance Win32_Process -Filter "Name = 'electron.exe'" | Where-Object {
+        $_.ExecutablePath -eq (Join-Path $AppPath 'node_modules\electron\dist\electron.exe')
+    }) { throw 'Exit LokalAI from its tray menu before updating.' }
+}
+Assert-LokalAIClosed $app
 
+$resumeFile = Join-Path $root 'setup-resume.json'
+$resume = Read-SetupProgress $resumeFile
+$hasModel = $PSBoundParameters.ContainsKey('Model')
+if (!$hasModel -and $resume.Model -is [string] -and $resume.Model) {
+    $Model = $resume.Model
+    $hasModel = $true
+}
+if (!$PSBoundParameters.ContainsKey('LibreOffice')) { $LibreOffice = $resume.LibreOffice -eq $true }
+if (!$PSBoundParameters.ContainsKey('Tesseract')) { $Tesseract = $resume.Tesseract -eq $true }
+if (!$PSBoundParameters.ContainsKey('PythonPdf')) { $PythonPdf = $resume.PythonPdf -eq $true }
+if (!$PSBoundParameters.ContainsKey('SkipDocumentDependencies')) { $SkipDocumentDependencies = $resume.SkipDocumentDependencies -eq $true }
+if (!$PSBoundParameters.ContainsKey('NoLaunch')) { $NoLaunch = $resume.NoLaunch -eq $true }
+if (!$SkipDocker -and !$WithDocker) { $SkipDocker = $resume.SkipDocker -eq $true }
+if ($old -and ($previousOllama.backend -ne 'ollama' -or
+    ($previousOllama.profile -and $previousOllama.profile.type -ne 'docker-ollama'))) {
+    $SkipDocker = $true
+    Write-Host 'Сохраняем настроенный движок LokalAI.'
+}
+$progress = @{
+    Model = $Model; LibreOffice = [bool]$LibreOffice; Tesseract = [bool]$Tesseract; PythonPdf = [bool]$PythonPdf
+    SkipDocumentDependencies = [bool]$SkipDocumentDependencies; NoLaunch = [bool]$NoLaunch; SkipDocker = [bool]$SkipDocker; RestartBoot = $resume.RestartBoot
+}
+Save-SetupProgress $resumeFile $progress
+Write-Host 'Step 1/3: Docker Desktop and Ollama'
+$withoutDocker = [bool]$SkipDocker
+$result = 'Ready'
+while (!$withoutDocker) {
+    try { $result = Start-Docker $progress.RestartBoot }
+    catch {
+        Write-Warning ('Не удалось подготовить Docker или WSL: ' + $_.Exception.Message)
+        try { $choice = Read-Host '[R] Повторить, [S] установить только LokalAI, [Enter] продолжить позже' } catch { $choice = '' }
+        if ($choice -eq 'r') { continue }
+        if ($choice -eq 's') { $withoutDocker = $true; $result = 'Ready' }
+        else { $result = 'Deferred' }
+    }
+    break
+}
+if ($result -eq 'RestartRequired') {
+    $progress.RestartBoot = Get-SetupBootId
+    Save-SetupProgress $resumeFile $progress
+    [void](Show-DockerSetupChoice -RestartRequired)
+    exit 20
+}
+if ($result -ne 'Ready') {
+    try { $choice = Read-Host '[S] Установить только LokalAI, [Enter] продолжить позже' } catch { $choice = '' }
+    if ($choice -ne 's') { exit 20 }
+    $withoutDocker = $true
+}
+$progress.RestartBoot = $null
+Save-SetupProgress $resumeFile $progress
+$port = if ($old) { [int]$previousOllama.port } else { 11435 }
+while (!$withoutDocker) {
+    try {
+        $url = Start-Ollama $port
+        break
+    } catch {
+        if (Test-Docker) {
+            if (!$_.Exception.Data['DockerListingUnavailable']) { throw }
+            $script:DockerDiagnostic = $_.Exception.Message
+            if (!(Show-DockerSetupChoice)) { exit 20 }
+        }
+        if (!(Wait-DockerEngine)) { exit 20 }
+    }
+}
+if ($withoutDocker) { $Model = 'none'; $hasModel = $true }
+if (!$hasModel) {
+    $Model = if ($old -and $previousOllama.modelId) { $previousOllama.modelId } elseif ($old) { 'none' } else { Choose-Model }
+}
+try {
+    if ($Model -ne 'none') {
+        if ($Model -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]{0,140}(:[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$') {
+            throw 'Enter a valid Ollama model identifier.'
+        }
+        if ($Model -notlike '*:*') { $Model += ':latest' }
+        $models = (Invoke-RestMethod "$url/api/tags" -TimeoutSec 5).models
+        if ($Model -notin @($models.name)) {
+            Invoke-Checked $script:Docker @('--context','desktop-linux','exec','-e','OLLAMA_HOST=127.0.0.1:11434','lokalai-ollama','ollama','pull',$Model)
+            $models = (Invoke-RestMethod "$url/api/tags" -TimeoutSec 5).models
+            if ($Model -notin @($models.name)) { throw 'The downloaded model is not listed by Ollama.' }
+        }
+    } else { $Model = '' }
+} catch {
+    Write-Warning ('The model was not downloaded. LokalAI setup will continue. Add the model later under Settings. ' + $_.Exception.Message)
+    $Model = if ($old -and $previousOllama.modelId) { $previousOllama.modelId } else { '' }
+}
+
+$progress.Model = if ($Model) { $Model } else { 'none' }
+Save-SetupProgress $resumeFile $progress
 Write-Host 'Step 2/3: Application runtime and supporting tools'
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 $stage = Join-Path $root ('setup-' + [guid]::NewGuid().ToString('N'))
-$downloads = Join-Path $stage 'downloads'
-New-Item -ItemType Directory -Path $downloads -Force | Out-Null
 try {
-    foreach ($item in @('core','config','main','renderer','telegram','launcher','package.json','package-lock.json')) {
-        Copy-Item (Join-Path $source $item) -Destination $stage -Recurse
-    }
-    Install-Node $stage $downloads
-    Remove-Item $downloads -Recurse -Force
-    $node = Join-Path $stage 'runtime\node\node.exe'
-    Push-Location $stage
-    try {
-        Invoke-Checked $node @('runtime/node/node_modules/npm/bin/npm-cli.js','ci','--no-audit','--no-fund')
-        Invoke-Checked $node @('node_modules/electron/install.js')
-        $env:PLAYWRIGHT_BROWSERS_PATH = '0'
-        Invoke-Checked $node @('node_modules/playwright/cli.js','install','chromium')
-    } finally { Pop-Location }
+    $installedNode = if ($old) { Join-Path $app 'runtime\node' }
+    Initialize-SetupStage $stage $installedNode
 
-    $documentTools = $null
-    if (!$SkipDocumentDependencies) {
-        Install-Package 'TheDocumentFoundation.LibreOffice'
-        Install-Package 'UB-Mannheim.TesseractOCR'
-        Install-Package 'Python.Python.3.12'
-        $python = @(
-            (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'),
-            (Join-Path $env:ProgramFiles 'Python312\python.exe')
-        ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-        if (!$python) { throw 'Python 3.12 was not found. Install it or run Setup with -SkipDocumentDependencies.' }
-        Invoke-Checked $python @('-m','pip','install','--disable-pip-version-check','PyMuPDF==1.26.6')
-        $tesseract = Join-Path $env:ProgramFiles 'Tesseract-OCR\tesseract.exe'
-        if (!(Test-Path $tesseract)) { $tesseract = (Get-Command tesseract.exe -ErrorAction Stop).Source }
-        $ocr = Join-Path $stage 'runtime\tessdata'
-        New-Item -ItemType Directory -Path $ocr -Force | Out-Null
-        Copy-Item (Join-Path (Split-Path $tesseract -Parent) 'tessdata\eng.traineddata') $ocr
-        $russian = Join-Path $ocr 'rus.traineddata'
-        Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/rus.traineddata' -OutFile $russian
-        if ((Get-FileHash $russian -Algorithm SHA256).Hash -ne 'e16e5e036cce1d9ec2b00063cf8b54472625b9e14d893a169e2b0dedeb4df225') {
-            throw 'Russian OCR data SHA-256 verification failed.'
-        }
-        $documentTools = @{
-            python = $python
-            tesseract = $tesseract
-            pdfBackend = 'pymupdf'
-            tessdataDir = 'runtime/tessdata'
-        }
-    }
     Write-Host 'Step 3/3: Install LokalAI and create a shortcut'
     $config = if ($old) { $old } else { Get-Content (Join-Path $stage 'config\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json }
     $config.app.version = (Get-Content (Join-Path $stage 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
-    if ($documentTools) { $config | Add-Member -Force -NotePropertyName documents -NotePropertyValue $documentTools }
-    elseif ($old -and (Test-Path (Join-Path $app 'runtime\tessdata'))) {
+    if ($old -and (Test-Path (Join-Path $app 'runtime\tessdata'))) {
         Copy-Item (Join-Path $app 'runtime\tessdata') (Join-Path $stage 'runtime') -Recurse
     }
-    $config.engine | Add-Member -Force -NotePropertyName backend -NotePropertyValue 'ollama'
-    $config.engine | Add-Member -Force -NotePropertyName container -NotePropertyValue 'lokalai-ollama'
-    $config.engine | Add-Member -Force -NotePropertyName dockerExecutable -NotePropertyValue $script:Docker
-    $config.engine | Add-Member -Force -NotePropertyName dockerContext -NotePropertyValue 'desktop-linux'
-    $config.engine.host = '127.0.0.1'
-    $config.engine.port = $port
-    $config.engine.apiKey = ''
-    $config.engine.modelId = $Model
+    $ollamaConfig = if ($config.engine.localGguf) { $config.engine.previousGgufEngine } else { $config.engine }
+    if (!$withoutDocker) {
+        $ollamaConfig | Add-Member -Force -NotePropertyName backend -NotePropertyValue 'ollama'
+        $ollamaConfig | Add-Member -Force -NotePropertyName container -NotePropertyValue 'lokalai-ollama'
+        $ollamaConfig | Add-Member -Force -NotePropertyName dockerExecutable -NotePropertyValue $script:Docker
+        $ollamaConfig | Add-Member -Force -NotePropertyName dockerContext -NotePropertyValue 'desktop-linux'
+        $ollamaConfig.host = '127.0.0.1'
+        $ollamaConfig.port = $port
+        $ollamaConfig.apiKey = ''
+        $ollamaConfig.modelId = $Model
+    } elseif (!$old) {
+        $ollamaConfig | Add-Member -Force -NotePropertyName backend -NotePropertyValue 'ollama'
+        $ollamaConfig.host = '127.0.0.1'
+        $ollamaConfig.port = 11434
+        $ollamaConfig.apiKey = ''
+        $ollamaConfig.modelId = ''
+        $ollamaConfig.autoStart = $false
+    }
     if (!$old) {
         $config.engine.contextSize = 8192
         $config.limits.defaultTokenBudget = 6000
@@ -257,6 +269,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $stage 'config\config.json'), ($config | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding($false)))
     $backup = $null
     if ($old) {
+        Assert-LokalAIClosed $app
         $backup = Join-Path $root ('backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N'))
         Move-Item $app $backup
     }
@@ -270,6 +283,14 @@ try {
         throw
     }
 
+    if (!$SkipDocumentDependencies -and ($LibreOffice -or $Tesseract -or $PythonPdf)) {
+        try {
+            & (Join-Path $app 'launcher\Install-Documents.ps1') -LibreOffice:$LibreOffice -Tesseract:$Tesseract -PythonPdf:$PythonPdf
+        } catch {
+            Write-Warning ('Optional components are incomplete. LokalAI is installed. ' + $_.Exception.Message) -WarningAction Continue
+        }
+    }
+
     $shell = New-Object -ComObject WScript.Shell
     $desktop = [Environment]::GetFolderPath('DesktopDirectory')
     $shortcut = $shell.CreateShortcut((Join-Path $desktop 'LokalAI.lnk'))
@@ -277,10 +298,11 @@ try {
     $shortcut.WorkingDirectory = $app
     $shortcut.IconLocation = (Join-Path $app 'node_modules\electron\dist\electron.exe') + ',0'
     $shortcut.Save()
+    Remove-Item -LiteralPath $resumeFile -ErrorAction SilentlyContinue
     Write-Host "LokalAI installed at $app"
     if ($backup) { Write-Host "Previous application and data backup: $backup" }
     if (!$Model) { Write-Host 'No model selected. Pull one in Docker and select it in LokalAI Settings.' }
     if (!$NoLaunch) { Start-Process -FilePath $shortcut.TargetPath -WorkingDirectory $app }
 } finally {
-    if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+    Remove-SetupDirectory $stage
 }

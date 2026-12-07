@@ -1,23 +1,33 @@
 'use strict';
 // Electron main process: окно, трей, IPC к модулям core/.
 // Smoke-тест: electron . --smoke-test  (сам завершается, печатает SMOKE OK / SMOKE FAIL)
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, dialog, shell, nativeTheme, globalShortcut } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
 const config = require('../core/config');
-const { settings: orchestrationSettings, shouldPlan, validId } = require('../core/orchestrator');
-const { createProjectOrchestration, projectRoot } = require('./project-orchestration');
+const { migrate, windowSettings, windowDefaults, catalog } = require('../core/settings-center');
+const voiceService = require('./voice');
+const intent = require('../core/intent');
+const { settings: orchestrationSettings, projectBudget, chatIntent, shouldPlan } = require('../core/orchestrator');
+const { createProjectOrchestration, sandboxRoot, access: projectAccess, checkReadiness, androidBuildRequested, discover: discoverAndroid } = require('./project-orchestration');
 const engine = require('../core/engine');
+const engineProfiles = require('../core/engine-profiles');
+const engineCredentials = require('../core/engine-credentials');
+const engineHttp = require('../core/engine-http');
+let enginePhase = null;
 const sup = require('../core/supervisor');
 const llm = require('../core/llm');
+const ollama = require('../core/ollama');
 const generation = require('../core/generation');
 const { retrySampling, badToolBatch } = require('../core/generation-loop');
 const modelNetwork = require('../core/model-network');
+const { textError, ipcError, providerContext } = require('../core/input-budget');
 const { createDelegation, route } = require('../core/provider-delegation');
 const remoteControl = require('../core/remote-control');
 const { createRegistry } = require('../core/tools/registry');
 const monitor = require('../core/monitor');
+const { progressSnapshot } = require('../core/task-progress');
 const db = require('../core/db');
 const compress = require('../core/compress');
 const loopguard = require('../core/loop-guard');
@@ -26,7 +36,14 @@ const { inputFormats, maxInput } = require('../core/tools/documents');
 const { randomUUID } = require('node:crypto');
 const agentMod = require('../core/agent');
 const { createWorkspacePermissions } = require('../core/workspace-permissions');
-const projectPermissions = createWorkspacePermissions(path.join(config.ROOT, 'data', 'workspace-permissions.json'));
+const diagnosticLog = require('./diagnostic-log');
+const { report: diagnosticReport } = require('../core/orchestrator-diagnostics');
+let projectPermissions;
+try { projectPermissions = createWorkspacePermissions(path.join(config.ROOT, 'data', 'workspace-permissions.json')); }
+catch (error) {
+  diagnosticLog.write('ERROR', diagnosticReport(error, 'workspace'));
+  projectPermissions = new Proxy({}, { get: () => () => { throw Object.assign(error, { phase: 'workspace' }); } });
+}
 const errorlog = require('../core/error-log');
 const telegramGate = require('../telegram/gate');
 const telegramSettings = require('../telegram/settings');
@@ -34,9 +51,12 @@ const { safeTools } = require('../telegram/security');
 const { createWorkspace, createHostSampler, createContextProbe, attachmentPreviews, inspect, redactValue, safeHistory } = require('./workspace');
 
 function publish(channel, payload) {
-  if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
+  try { win.webContents.send(channel, payload); }
+  catch { diagnosticLog.write('WARN', { component: 'IPC', phase: 'event', reason: channel }); }
 }
 let currentSlotContext = null;
+let nativeReasoningBudget = false;
 const workspace = createWorkspace({
   emit: publish, getRegistry: () => toolRegistry, getWindow: () => win,
   getContext: () => currentSlotContext, dialog, shell, redactSecrets: (text) => delegation?.redact(text) ?? text,
@@ -85,13 +105,12 @@ function delegationHistory(convId) {
 
 
 async function confirmProvider({ provider, model, text, signal }) {
-  if (!win || win.isDestroyed() || !win.isVisible() || signal?.aborted) return false;
-  const result = await dialog.showMessageBox(win, {
+  const result = await workspace.confirm({
     type: 'warning', title: 'Передача данных внешней модели',
     message: 'Отправить этот текст провайдеру ' + provider + ' (' + model + ')?',
-    detail: text,
-    buttons: ['Отклонить', 'Отправить один раз'], defaultId: 0, cancelId: 0, noLink: true, signal,
-  });
+    detail: text.length > 12000 ? 'Объём отправляемого текста: ' + text.length + ' символов. Ниже начало текста.\n\n' + text.slice(0, 12000) : text,
+    buttons: ['Отклонить', 'Отправить один раз'], defaultId: 0, cancelId: 0, noLink: true,
+  }, signal);
   return result.response === 1 && !signal?.aborted;
 }
 
@@ -190,6 +209,57 @@ let projectOrchestration;
 let runningProject;
 let lastChatResult = null; // Phase 4: результат последнего chat:send (для --agent-verify)
 let quitting = false;
+let modelDownload;
+let ollamaUpdating = false;
+let engineSwitching = false;
+let updateRestarting = false;
+let updates;
+
+const updateChannels = ['stable', 'rc', 'nightly'];
+const updateModes = ['notify', 'download', 'auto'];
+function updatePreferences() {
+  const saved = config.getConfig().updates || {};
+  return { channel: updateChannels.includes(saved.channel) ? saved.channel : 'stable',
+    mode: updateModes.includes(saved.mode) ? saved.mode : 'notify' };
+}
+
+async function checkPreferredUpdates() {
+  const { channel, mode } = updatePreferences();
+  const result = await updates.check(channel);
+  if (!result.supported || !result.candidate || updatePreferences().channel !== channel || updatePreferences().mode !== mode) return result;
+  if (result.state === 'available' && mode === 'download') return updates.start(false, false, true);
+  if (['available', 'downloaded'].includes(result.state) && mode === 'auto') void updates.start(false, true);
+  return result;
+}
+
+async function applyUpdateWhenIdle(start, defer, migration = false) {
+  const gateFile = path.join(config.ROOT, 'data', 'telegram-turn-lock.sqlite');
+  const idle = () => !currentAbort && !runningProject && !modelDownload && !ollamaUpdating && !engineSwitching && !providerTest &&
+    !delegation?.list().some(({ status }) => status === 'queued' || status === 'running') &&
+    !(store && store.listConversations().some(({ id }) => store.getOrchestration(id)?.backgroundActive));
+  const deadline = Date.now() + 24 * 60 * 60 * 1000;
+  while (!quitting) {
+    if (idle()) {
+      try {
+        const started = await telegramGate.gate(async () => {
+          if (!idle()) return false;
+          updateRestarting = true;
+          try { if (migration) await closeTools(); await start(gateFile); }
+          catch (error) { updateRestarting = false; if (migration) await initTools(); throw error; }
+          quit();
+          return true;
+        }, { file: gateFile, wait: 0 });
+        if (started) return;
+      } catch (error) {
+        if (!/database is (?:locked|busy)/i.test(error.message)) throw error;
+      }
+    }
+    if (!defer || Date.now() >= deadline) throw new Error('Сначала завершите активные задачи или разрешите отложенное обновление');
+    await require('node:timers/promises').setTimeout(3000, undefined, { ref: false });
+  }
+  throw new Error('Приложение завершает работу');
+}
+
 let store = null; // SQLite-хранилище (core/db.js)
 let activeProjectTurn = null;
 let currentConvId = null; // текущий диалог
@@ -219,7 +289,7 @@ function makeSummarizer(signal, activity, provider, settings) {
     if (settings && compress.estimateTokens([{ content: prompt }]) + maxTokens > settings.budget) {
       throw new Error('Вход сводки не помещается в рабочий бюджет');
     }
-    const opts = { maxTokens, temperature: 0, signal, provider, cachePrompt: settings?.cache, detectRepetition: settings?.repeatedText };
+    const opts = { maxTokens, contextBudget: settings?.budget, temperature: 0, signal, provider, cachePrompt: settings?.cache, detectRepetition: settings?.repeatedText };
     const r = activity ? await activity.modelCall(invoke, opts, { summary: true }) : await invoke(opts);
     return (r && r.content) || '';
   };
@@ -273,28 +343,39 @@ function stepSummary(s) {
 
 // Причины остановки, при которых задачу можно продолжить.
 function isResumableReason(reason) {
-  return reason === 'max-steps' || reason === 'output-limit' || reason === 'workspace-permission' || reason === 'generation-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
+  return reason === 'max-steps' || reason === 'output-limit' || reason === 'workspace-permission' || reason === 'approval-required' || reason === 'generation-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
 }
 
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
 // задачи + стриминг финального ответа. Возвращает объект результата
 // (та же форма, что и chat:send для агентного пути).
-async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null, controller = new AbortController(), activity = workspace.turn(convId), profile, delegationCount = 0, modelLabel = provider?.model || config.getConfig().engine.modelId }) {
+async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null, controller = new AbortController(), activity = workspace.turn(convId), profile, delegationCount = 0, projectFallback, modelLabel = provider?.model || config.getConfig().engine.modelId }) {
   currentAbort = controller;
   const t0 = Date.now();
   try {
     const cfg = config.getConfig();
     let compression = { did: false, before: 0, after: 0 };
-    const gen = generation.resolve(cfg, profile, provider ? null : currentSlotContext, remoteSafe);
+    const gen = generation.resolve(cfg, profile, provider ? providerContext(provider) : currentSlotContext, remoteSafe);
+    if (projectFallback && !projectFallback.id) gen.checkpoints = false;
     activity.setLimit(gen.steps);
-    const scope = remoteSafe ? null : projectPermissions.scope(projectPermissions.chat(convId).active);
-    const canShare = !remoteSafe && projectPermissions.canShare(convId);
-    const localRegistry = scope ? toolsIndex.buildTools(cfg, { scope }) : toolRegistry;
+    const scope = remoteSafe ? null : projectFallback || projectPermissions.scope(projectPermissions.chat(convId).active);
+    const canShare = !projectFallback && !remoteSafe && projectPermissions.canShare(convId);
+    let localRegistry = scope ? toolsIndex.buildTools(cfg, { scope }) : toolRegistry;
+    if (scope?.permissions?.().includes('share') && !provider && !projectFallback) {
+      localRegistry.addMany(toolRegistry.list().filter(({ name }) => name.startsWith('browser.')));
+    }
+    if (provider) {
+      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => !/^browser\.(?:upload_|handle_file_chooser$|telegram_)/.test(name)));
+    }
+    if (projectFallback && !projectFallback.id) {
+      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => ['fs.read', 'fs.write', 'fs.edit', 'fs.list', 'system.which', 'system.version', 'system.environment'].includes(name)));
+    }
     const delegated = canShare && !provider ? delegationTools(convId, controller.signal, delegationCount) : { tools: [], count: () => 0 };
     const legacySettings = delegated.sendWorker && modelSettings.autoDelegate ? modelSettings :
       { ...modelSettings, workers: modelSettings.workers.filter((worker) => !worker.provider) };
     const delegate = !canShare ? null : modelNetwork.delegationTool(legacySettings, controller.signal, delegated.sendWorker);
     const extra = [delegate, ...delegated.tools].filter(Boolean);
+    if (provider) localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => !name.startsWith('android.')));
     const registry = remoteSafe ? safeTools() : extra.length
       ? createRegistry().addMany([...localRegistry.list(), ...extra]) : localRegistry;
     const intermediateReplies = [];
@@ -319,11 +400,12 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
           if (provider && !projectPermissions.canShare(convId)) throw new Error('Передача данных проекта запрещена');
           const reply = await llm.chatStream(messages, {
             ...options,
-            provider,
+            reasoningBudgetTokens: !provider && nativeReasoningBudget ? (options.thinking === 'off' ? 0 : 1024) : undefined,
+            provider, contextBudget: gen.budget,
             onDelta: (delta, full) => collect('content', delta, full),
             onReasoningDelta: (delta, full) => collect('reasoning', delta, full),
           });
-          if (!reply.aborted && (reply.finishReason === 'repetition' || badToolBatch(reply))) {
+          if (!reply.aborted && (['repetition', 'reasoning-limit'].includes(reply.finishReason) || badToolBatch(reply))) {
             draft = {};
             finalReply = {};
             publish('workspace:draft', { convId, discard: true });
@@ -332,9 +414,11 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
           flush();
           finalReply = { content: reply.content, reasoning: reply.reasoning };
           if (!reply.aborted && reply.toolCalls?.length) {
-            if (finalReply.content || finalReply.reasoning) intermediateReplies.push(finalReply);
+            if (finalReply.content || finalReply.reasoning) {
+              intermediateReplies.push(finalReply);
+              publish('workspace:draft', { convId, model: modelLabel, stepComplete: true, ...finalReply });
+            }
             finalReply = {};
-            publish('workspace:draft', { convId, stepComplete: true });
           }
           return reply;
         } catch (error) {
@@ -351,20 +435,22 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       llm: { chatComplete: callAgentModel },
       tools: activity.tools(registry, controller.signal, scope, projectPermissions.hasProjects()),
       system: scope ? agentMod.AGENT_SYSTEM_PROMPT + '\nРабочая директория: ' + JSON.stringify(scope.root) +
-        '\nРазрешения проекта: ' + scope.permissions().join(', ') +
+        '\nРазрешения проекта: ' + (scope.permissions?.().join(', ') || 'локальные файловые инструменты с подтверждением записи') +
         '. Используй относительные пути. При ACCESS_DENIED сообщи о блокировке, без повторных попыток или обхода.' : undefined,
       takeUpdates: delegated.takeUpdates,
       ackUpdates: delegated.ackUpdates,
       onUpdateIteration: () => {
-        if (finalReply.content || finalReply.reasoning) intermediateReplies.push(finalReply);
+        if (finalReply.content || finalReply.reasoning) {
+          intermediateReplies.push(finalReply);
+          publish('workspace:draft', { convId, stepComplete: true, model: modelLabel, ...finalReply });
+        }
         finalReply = {};
-        publish('workspace:draft', { convId, stepComplete: true, model: modelLabel });
       },
       autoRaiseBrowserLimit: false,
       redactErrors: remoteSafe,
       safety: cfg.safety || {},
       limits: { ...cfg.limits, maxAgentSteps: gen.steps, maxToolResultChars: gen.toolChars },
-      generation: gen,
+      generation: gen, checkBudgetInTransport: true,
       signal: controller.signal,
       // Автоматическое сжатие контекста внутри цикла (ARCHITECTURE.md §4).
       compression: gen.compress ? {
@@ -395,6 +481,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       },
     });
     const r = await ag.run({ prompt, history: history || [] });
+    if (r.reason !== 'done') diagnosticLog.write('INFO', { component: 'Agent', phase: 'generation', convId, reason: r.reason });
     // On a tool-step limit the agent may return the last intermediate text as a fallback.
     const { content: finalContent = '', reasoning: finalReasoning = null } = finalReply;
     // Сжатие ВНУТРИ цикла — в общий статус хода.
@@ -403,7 +490,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       compression.before = Math.max(compression.before || 0, r.compression.before);
       compression.after = r.compression.after;
     }
-    const resumable = gen.checkpoints && (isResumableReason(r.reason) || (r.reason === 'llm-error' && !!loadAgentResume(convId, remoteSafe)));
+    const resumable = r.reason === 'approval-required' || gen.checkpoints && (isResumableReason(r.reason) || (r.reason === 'llm-error' && !!loadAgentResume(convId, remoteSafe)));
     if (resumable && Array.isArray(r.history) && r.history.length) {
       saveAgentResume(convId, { prompt, remoteSafe, profile, history: r.history, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
     } else if (r.reason === 'done') {
@@ -472,6 +559,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     } else {
       let stopText;
       if (r.reason === 'generation-loop') stopText = 'зацикливание генерации';
+      else if (r.reason === 'approval-required') stopText = r.error;
       else if (r.reason === 'workspace-permission') stopText = r.error || 'доступ к рабочей директории отклонён';
       else if (r.reason === 'output-limit') stopText = 'достигнут лимит выходных токенов';
       else if (r.reason === 'max-steps') stopText = 'лимит шагов (' + (r.limit || '?') + ')';
@@ -491,20 +579,21 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         limit: r.limit,
       };
     }
+    if (r.workspaceCode) {
+      const diagnostic = diagnose(Object.assign(new Error(r.error), { code: r.workspaceCode, stopReason: r.reason }),
+        'workspace', { convId });
+      Object.assign(result, { error: diagnostic.message, diagnostic });
+    }
     lastChatResult = result; // --agent-verify читает результат на main-стороне
     return { ...result, reasoning: finalReasoning, workspace: work, model: modelLabel, retries: r.retries,
       loopStops: r.loopStops, loopChannel: r.loopChannel,
-      stopReason: r.reason === 'generation-loop' ? 'repetition' : r.reason === 'workspace-permission' ? 'workspace-permission' : null,
+      stopReason: r.reason === 'generation-loop' ? 'repetition' : ['workspace-permission', 'approval-required'].includes(r.reason) ? r.reason : null,
       offerDelegation: !remoteSafe && r.reason === 'generation-loop' && r.loopStops > 1 };
 
   } catch (e) {
     if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
-    try {
-      errorlog.logError('chat-turn', e, { convId });
-    } catch (e2) {
-      /* журнал не должен ломать ход */
-    }
-    return { ok: false, error: String(e && e.message ? e.message : e), convId };
+    const diagnostic = diagnose(e, e.phase || 'submission', { convId });
+    return { ok: false, error: diagnostic.message, diagnostic, convId };
   } finally {
     if (currentAbort === controller) currentAbort = null;
   }
@@ -595,11 +684,30 @@ function emergencyStop() {
 
 // ---------- IPC ----------
 function registerIpc() {
+  const handle = (name, callback) => ipcMain.handle(name, async (evt, ...args) => {
+    try {
+      if (updateRestarting && name !== 'updates:state') return { ok: false, error: 'Приложение перезапускается для обновления' };
+      diagnosticLog.write('DEBUG', { component: 'IPC', phase: name });
+      const result = await callback(evt, ...args);
+      if (name === 'workspace:logs') {
+        return [...diagnosticLog.recent().reverse().map((entry) => ({
+          at: entry.time, source: [entry.level, entry.component, entry.phase, entry.message].join(' · '),
+        })), ...result];
+      }
+      // A fulfilled application response may report a refusal or a resumable stop.
+      return result;
+    } catch (error) {
+      const diagnostic = diagnose(error, error?.phase || (name.startsWith('project:') ? 'recovery' : 'ipc'));
+      return { ok: false, error: diagnostic.message, diagnostic };
+    }
+  });
   const projectState = () => ({ ok: true, projects: projectPermissions.list().map((project) => ({
     ...project, activeTask: projectPermissions.chat(activeProjectTurn).active === project.id ? activeProjectTurn : null,
   })),
-    active: projectPermissions.chat(currentConvId).active, remote: remoteConversation(currentConvId) });
-  ipcMain.handle('project:permissions', async (evt, input = {}) => {
+    active: projectPermissions.chat(currentConvId).active,
+    sandbox: (() => { try { return { root: sandboxRoot() }; } catch (error) { return { code: error.code }; } })(),
+    remote: remoteConversation(currentConvId) });
+  handle('project:permissions', async (evt, input = {}) => {
     if (!fromMainFrame(evt)) return { ok: false };
     const convId = currentConvId;
     try {
@@ -608,7 +716,7 @@ function registerIpc() {
         if (picked.canceled) return projectState();
         input = { ...input, action: 'add', root: picked.filePaths[0] };
       }
-      if (input.activate && (convId !== currentConvId || remoteConversation(convId) || !convId || currentAbort)) {
+      if (input.action === 'add' && input.activate && (convId !== currentConvId || remoteConversation(convId) || !convId || currentAbort)) {
         throw new Error('Выбор проекта доступен в локальном чате без активной задачи');
       }
       if (input.action === 'add') {
@@ -619,8 +727,34 @@ function registerIpc() {
         if (!convId || remoteConversation(convId) || currentAbort) throw new Error('Выбор проекта доступен в локальном чате без активной задачи');
         projectPermissions.bind(convId, input.id);
       }
+      if (input.action === 'android-policy') {
+        projectPermissions.setAndroidPolicy(input.id, input.policy, input.section);
+        if (projectPermissions.chat(activeProjectTurn ?? runningProject?.convId).active === input.id) currentAbort?.abort();
+      }
+      if (input.action === 'diagnostics-policy') {
+        projectPermissions.setDiagnostics(input.id, input.enabled);
+        if (!input.enabled && projectPermissions.chat(activeProjectTurn ?? runningProject?.convId).active === input.id) {
+          currentAbort?.abort();
+        }
+      }
+      if (input.action === 'terminal-policy') {
+        projectPermissions.setTerminalPolicy(input.id, input.policy);
+      }
+      if (input.action === 'approve-command') {
+        const scope = projectPermissions.scope(input.id);
+        const tool = scope && toolsIndex.buildTools(config.getConfig(), { scope }).get('terminal.run');
+        const approved = tool?.safeCommand({ cmd: input.cmd, cwd: input.cwd });
+        if (!approved) return { ...projectState(), ok: false, error: 'Команда или её аргументы не входят в проверенный набор' };
+        scope.rememberCommand(approved.key, 'always');
+      }
+      if (input.action === 'trust-commands') {
+        if (input.enabled !== true && projectPermissions.chat(activeProjectTurn ?? runningProject?.convId).active === input.id) {
+          currentAbort?.abort();
+        }
+        projectPermissions.trustCommands(input.id, input.enabled === true);
+      }
       if (input.action === 'save' || input.action === 'remove') {
-        if (projectPermissions.chat(activeProjectTurn).used.includes(input.id)) currentAbort?.abort();
+        if (projectPermissions.chat(activeProjectTurn ?? runningProject?.convId).used.includes(input.id)) currentAbort?.abort();
         if (input.action === 'save') projectPermissions.set(input.id, input.permissions);
         else projectPermissions.remove(input.id);
         for (const chatId of projectPermissions.chatsFor(input.id)) {
@@ -637,12 +771,13 @@ function registerIpc() {
       }
       return projectState();
     } catch (error) {
-      return { ...projectState(), ok: false, error: error.message };
+      const diagnostic = diagnose(error, 'workspace', { convId: input.action === 'bind' || input.activate ? convId : null });
+      return { ...projectState(), ok: false, code: diagnostic.code, error: diagnostic.message, diagnostic };
     }
   });
 
   require('../telegram/ipc').register(ipcMain);
-  workspace.register(ipcMain);
+  workspace.register({ handle });
   const fromMainFrame = (evt) => win && evt.sender === win.webContents && evt.senderFrame === win.webContents.mainFrame;
   function generationState() {
     const cfg = config.getConfig();
@@ -651,8 +786,106 @@ function registerIpc() {
       actual: currentSlotContext, configured: cfg.engine.contextSize, backend: cfg.engine.backend || 'llama.cpp',
       effective: generation.resolve(cfg, settings.profile, currentSlotContext) };
   }
-  ipcMain.handle('generation:get', (evt) => fromMainFrame(evt) ? generationState() : { ok: false });
-  ipcMain.handle('generation:save', (evt, input) => {
+  handle('settings:catalog', (evt) => fromMainFrame(evt) ? catalog() : []);
+  handle('settings:window', (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const cfg = config.getConfig();
+    if (input) {
+      const previous = cfg.window;
+      cfg.window = windowSettings(input.reset === true ? windowDefaults : input);
+      try { config.saveConfig(); } catch (error) { cfg.window = previous; throw error; }
+      applyWindowSettings(cfg.window);
+    }
+    return { ok: true, settings: windowSettings(cfg.window), loginSupported: process.platform === 'win32' };
+  });
+  voiceService.register(handle, fromMainFrame, () => win, publish);
+  handle('intent:settings', (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const cfg = config.getConfig();
+    const workspaceId = projectPermissions.chat(currentConvId).active;
+    const previous = cfg.intent;
+    const settings = { mode: previous?.mode || 'direct', projects: { ...previous?.projects } };
+    if (input?.global !== undefined) settings.mode = intent.mode(input.global);
+    if (input?.project !== undefined && workspaceId) {
+      if (input.project === '') delete settings.projects[workspaceId];
+      else settings.projects[workspaceId] = intent.mode(input.project);
+    }
+    if (input) {
+      cfg.intent = settings;
+      try { config.saveConfig(); } catch (error) { cfg.intent = previous; throw error; }
+    }
+    return { ok: true, global: settings.mode, project: settings.projects[workspaceId] || '', workspaceId,
+      effective: settings.projects[workspaceId] || settings.mode };
+  });
+  handle('intent:compile', async (evt, input = {}) => {
+    const convId = currentConvId;
+    if (!fromMainFrame(evt) || !convId || !store || useRemoteChat(false) || remoteConversation(convId)) return { ok: false };
+    const workspaceId = projectPermissions.chat(convId).active;
+    const cfg = config.getConfig();
+    const mode = cfg.intent?.projects?.[workspaceId] || cfg.intent?.mode || 'direct';
+    const saved = store.getIntent(convId);
+    if (input.action === 'restore') return { ok: true, mode, draft: saved?.workspaceId === workspaceId ? saved : null };
+    if (input.action === 'readiness' && saved?.workspaceId === workspaceId && saved?.spec) {
+      if (currentAbort || runningProject) return { ok: false, error: 'Дождитесь окончания активной задачи' };
+      const scope = projectPermissions.scope(workspaceId);
+      saved.blocker = await checkReadiness(scope, readProjectSettings().testCommand, { android: true, skipPendingFiles: true });
+      store.saveIntent(convId, saved);
+      return { ok: true, mode, draft: saved };
+    }
+    if (input.action === 'clear') { store.clearIntent(convId); return { ok: true, mode }; }
+    if (mode === 'direct') return { ok: true, mode };
+    if (currentAbort || runningProject || engineSwitching || ollamaUpdating) return { ok: false, error: 'Дождитесь окончания активной задачи' };
+    const command = input.command;
+    const invalid = textError(command) || ipcError(input);
+    if (invalid) return { ok: false, error: invalid };
+
+    if (['conversation', 'question', 'resume'].includes(chatIntent(command))) return { ok: true, mode, passthrough: true };
+    const previous = saved?.workspaceId === workspaceId && input.action === 'reply' ? saved : null;
+    const original = previous?.spec.original || command;
+    const answers = [...(previous?.answers || []), ...(previous ? [{ question: previous.spec.question, answer: command }] : [])];
+    const policy = readProjectSettings();
+    const project = workspaceId ? projectPermissions.get(workspaceId) : null;
+    const run = projectOrchestration.get(convId);
+    const context = {
+      project: project?.root || null,
+      history: store.recentIntentMessages(convId).map((item) => ({ ...item, content: delegation?.redact(item.content) ?? item.content })),
+      constraints: policy.constraints,
+      permissions: project?.permissions || {},
+      model: cfg.engine.modelId,
+      budgets: { context: policy.context, steps: policy.steps, tokens: policy.tokenBudget },
+      tools: toolRegistry?.openai().map((entry) => entry.function.name).slice(0, 100) || [],
+      toolRule: 'Доступ к каждому инструменту определяется действующей политикой проекта и подтверждениями при выполнении.',
+      lastPlan: run && { status: run.status, stages: run.tasks.slice(-8).map(({ title, status }) => ({ title, status })),
+        error: run.errors?.at(-1)?.error },
+    };
+    const controller = new AbortController();
+    currentAbort = controller;
+    try {
+      const result = await telegramGate.gate(() => llm.chatStream(intent.prompt(original, context, answers, mode), {
+        signal: controller.signal, provider: null, contextBudget: generation.resolve(cfg, input.profile, currentSlotContext).budget, maxTokens: 1800, thinking: 'off', temperature: 0.15, timeoutMs: 90000,
+      }), { signal: controller.signal });
+      controller.signal.throwIfAborted();
+      if (result.finishReason === 'length') throw new Error('Техническое задание обрезано моделью');
+      const spec = intent.readSpec(result.content, original, context);
+      if (spec.question && answers.some(({ question }) => question.toLocaleLowerCase('ru').trim() === spec.question.toLocaleLowerCase('ru').trim())) {
+        throw new Error('Вопрос уже был задан');
+      }
+      const scope = projectPermissions.scope(workspaceId);
+      const mandatoryAndroid = ['auto', 'project', 'autonomous'].includes(policy.mode) &&
+        androidBuildRequested(scope, original + ' ' + spec.goal);
+      const blocker = mandatoryAndroid ? await checkReadiness(scope, policy.testCommand, {
+        android: true, signal: controller.signal, skipPendingFiles: true,
+      }) : null;
+      const draft = { workspaceId, answers, spec, blocker };
+      store.saveIntent(convId, draft);
+      return { ok: true, mode, draft };
+    } catch (error) {
+      if (!controller.signal.aborted && [engineHttp.code, 'INPUT_BUDGET'].includes(error.code)) return { ok: false, code: error.code, error: error.message };
+      return { ok: false, error: controller.signal.aborted ? 'Интерпретация отменена' : 'Модель не сформировала корректное техническое задание' };
+    } finally { if (currentAbort === controller) currentAbort = null; }
+  });
+  handle('generation:get', (evt) => fromMainFrame(evt) ? generationState() : { ok: false });
+  handle('generation:save', (evt, input) => {
     if (!fromMainFrame(evt) || !Object.hasOwn(generation.presets, input?.profile)) return { ok: false };
     const cfg = config.getConfig();
     const previous = cfg.generation;
@@ -671,7 +904,7 @@ function registerIpc() {
       return { ok: false, error: error.message };
     }
   });
-  ipcMain.handle('generation:profile', (evt, profile) => {
+  handle('generation:profile', (evt, profile) => {
     if (!fromMainFrame(evt) || !Object.hasOwn(generation.presets, profile)) return { ok: false };
     const cfg = config.getConfig();
     const previous = cfg.generation;
@@ -685,8 +918,8 @@ function registerIpc() {
     }
   });
   const remoteState = () => ({ ok: true, settings: remoteSettings, status: remoteHostStatus });
-  ipcMain.handle('remote:settings', (evt) => fromMainFrame(evt) ? remoteState() : { ok: false });
-  ipcMain.handle('remote:save', async (evt, input) => {
+  handle('remote:settings', (evt) => fromMainFrame(evt) ? remoteState() : { ok: false });
+  handle('remote:save', async (evt, input) => {
     if (!fromMainFrame(evt)) return { ok: false };
     if (currentAbort || remoteChanging) return { ok: false, error: 'Дождитесь завершения текущего действия' };
     let saved;
@@ -713,7 +946,7 @@ function registerIpc() {
       remoteChanging = false;
     }
   });
-  ipcMain.handle('remote:check', async (evt) => {
+  handle('remote:check', async (evt) => {
     if (!fromMainFrame(evt) || remoteSettings.mode !== 'client') return { ok: false, error: 'Сначала сохраните режим клиента' };
     try {
       const ready = await remoteControl.check(remoteSettings);
@@ -722,7 +955,12 @@ function registerIpc() {
       return { ok: false, error: 'Не удалось подключиться к хосту. ' + error.message };
     }
   });
-  ipcMain.handle('documents:attach', async (evt, payload) => {
+  handle('documents:setup', async (evt) => {
+    if (!fromMainFrame(evt) || process.platform !== 'win32') return { ok: false };
+    const error = await shell.openPath(path.join(config.ROOT, 'launcher', 'Install-Documents.cmd'));
+    return error ? { ok: false, error } : { ok: true };
+  });
+  handle('documents:attach', async (evt, payload) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame ||
         currentAbort || remoteSettings.mode === 'client' || remoteConversation(currentConvId)) return { ok: false, error: 'Вложения недоступны в текущем диалоге' };
     const { name, bytes } = payload || {};
@@ -733,7 +971,7 @@ function registerIpc() {
     if (!inputFormats.has(format)) return { ok: false, error: 'Формат не поддерживается' };
     const cfg = config.getConfig();
     const scope = projectPermissions.scope(projectPermissions.chat(currentConvId).active);
-    const base = scope?.root || config.resolvePath(cfg.safety?.sandboxRoot || cfg.paths?.projectsDir || 'data/projects');
+    const base = scope?.root || config.sandboxPath(cfg);
     const filename = 'document-' + randomUUID() + '.' + format;
     try {
       if (!scope) await fs.promises.mkdir(base, { recursive: true });
@@ -744,11 +982,11 @@ function registerIpc() {
       return { ok: false, error: error.code === 'ACCESS_DENIED' ? error.message : 'Не удалось сохранить копию документа' };
     }
   });
-  ipcMain.handle('browser:settings', (evt) => {
+  handle('browser:settings', (evt) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
     return { ok: true, settings: browserSettings };
   });
-  ipcMain.handle('browser:save', async (evt, input) => {
+  handle('browser:save', async (evt, input) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
     if (currentAbort || browserChanging) return { ok: false, error: 'Дождитесь завершения текущего действия' };
     if (!validateBrowserSettings(input)) return { ok: false, error: 'Проверьте режим браузера и порт от 1024 до 65535' };
@@ -768,14 +1006,14 @@ function registerIpc() {
       browserChanging = false;
     }
   });
-  ipcMain.handle('models:settings', (evt) => {
+  handle('models:settings', (evt) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
     return { ok: true, settings: modelSettings, status: modelWorkerStatus, ...providerState() };
   });
-  ipcMain.handle('models:state', (evt) => fromMainFrame(evt) ? providerState() : {});
-  ipcMain.handle('models:cancel', (evt, id) => ({ ok: !!(fromMainFrame(evt) && typeof id === 'string' && delegation?.cancel(id)) }));
-  ipcMain.handle('models:abort-test', (evt) => { if (fromMainFrame(evt)) providerTest?.abort(); });
-  ipcMain.handle('models:test', async (evt, input) => {
+  handle('models:state', (evt) => fromMainFrame(evt) ? providerState() : {});
+  handle('models:cancel', (evt, id) => ({ ok: !!(fromMainFrame(evt) && typeof id === 'string' && delegation?.cancel(id)) }));
+  handle('models:abort-test', (evt) => { if (fromMainFrame(evt)) providerTest?.abort(); });
+  handle('models:test', async (evt, input) => {
     if (!fromMainFrame(evt) || !delegation || providerTest || currentAbort) {
       return { ok: false, error: 'Проверка сейчас недоступна' };
     }
@@ -793,7 +1031,7 @@ function registerIpc() {
       providerTest = null;
     }
   });
-  ipcMain.handle('models:save', (evt, input) => {
+  handle('models:save', (evt, input) => {
     if (!win || evt.sender !== win.webContents || evt.senderFrame !== win.webContents.mainFrame) return { ok: false };
     if (currentAbort || providerTest) return { ok: false, error: 'Дождитесь завершения текущего запроса' };
     let saved;
@@ -823,7 +1061,7 @@ function registerIpc() {
       return { ok: false, error: 'Не удалось сохранить настройки' };
     }
   });
-  ipcMain.handle('app:ready', async () => {
+  handle('app:ready', async () => {
     const cfg = config.getConfig();
     let history = [];
     try {
@@ -833,7 +1071,8 @@ function registerIpc() {
     }
     return {
       name: cfg.app.name,
-      version: cfg.app.version,
+      version: app.getVersion(),
+      canInstallDocuments: process.platform === 'win32' && fs.existsSync(path.join(config.ROOT, 'installer', 'Runtime.ps1')),
       modelId: cfg.engine.modelId,
       contextSize: cfg.engine.contextSize,
       convId: currentConvId,
@@ -843,14 +1082,32 @@ function registerIpc() {
       remoteChatUrl: remoteSettings.mode === 'client' ? remoteSettings.url : '',
       history,
       delegationEvents: delegationHistory(currentConvId),
+      diagnostics: savedDiagnostics(currentConvId),
     };
   });
 
-  ipcMain.handle('engine:status', async () => {
+  handle('updates:state', (evt) => fromMainFrame(evt) ? updates.snapshot() : { ok: false });
+  handle('updates:preferences', (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const cfg = config.getConfig();
+    if (input) {
+      if (!updateChannels.includes(input.channel) || !updateModes.includes(input.mode)) return { ok: false };
+      if (['checking', 'downloading', 'preparing', 'waiting', 'installing'].includes(updates.snapshot().state)) return { ok: false, error: 'Дождитесь окончания операции обновления' };
+      const previous = cfg.updates;
+      cfg.updates = { channel: input.channel, mode: input.mode };
+      try { config.saveConfig(); } catch (error) { cfg.updates = previous; throw error; }
+    }
+    return { ok: true, ...updatePreferences() };
+  });
+  handle('updates:check', (evt) => fromMainFrame(evt) ? checkPreferredUpdates() : { ok: false });
+  handle('updates:migrate', (evt) => fromMainFrame(evt) ? updates.migrateInstall() : { ok: false });
+  handle('updates:apply', (evt, input) => fromMainFrame(evt) ? updates.start(input?.rollback === true, input?.defer === true) : { ok: false });
+
+  handle('engine:status', async () => {
     const es = await engine.status();
     const ss = sup.readState();
     return {
-      engine: es,
+      engine: { ...es, phase: enginePhase, busy: Boolean(currentAbort) },
       desired: ss.desired || 'off',
       managed: !!ss.managed,
       restarts: ss.restarts || 0,
@@ -859,17 +1116,29 @@ function registerIpc() {
     };
   });
 
-  let modelDownload;
-  ipcMain.handle('engine:pull', async (evt, link) => {
+  handle('engine:pull', async (evt, link) => {
     if (!fromMainFrame(evt)) return { ok: false };
     const settings = config.getConfig().engine;
-    if (settings.backend !== 'ollama' || modelDownload) return { ok: false, error: 'Загрузка модели уже идёт или Ollama недоступна' };
+    if (settings.backend !== 'ollama' || modelDownload || currentAbort || ollamaUpdating) return { ok: false, error: 'Загрузка модели уже идёт или Ollama недоступна' };
     modelDownload = new AbortController();
     try {
-      const model = await require('../core/ollama').pullHuggingFace(settings, link, {
+      const ollama = require('../core/ollama');
+      const name = typeof link === 'string' ? ollama.huggingFaceModel(link) :
+        link?.source === 'installed' ? (await ollama.tags(settings)).find((model) => model === link.input) :
+          ollama.libraryModel(link?.input);
+      if (!name) throw new Error('Модель уже отсутствует');
+      if (link?.source === 'installed') {
+        const answer = await workspace.confirm({
+          type: 'question', title: 'Обновление модели', message: 'Повторно скачать модель ' + name + '?',
+          buttons: ['Отмена', 'Обновить'], defaultId: 0, cancelId: 0, noLink: true,
+        }, modelDownload.signal);
+        if (answer.response !== 1 || currentAbort) return { ok: false, error: 'Обновление модели отменено' };
+      }
+      const pull = () => ollama.pull(settings, name, {
         signal: modelDownload.signal,
         onProgress: (progress) => publish('engine:pull-progress', progress),
       });
+      const model = link?.source === 'installed' ? await telegramGate.gate(pull, { signal: modelDownload.signal, wait: 0 }) : await pull();
       return { ok: true, model };
     } catch (error) {
       return { ok: false, error: modelDownload.signal.aborted ? 'Загрузка отменена' : error.message };
@@ -877,14 +1146,64 @@ function registerIpc() {
       modelDownload = null;
     }
   });
-  ipcMain.handle('engine:cancel-pull', (evt) => {
+  handle('engine:cancel-pull', (evt) => {
     if (fromMainFrame(evt)) modelDownload?.abort();
   });
 
-  ipcMain.handle('engine:model', async (evt, name) => {
-    if (!fromMainFrame(evt) || currentAbort || typeof name !== 'string') return { ok: false, error: 'Модель сейчас нельзя переключить' };
+  handle('engine:models-detail', async (evt) => {
+    if (!fromMainFrame(evt) || config.getConfig().engine.backend !== 'ollama') return [];
+    try { return await ollama.describeModels(config.getConfig().engine); }
+    catch { return []; }
+  });
+  handle('engine:ollama-options', (evt, input) => {
+    const settings = config.getConfig().engine;
+    if (!fromMainFrame(evt) || !ollama.enabled(settings)) return { ok: false };
+    if (typeof input?.structuredTools === 'boolean' && !currentAbort && !ollamaUpdating) {
+      const previous = settings.structuredTools;
+      settings.structuredTools = input.structuredTools;
+      try { config.saveConfig(); } catch { settings.structuredTools = previous; throw new Error('Не удалось сохранить режим JSON'); }
+    }
+    return { ok: true, structuredTools: settings.structuredTools === true, updateMode: ollama.canUpdateDocker(settings) ? 'docker' : ollama.canUpdateNative(settings) ? 'native' : null };
+  });
+  handle('engine:update-ollama', async (evt) => {
+    const settings = config.getConfig().engine;
+    const dockerUpdate = ollama.canUpdateDocker(settings);
+    if (!fromMainFrame(evt) || (!dockerUpdate && !ollama.canUpdateNative(settings)) ||
+        currentAbort || modelDownload || providerTest || ollamaUpdating) {
+      return { ok: false, error: 'Обновление Ollama недоступно. Проверьте установку и завершите активные задачи.' };
+    }
+    ollamaUpdating = true;
+    try {
+      const answer = await workspace.confirm({
+        type: 'question', title: 'Обновление Ollama', message: dockerUpdate ? 'Обновить управляемый контейнер Ollama с сохранением тома моделей?' : 'Установить обновление нативной Ollama через WinGet?',
+        buttons: ['Отмена', 'Обновить'], cancelId: 0, defaultId: 0, noLink: true,
+      });
+      if (answer.response !== 1) return { ok: false, error: 'Обновление отменено' };
+      if (currentAbort || modelDownload || providerTest) return { ok: false, error: 'Сначала завершите активные задачи' };
+      const result = await telegramGate.gate(() => dockerUpdate ? ollama.updateDocker(settings) : ollama.updateNative(settings), { wait: 0 });
+      return { ok: true, result };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    } finally { ollamaUpdating = false; }
+  });
+  handle('engine:delete-model', async (evt, name) => {
+    const settings = config.getConfig().engine;
+    if (!fromMainFrame(evt) || currentAbort || modelDownload || ollamaUpdating || settings.backend !== 'ollama' ||
+        typeof name !== 'string' || name === settings.modelId) return { ok: false, error: 'Сначала переключитесь на другую модель и завершите активные задачи' };
+    const ollama = require('../core/ollama');
+    if (!(await ollama.tags(settings)).includes(name)) return { ok: false, error: 'Модель уже отсутствует' };
+    const answer = await workspace.confirm({
+      type: 'warning', title: 'Удаление модели', message: 'Удалить модель ' + name + '?',
+      buttons: ['Отмена', 'Удалить'], defaultId: 0, cancelId: 0, noLink: true,
+    });
+    if (answer.response !== 1 || currentAbort || modelDownload || ollamaUpdating || name === settings.modelId) return { ok: false, error: 'Удаление отменено' };
+    try { await telegramGate.gate(() => ollama.removeModel(settings, name), { wait: 0 }); return { ok: true }; }
+    catch (error) { return { ok: false, error: error.message }; }
+  });
+  handle('engine:model', async (evt, name) => {
+    if (!fromMainFrame(evt) || currentAbort || ollamaUpdating || typeof name !== 'string') return { ok: false, error: 'Модель сейчас нельзя переключить' };
     const status = await engine.status();
-    if (status.mode !== 'ollama' || !status.models.includes(name) || currentAbort) {
+    if (status.mode !== 'ollama' || !status.models.includes(name) || currentAbort || ollamaUpdating) {
       return { ok: false, error: 'Выберите модель, уже скачанную в Ollama' };
     }
     const settings = config.getConfig().engine;
@@ -899,22 +1218,118 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('engine:start', async () => {
+  handle('engine:gguf-state', (evt) => fromMainFrame(evt) ? { ok: true, selected: !!config.getConfig().engine.localGguf } : { ok: false });
+  async function changeGguf(evt, restore) {
+    const cfg = config.getConfig();
+    const previous = cfg.engine;
+    if (!fromMainFrame(evt) || currentAbort || modelDownload || ollamaUpdating || engineSwitching ||
+        restore !== !!previous.localGguf || (restore && !previous.previousGgufEngine)) return { ok: false, error: 'Дождитесь окончания активных задач' };
+    engineSwitching = true;
     try {
-      await sup.desiredOn();
+      let next;
+      if (restore) next = previous.previousGgufEngine;
+      else {
+        const file = await dialog.showOpenDialog(win, { title: 'Выберите GGUF', properties: ['openFile'],
+          filters: [{ name: 'GGUF', extensions: ['gguf'] }] });
+        if (file.canceled) return { ok: false, cancelled: true };
+        const server = await dialog.showOpenDialog(win, { title: 'Выберите установленный llama-server', properties: ['openFile'] });
+        if (server.canceled) return { ok: false, cancelled: true };
+        const helper = require('../core/local-gguf');
+        const selection = helper.select(server.filePaths[0], file.filePaths[0]);
+        next = { ...previous, localGguf: selection, previousGgufEngine: previous, previousGgufState: engine.readState(),
+          backend: 'llama', autoStart: false, host: '127.0.0.1', port: helper.port, apiKey: '',
+          contextSize: 4096, modelId: path.basename(selection.model, path.extname(selection.model)) };
+      }
+      await telegramGate.gate(async () => {
+        if (currentAbort || modelDownload || ollamaUpdating) throw new Error('Дождитесь окончания активных задач');
+        if (restore && !(await engine.stop()).stopped) throw new Error('Не удалось остановить импортированный llama-server');
+        cfg.engine = next;
+        try { config.saveConfig(); } catch (error) { cfg.engine = previous; throw error; }
+        if (restore && previous.previousGgufState) engine.writeState(previous.previousGgufState);
+      }, { wait: 0 });
       return { ok: true };
-    } catch (e) {
-      return { ok: false, error: String(e && e.message ? e.message : e) };
-    }
-  });
+    } catch (error) { return { ok: false, error: error.message }; }
+    finally { engineSwitching = false; }
+  }
+  handle('engine:gguf-select', (evt) => changeGguf(evt, false));
+  handle('engine:gguf-restore', (evt) => changeGguf(evt, true));
 
-  ipcMain.handle('engine:stop', async () => {
-    try {
-      await sup.desiredOff();
-      return { ok: true };
-    } catch (e) {
-      return { ok: false, error: String(e && e.message ? e.message : e) };
+  for (const action of ['start', 'stop', 'restart', 'check']) {
+    handle('engine:' + action, (evt) => fromMainFrame(evt) ? controlEngine(action) : { ok: false });
+  }
+  handle('engine:auth-diagnostics', (evt) => fromMainFrame(evt) ?
+    { ok: true, ...engineHttp.diagnostics() } : { ok: false });
+  handle('engine:journal', async (evt) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const mode = engine.currentMode();
+    const file = path.join(config.ROOT, 'data', ['local', 'native-llama', 'native-ollama'].includes(mode) ? 'local-server.log' :
+      mode === 'wsl' ? 'llama-server.log' : 'supervisor.log');
+    let text = '';
+    if (fs.existsSync(file)) {
+      const fd = fs.openSync(file, 'r');
+      try {
+        const { size } = fs.fstatSync(fd);
+        const bytes = Buffer.alloc(Math.min(size, 24000));
+        fs.readSync(fd, bytes, 0, bytes.length, size - bytes.length);
+        text = bytes.toString('utf8');
+      } finally { fs.closeSync(fd); }
     }
+    if (!text && mode === 'wsl') text = 'Журнал заполнится при запуске через LokalAI. Вывод вручную запущенного сервера остаётся в Ubuntu.';
+    const cfg = config.getConfig();
+    for (const key of new Set([cfg.engine.apiKey, cfg.engineProfiles?.legacy?.apiKey, engineHttp.current().apiKey])) {
+      if (key) text = text.replaceAll(key, '[скрыто]');
+    }
+    return { ok: true, text: delegation?.redact(text) ?? text };
+  });
+  handle('engine:profiles', async (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const cfg = config.getConfig();
+    if (input) {
+      if (currentAbort || runningProject || engineSwitching || ollamaUpdating || modelDownload) return { ok: false, error: 'Дождитесь окончания работы' };
+      engineSwitching = true;
+      try {
+        await telegramGate.gate(async () => {
+          const saved = cfg.engineProfiles || {};
+          const entries = { ...saved.entries };
+          const active = saved.active || '';
+          const credentials = { ...saved.credentials };
+          if (['save', 'credentials'].includes(input.action)) {
+            const id = Object.hasOwn(entries, input.id) ? input.id : randomUUID();
+            if (input.action === 'credentials' && !Object.hasOwn(entries, input.id)) throw new Error('Сначала сохраните профиль');
+            if (input.action === 'save' && id === active) throw new Error('Для изменения параметров запуска снимите выбор профиля. Ключ можно изменить сразу.');
+            const previous = entries[id];
+            const profile = engineProfiles.validate(input.action === 'credentials' ? { ...previous, keyRef: input.keyRef } : input.profile);
+            if (input.apiKey) {
+              if (profile.keyRef !== 'profile') throw new Error('Выберите отдельный защищённый ключ для профиля');
+              credentials[id] = engineCredentials.protect(input.apiKey);
+            }
+            if (profile.keyRef === 'profile' && !credentials[id]) throw new Error('Введите API-ключ профиля');
+            entries[id] = profile;
+            if (id === active) {
+              // Restore the original legacy source when switching back from a protected key.
+              cfg.engine = { ...cfg.engine, profile, apiKey: engineCredentials.legacyAllowed(profile) ?
+                cfg.engine.apiKey || saved.legacy?.apiKey || '' : '' };
+            }
+            cfg.engineProfiles = { ...saved, entries, credentials };
+          } else if (input.action === 'select') {
+            if (input.id && !Object.hasOwn(entries, input.id)) throw new Error('Нет такого профиля');
+            if (input.id === active) return;
+            const state = await engine.status();
+            if (state.owned) throw new Error('Сначала остановите запущенный LokalAI движок');
+            const legacy = active ? { ...saved.legacy } : cfg.engine;
+            if (active && engineCredentials.legacyAllowed(entries[active] || cfg.engine.profile || {}) && cfg.engine.apiKey) {
+              legacy.apiKey = cfg.engine.apiKey;
+            }
+            cfg.engineProfiles = { ...saved, entries, credentials, active: input.id || '', legacy: input.id ? legacy : undefined };
+            cfg.engine = input.id ? engineProfiles.effective(entries[input.id], legacy) : legacy;
+          } else throw new Error('Неизвестное действие');
+          try { config.saveConfig(); } catch (error) { config.resetConfig(); throw error; }
+          engineHttp.retry(engineHttp.current());
+        }, { wait: 0 });
+      } catch (error) { return { ok: false, error: error.message }; }
+      finally { engineSwitching = false; }
+    }
+    return { ok: true, active: cfg.engineProfiles?.active || '', entries: cfg.engineProfiles?.entries || {} };
   });
 
   const chatSendHandler = async (payload, controller, convId, remoteSafe, routed) => {
@@ -942,7 +1357,7 @@ function registerIpc() {
       }
       if (store && convId) {
         const attachments = remoteSafe || lan ? [] : attachmentPreviews(payload.attachments);
-        store.addMessage(convId, { role: 'user', content: userText, meta: attachments.length ? { attachments } : undefined });
+        saveSubmission(convId, userText, payload.requestId, attachments);
         autoTitleConversation(convId, userText);
       }
       if (external) {
@@ -978,12 +1393,24 @@ function registerIpc() {
         reqMsgs = reqMsgs.map((message, index) => index === last ? { ...message, content: routed.text } : message);
         userText = routed.text;
       }
-      // Новый вопрос = новая задача: старое состояние для «Продолжить» не актуально.
-      if (store && convId && userText) deleteAgentResume(convId);
+      const conversationOnly = !routed && chatIntent(userText) === 'conversation';
+      if (store && convId && userText && !conversationOnly) deleteAgentResume(convId);
       const cfg = config.getConfig();
       const profile = payload.profile;
-      const gen = generation.resolve(cfg, profile, provider ? null : currentSlotContext, remoteSafe);
-      const agentEnabled = !!(!lan && toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText);
+      const gen = generation.resolve(cfg, profile, provider ? providerContext(provider) : currentSlotContext, remoteSafe);
+      const localOllama = !provider && ollama.enabled(cfg.engine);
+      const caps = localOllama ? await ollama.capabilities(cfg.engine) : null;
+      const nativeTools = !!provider || (!cfg.engine.localGguf && (!localOllama || caps?.tools === true));
+      const allowStructured = localOllama && cfg.engine.structuredTools === true;
+      const pictures = localOllama && !remoteSafe ? attachmentPreviews(payload.attachments) : [];
+      const vision = pictures.length > 0 && caps?.vision === true;
+      const agentEnabled = !!(!lan && !conversationOnly && toolRegistry && cfg.agent && cfg.agent.enabled !== false && userText &&
+        !vision && (nativeTools || allowStructured));
+      let modelNotice = !provider && cfg.engine.localGguf ?
+        'Импортированный GGUF через llama.cpp работает в текстовом режиме.' : localOllama && !nativeTools && !allowStructured ?
+        'Агентный режим недоступен для этой модели. Выберите модель с Tools в настройках. Продолжаем текстовый диалог.' :
+        localOllama && !nativeTools && allowStructured ? 'Используется экспериментальный режим инструментов JSON.' : null;
+      if (pictures.length && !vision) modelNotice = [modelNotice, 'Изображения не отправлены: поддержка Vision не подтверждена.'].filter(Boolean).join(' ');
 
       const modelLabel = provider?.model || cfg.engine.modelId;
       // 2) Сжатие контекста до запроса (ARCHITECTURE.md §4).
@@ -1032,10 +1459,20 @@ function registerIpc() {
           r.compression.before = Math.max(r.compression.before || 0, compression.before || 0);
           r.compression.after = Math.min(r.compression.after || compression.after || 0, compression.after || Infinity);
         }
-        return r;
+        if (localOllama && nativeTools && (await ollama.capabilities(cfg.engine))?.tools === false) {
+          modelNotice = allowStructured ? 'Ollama отклонила Tools. Использован режим JSON.' :
+            'Ollama отклонила Tools. Ответ получен в текстовом режиме. Выберите совместимую модель для агентных задач.';
+        }
+        return { ...r, ...(modelNotice ? { modelNotice } : {}) };
       }
       // Обычный стриминг (агент выключен или инструменты не собраны).
-      if (!lan && compress.estimateTokens(msgs) > gen.input) throw new Error('Входной бюджет исчерпан; сократите историю или увеличьте контекст');
+      if (vision) {
+        const lastUser = msgs.findLastIndex(({ role }) => role === 'user');
+        msgs = msgs.map((message, index) => index === lastUser ? { ...message, content: [
+          { type: 'text', text: String(message.content || '') },
+          ...pictures.map(({ src }) => ({ type: 'image_url', image_url: { url: src } })),
+        ] } : message);
+      }
       const pending = new Map();
       let timer;
       function flush() {
@@ -1052,26 +1489,35 @@ function registerIpc() {
       let result;
       let retries = 0;
       let loopStops = 0;
+      let withoutThinking = false;
       const sampling = lan ? { temperature: payload.temperature, maxTokens: payload.maxTokens } : generation.sampling(gen);
       try {
         for (;;) {
-          result = await activity.modelCall((opts) => llm.chatStream(msgs, { ...opts, provider }), {
+          result = await activity.modelCall((opts) => llm.chatStream(msgs, { ...opts, provider, contextBudget: gen.budget }), {
             ...retrySampling(sampling, retries),
+            ...(withoutThinking ? { thinking: 'off' } : {}),
+            reasoningBudgetTokens: !provider && nativeReasoningBudget ? (withoutThinking || sampling.thinking === 'off' ? 0 : 1024) : undefined,
             timeoutMs: lan ? 190000 : undefined,
             signal: controller.signal,
             onDelta: (delta, content) => batch('chat:delta', delta, content),
             onReasoningDelta: (delta, content) => batch('chat:reasoning', delta, content),
           });
-          if (result.finishReason !== 'repetition' || controller.signal.aborted) break;
-          loopStops++;
+          const reason = result.finishReason;
+          if (!['repetition', 'reasoning-limit'].includes(reason) || controller.signal.aborted) break;
+          if (reason === 'repetition') loopStops++;
           pending.clear();
           publish('workspace:draft', { convId, discard: true });
-          if (retries >= gen.retries) break;
+          if (retries >= gen.retries || (reason === 'reasoning-limit' && withoutThinking)) break;
+          withoutThinking ||= reason === 'reasoning-limit';
           retries++;
-          activity.legacyStep({ kind: 'retry', step: retries + 1, attempt: retries, channel: result.loopChannel, error: 'Зацикливание генерации' });
+          activity.legacyStep({ kind: 'retry', step: retries + 1, attempt: retries, channel: result.loopChannel || 'reasoning',
+            error: reason === 'repetition' ? 'Зацикливание генерации' : 'Достигнут лимит рассуждения' });
         }
       } finally {
         flush();
+      }
+      if (vision && (await ollama.capabilities(cfg.engine))?.vision === false) {
+        modelNotice = 'Ollama отклонила изображения. Ответ получен только по тексту.';
       }
       const work = activity.snapshot();
       // 4) Сохраняем ответ ассистента (включая reasoning и usage).
@@ -1086,11 +1532,12 @@ function registerIpc() {
         store.touchConversation(convId);
       }
       return {
-        ok: result.finishReason !== 'repetition',
+        ok: !['repetition', 'reasoning-limit'].includes(result.finishReason),
         retries, loopStops, loopChannel: result.loopChannel,
         offerDelegation: !remoteSafe && !lan && result.finishReason === 'repetition' && loopStops > 1,
-        stopReason: ['length', 'repetition'].includes(result.finishReason) ? result.finishReason : null,
+        stopReason: ['length', 'repetition', 'reasoning-limit'].includes(result.finishReason) ? result.finishReason : null,
         content: result.content,
+        ...(modelNotice ? { modelNotice } : {}),
         reasoning: result.reasoning,
         usage: result.usage,
         timing: result.timing,
@@ -1102,18 +1549,38 @@ function registerIpc() {
       };
     } catch (e) {
       if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
-      try {
-        errorlog.logError('chat', e, { convId });
-      } catch (e2) {
-        /* журнал не должен ломать ход */
-      }
-      return { ok: false, error: String(e && e.message ? e.message : e), convId };
+      if ([engineHttp.code, 'INPUT_BUDGET'].includes(e.code)) return { ok: false, code: e.code, error: e.message, convId };
+      const diagnostic = diagnose(e, e.phase || 'submission', { convId });
+      return { ok: false, error: diagnostic.message, diagnostic, convId };
     } finally {
       if (currentAbort === controller) currentAbort = null;
     }
   };
 
-  ipcMain.handle('project:settings', (evt, input) => {
+  handle('diagnostics:settings', async (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const cfg = config.getConfig();
+    if (typeof input?.verbose === 'boolean') {
+      const previous = cfg.diagnostics;
+      cfg.diagnostics = { verbose: input.verbose };
+      try { config.saveConfig(); } catch (error) { cfg.diagnostics = previous; throw error; }
+    }
+    if (input?.open === true) {
+      const dir = diagnosticLog.directory();
+      fs.mkdirSync(dir, { recursive: true });
+      const error = await shell.openPath(dir);
+      if (error) throw new Error(error);
+    }
+    return { ok: true, verbose: cfg.diagnostics?.verbose === true };
+  });
+  handle('diagnostics:record', (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    const error = new Error('Renderer rejected operation');
+    if (typeof input?.stack === 'string') error.stack = input.stack.slice(0, 8000);
+    return { ok: true, diagnostic: diagnose(error, 'ipc') };
+  });
+
+  handle('project:settings', (evt, input) => {
     if (!fromMainFrame(evt)) return { ok: false };
     const cfg = config.getConfig();
     try {
@@ -1121,42 +1588,76 @@ function registerIpc() {
         const previous = cfg.orchestration;
         cfg.orchestration = orchestrationSettings({ ...previous, ...input });
         try { config.saveConfig(); } catch (error) { cfg.orchestration = previous; throw error; }
+        if (!currentAbort && input.testCommand && !remoteConversation(currentConvId)) {
+          projectOrchestration?.setIntegrationCommand(currentConvId, cfg.orchestration.testCommand);
+        }
       }
-      return { ok: true, settings: readProjectSettings(), projects: localProjects(),
+      return { ok: true, settings: readProjectSettings(), workspace: projectPermissions.get(projectPermissions.chat(currentConvId).active)?.root || 'Песочница',
         providers: modelSettings.providers.map(({ id }) => id) };
-    } catch (error) { return { ok: false, error: error.message }; }
+    } catch (error) {
+      const diagnostic = diagnose(error, 'submission');
+      return { ok: false, error: diagnostic.message, diagnostic };
+    }
   });
-  ipcMain.handle('project:plan', (evt) => fromMainFrame(evt) && !remoteConversation(currentConvId) ?
-    { ok: true, run: projectOrchestration?.get(currentConvId), active: runningProject?.convId === currentConvId } : { ok: false });
-  ipcMain.handle('project:control', async (evt, input) => {
+  handle('project:progress', (evt, input) => {
+    if (!fromMainFrame(evt) || remoteConversation(currentConvId) || !projectOrchestration) return {};
+    return {
+      convId: currentConvId,
+      current: progressSnapshot(projectOrchestration.get(currentConvId)),
+      background: input?.background ? (store?.listConversations() || [])
+        .filter(({ id }) => !remoteConversation(id))
+        .map(({ id }) => store.getOrchestration(id))
+        .filter((run) => run?.config.mode === 'autonomous' && !['done', 'cancelled'].includes(run.status))
+        .map(progressSnapshot) : [],
+    };
+  });
+  handle('project:plan', (evt) => {
+    if (!fromMainFrame(evt) || remoteConversation(currentConvId)) return { ok: false };
+    const run = projectOrchestration?.get(currentConvId);
+    return { ok: true, run, budget: run ? projectBudget(run) : null, active: runningProject?.convId === currentConvId };
+  });
+  handle('project:control', async (evt, input) => {
     const convId = currentConvId;
     if (!fromMainFrame(evt) || !projectOrchestration || !convId || remoteConversation(convId) || useRemoteChat(false)) return { ok: false };
     try {
       if (['pause-project', 'cancel-project'].includes(input?.action) && runningProject?.convId === convId) {
         if (input.action === 'cancel-project') runningProject.cancel = true;
         runningProject.controller.abort();
+      } else if (input?.action === 'recheck') {
+        if (currentAbort || runningProject) return { ok: false, error: 'Дождитесь остановки проекта' };
+        const run = await projectOrchestration.recheck(convId);
+        return { ok: true, progress: progressSnapshot(run), environment: discoverAndroid() };
       } else if (input?.action === 'resume') {
-        if (currentAbort) throw new Error('Локальный запрос уже выполняется');
-        const controller = new AbortController();
-        currentAbort = controller;
-        try {
-          return await telegramGate.gate(() => projectRun(convId, controller,
-            () => projectOrchestration.resume(convId, controller.signal)), { signal: controller.signal });
-        } finally {
-          if (currentAbort === controller) currentAbort = null;
+        const saved = projectOrchestration.get(convId);
+        if (saved) {
+          try { projectAccess(saved, projectPermissions).check('.', 'list'); }
+          catch (error) { throw Object.assign(error, { phase: 'workspace' }); }
         }
+        return await resumeProject(convId);
+      } else if (input?.action === 'increase-budget') {
+        try { projectOrchestration.increaseBudget(convId, input.limit); }
+        catch (error) { return { ok: false, error: error.message }; }
       } else if (input?.action === 'edit') {
         projectOrchestration.edit(convId, input.plan);
       } else {
         projectOrchestration.modify(convId, input?.id, input?.action);
       }
       return { ok: true };
-    } catch (error) { return { ok: false, error: error.message }; }
+    } catch (error) {
+      const diagnostic = diagnose(error, error?.phase || 'recovery', { convId });
+      return { ok: false, error: diagnostic.message, diagnostic };
+    }
   });
 
-  ipcMain.handle('chat:send', async (evt, payload) => {
+  handle('chat:send', async (evt, payload) => {
     if (!fromMainFrame(evt)) return { ok: false, error: 'Недоступно' };
-    if (browserChanging || remoteChanging) return { ok: false, error: 'Дождитесь применения настроек' };
+    const list = payload?.messages;
+    if (!Array.isArray(list) || list.length > 4096 || list.at(-1)?.role !== 'user') {
+      return { ok: false, error: 'Запрос должен содержать сообщение пользователя и до 4096 сообщений истории' };
+    }
+    const invalid = textError(list.at(-1).content) || ipcError(payload);
+    if (invalid) return { ok: false, error: invalid };
+    if (browserChanging || remoteChanging || ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь применения настроек' };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется' };
     const controller = new AbortController();
     const convId = currentConvId;
@@ -1165,18 +1666,43 @@ function registerIpc() {
     try {
       const remoteSafe = remoteConversation(convId);
       const last = Array.isArray(payload?.messages) ? payload.messages.findLast((message) => message?.role === 'user') : null;
-      const routed = !remoteSafe && typeof last?.content === 'string' ? route(last.content) : null;
+      const routed = !remoteSafe && typeof last?.content === 'string' ? route(last.content.trimStart()) : null;
       if (routed && !routed.text.trim()) return { ok: false, error: 'Введите текст после @' + routed.id };
       if (routed && routed.id !== 'local' && (providerTest || payload.attachments?.length)) {
         return { ok: false, error: providerTest ? 'Дождитесь проверки провайдера' : 'Прямой запрос поддерживает только текст' };
       }
+      const savedRun = !remoteSafe && projectOrchestration?.get(convId);
+      if (payload?.requestId && savedRun?.submissionId === payload.requestId && savedRun.tasks.length) {
+        return { ok: savedRun.status === 'done', projectPlan: true, recovered: true, convId, content: projectReport(savedRun) };
+      }
       const preferences = readProjectSettings();
-      if (projectOrchestration && !remoteSafe && !routed && !useRemoteChat(remoteSafe) &&
-          typeof last?.content === 'string' && shouldPlan(preferences.mode, last.content)) {
+      const selectedEngine = config.getConfig().engine;
+      const canPlan = async () => !selectedEngine.localGguf && (!ollama.enabled(selectedEngine) || selectedEngine.structuredTools === true ||
+        (await ollama.capabilities(selectedEngine))?.tools === true);
+      const localText = !remoteSafe && !routed && !useRemoteChat(remoteSafe) && typeof last?.content === 'string';
+      if (localText && !payload.attachments?.length && chatIntent(last.content) === 'resume') {
+        if (savedRun?.tasks.length && savedRun.status === 'paused') {
+          projectAccess(savedRun, projectPermissions).check('.', 'list');
+          if (await canPlan()) {
+            saveSubmission(convId, last.content, payload.requestId);
+            return await telegramGate.gate(() => projectRun(convId, controller,
+              () => projectOrchestration.resume(convId, controller.signal)), { signal: controller.signal });
+          }
+        } else if (loadAgentResume(convId, remoteSafe)) {
+          return await telegramGate.gate(() => continueAgent(convId, controller, last.content, payload.requestId),
+            { signal: controller.signal });
+        }
+      }
+      if (!payload?.projectFallback && localText &&
+          shouldPlan(preferences.mode, last.content, payload?.intentKind) && await canPlan()) {
+        const taskId = typeof payload.requestId === 'string' && /^[a-f0-9-]{36}$/i.test(payload.requestId)
+          ? payload.requestId : randomUUID();
         try {
-          return await telegramGate.gate(() => projectFromChat(convId, last, controller, preferences), { signal: controller.signal });
+          return await telegramGate.gate(() => projectFromChat(convId, last, controller, preferences, payload, taskId), { signal: controller.signal });
         } catch (error) {
-          return { ok: false, convId, error: error.message };
+          if (controller.signal.aborted) return { ok: false, aborted: true, convId };
+          const diagnostic = diagnose(error, error?.phase || 'submission', { convId, taskId });
+          return { ok: false, convId, error: diagnostic.message, diagnostic, canRetry: error?.phase !== 'started' && error.code !== 'PROJECT_PLAN_EXISTS' };
         }
       }
       const handle = () => chatSendHandler(payload, controller, convId, remoteSafe, routed);
@@ -1184,7 +1710,9 @@ function registerIpc() {
       lastChatResult = r; // Phase 4: --agent-verify читает результат на main-стороне
       return r;
     } catch (e) {
-      return { ok: false, aborted: controller.signal.aborted, error: controller.signal.aborted ? 'остановлено' : 'Очередь или проверка безопасности недоступна' };
+      if (controller.signal.aborted) return { ok: false, aborted: true, convId };
+      const diagnostic = diagnose(e, e?.phase || 'submission', { convId });
+      return { ok: false, convId, error: diagnostic.message, diagnostic };
     } finally {
       activeProjectTurn = null;
       if (currentAbort === controller) currentAbort = null;
@@ -1196,10 +1724,10 @@ function registerIpc() {
   });
 
   // ---------- диалоги / память / задачи / loop-guard (SQLite) ----------
-  ipcMain.handle('conversations:list', () => {
+  handle('conversations:list', () => {
     return { current: currentConvId, items: ipcConversationsItems() };
   });
-  ipcMain.handle('conversations:open', (evt, id) => {
+  handle('conversations:open', (evt, id) => {
     if (!store) return { current: currentConvId, messages: [] };
     const conv = store.getConversation(id);
     if (!conv) return { current: currentConvId, messages: [] };
@@ -1207,20 +1735,20 @@ function registerIpc() {
     if (loopGuard) loopGuard.reset();
     const remote = !!remoteConversation(id);
     return { current: id, messages: safeHistory(store.listMessages(id)), remote, resumable: !!loadAgentResume(id, remote),
-      delegationEvents: delegationHistory(id) };
+      delegationEvents: delegationHistory(id), diagnostics: savedDiagnostics(id) };
   });
-  ipcMain.handle('conversations:new', () => {
+  handle('conversations:new', () => {
     if (!store) return { current: currentConvId, items: [] };
     currentConvId = store.createConversation();
     if (loopGuard) loopGuard.reset();
     return { current: currentConvId, items: ipcConversationsItems() };
   });
-  ipcMain.handle('conversations:title', (evt, p) => {
+  handle('conversations:title', (evt, p) => {
     if (!store || !p || !p.id) return { ok: false, items: [] };
     store.setConversationTitle(p.id, p.title || 'Новый диалог');
     return { ok: true, items: ipcConversationsItems() };
   });
-  ipcMain.handle('conversations:delete', (evt, id) => {
+  handle('conversations:delete', (evt, id) => {
     if (runningProject?.convId === id) return { ok: false, error: 'Сначала остановите проект' };
     if (!store) return { ok: false, current: currentConvId, items: [] };
     store.deleteConversation(id);
@@ -1230,40 +1758,62 @@ function registerIpc() {
     }
     return { ok: true, current: currentConvId, items: ipcConversationsItems() };
   });
-  ipcMain.handle('tasks:list', () => (store ? store.listTasks() : []));
-  ipcMain.handle('tasks:create', (evt, p) => (store ? store.createTask(p || {}) : null));
-  ipcMain.handle('tasks:update', (evt, p) => (store && p && p.id != null ? store.updateTask(p.id, p) : null));
-  ipcMain.handle('tasks:delete', (evt, id) => {
+  handle('tasks:list', () => (store ? store.listTasks() : []));
+  handle('tasks:create', (evt, p) => (store ? store.createTask(p || {}) : null));
+  handle('tasks:update', (evt, p) => (store && p && p.id != null ? store.updateTask(p.id, p) : null));
+  handle('tasks:delete', (evt, id) => {
     if (store) store.deleteTask(id);
     return { ok: true };
   });
-  ipcMain.handle('memory:list', (evt, p) => {
+  handle('memory:list', (evt, p) => {
     if (!store) return [];
     const query = p && p.query ? p.query : null;
     return query ? store.searchMemory(query, 10) : store.listMemory(10);
   });
-  ipcMain.handle('memory:add', (evt, p) => {
+  handle('memory:add', (evt, p) => {
     if (!store || !p || !p.text) return null;
     return store.addMemory(p.kind || 'fact', p.text, p.importance || 1);
   });
-  ipcMain.handle('memory:delete', (evt, id) => {
+  handle('memory:delete', (evt, id) => {
     if (store) store.deleteMemory(id);
     return { ok: true };
   });
   // Защита от зацикливания агентного цикла (использует Phase 4: инструменты).
-  ipcMain.handle('loop:check', (evt, p) => {
+  handle('loop:check', (evt, p) => {
     if (!loopGuard) return { ok: false, reason: 'no-guard', step: 0, total: 0 };
     return loopGuard.check(p && p.action, p ? p.result : undefined);
   });
-  ipcMain.handle('loop:reset', () => {
+  handle('loop:reset', () => {
     if (loopGuard) loopGuard.reset();
     return { ok: true };
   });
   // Продолжение агентной задачи после остановки по лимиту/loop-guard.
   // Считывает сохранённое состояние (data/agent-resume/<convId>.json) и
   // запускает агентный цикл с той же историей (новое окно лимита шагов).
-  ipcMain.handle('agent:continue', async () => {
-    if (browserChanging || remoteChanging) return { ok: false, error: 'Дождитесь применения настроек' };
+  async function continueAgent(convId, controller, text, requestId) {
+    const remoteSafe = remoteConversation(convId);
+    const settings = config.getConfig().engine;
+    const provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null;
+    if (!provider && (settings.localGguf || (ollama.enabled(settings) && !settings.structuredTools &&
+        (await ollama.capabilities(settings))?.tools !== true))) {
+      return { ok: false, error: 'Для продолжения выберите модель с Tools или включите режим JSON', convId };
+    }
+    const state = loadAgentResume(convId, remoteSafe);
+    if (!state || !Array.isArray(state.history) || state.history.length === 0) {
+      return { ok: false, error: 'нет сохранённого состояния задачи', convId };
+    }
+    if ((state.workspaceId ?? null) !== projectPermissions.chat(convId).active) {
+      return { ok: false, error: 'Откройте прежний проект, чтобы продолжить задачу', convId };
+    }
+    if (store && convId) saveSubmission(convId, text, requestId);
+    const prompt =
+      'Продолжи выполнение задания с места остановки (причина: ' +
+      (state.reason || 'max-steps') +
+      '). Не повторяй уже выполненные шаги; доделай задание и дай краткий итог.';
+    return runAgentTurn({ convId, prompt, history: state.history, remoteSafe, controller, profile: state.profile, delegationCount: state.providerRequests || 0 });
+  }
+  handle('agent:continue', async () => {
+    if (browserChanging || remoteChanging || ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь применения настроек' };
     const convId = currentConvId;
     if (useRemoteChat(remoteConversation(convId))) return { ok: false, error: 'Remote control поддерживает текстовый чат', convId };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется', convId };
@@ -1271,28 +1821,7 @@ function registerIpc() {
     currentAbort = controller;
     activeProjectTurn = convId;
     try {
-      const r = await telegramGate.gate(async () => {
-        const remoteSafe = remoteConversation(convId);
-        const state = loadAgentResume(convId, remoteSafe);
-        if (!state || !Array.isArray(state.history) || state.history.length === 0) {
-          return { ok: false, error: 'нет сохранённого состояния задачи', convId };
-        }
-        if ((state.workspaceId ?? null) !== projectPermissions.chat(convId).active) {
-          return { ok: false, error: 'Откройте прежний проект, чтобы продолжить задачу', convId };
-        }
-        if (store && convId) {
-          try {
-            store.addMessage(convId, { role: 'user', content: '⟳ Продолжить выполнение' });
-          } catch (error) {
-            /* ignore */
-          }
-        }
-        const prompt =
-          'Продолжи выполнение задания с места остановки (причина: ' +
-          (state.reason || 'max-steps') +
-          '). Не повторяй уже выполненные шаги; доделай задание и дай краткий итог.';
-        return runAgentTurn({ convId, prompt, history: state.history, remoteSafe, controller, profile: state.profile, delegationCount: state.providerRequests || 0 });
-      }, { signal: controller.signal });
+      const r = await telegramGate.gate(() => continueAgent(convId, controller, '⟳ Продолжить выполнение'), { signal: controller.signal });
       lastChatResult = r;
       return r;
     } catch (e) {
@@ -1310,7 +1839,7 @@ function registerIpc() {
     }
   });
   // Лимит шагов агента: без payload — читать; { maxAgentSteps } — установить.
-  ipcMain.handle('agent:limits', (evt, p) => {
+  handle('agent:limits', (evt, p) => {
     const cfg = config.getConfig();
     const cur = (cfg.limits && cfg.limits.maxAgentSteps) || 100;
     if (p && p.maxAgentSteps != null) {
@@ -1329,19 +1858,19 @@ function registerIpc() {
     }
     return { ok: true, maxAgentSteps: AGENT_STEP_LIMITS.indexOf(cur) >= 0 ? cur : 100 };
   });
-  ipcMain.handle('compression:status', () => lastCompression);
+  handle('compression:status', () => lastCompression);
 
-  ipcMain.handle('emergency:stop', emergencyStop);
+  handle('emergency:stop', emergencyStop);
 
-  ipcMain.handle('app:quit', () => {
+  handle('app:quit', () => {
     quit();
     return { ok: true };
   });
-  ipcMain.handle('win:minimize', () => {
+  handle('win:minimize', () => {
     if (win) win.minimize();
     return { ok: true };
   });
-  ipcMain.handle('win:close', () => {
+  handle('win:close', () => {
     if (win) win.hide();
     return { ok: true };
   });
@@ -1363,6 +1892,7 @@ function createWindow() {
       sandbox: true,
     },
   });
+  voiceService.attachWindow(win, publish);
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event) => event.preventDefault());
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
@@ -1371,9 +1901,18 @@ function createWindow() {
   win.on('close', (e) => {
     if (!quitting) {
       e.preventDefault();
-      win.hide();
+      if (windowSettings(config.getConfig().window).close === 'exit') quit();
+      else win.hide();
     }
   });
+}
+
+function applyWindowSettings(settings) {
+  nativeTheme.themeSource = settings.theme;
+  if (process.platform === 'win32') {
+    app.setLoginItemSettings({ openAtLogin: settings.autoStart, path: process.execPath,
+      ...(process.defaultApp ? { args: [config.ROOT] } : {}) });
+  }
 }
 
 function createTray() {
@@ -1387,15 +1926,27 @@ function createTray() {
 let lastTrayStatus = '';
 function updateTrayMenu(statusText) {
   if (!tray) return;
-  if (statusText === lastTrayStatus) return;
-  lastTrayStatus = statusText;
+  const trayKey = JSON.stringify([statusText, voiceService.isActive(), Boolean(runningProject || currentAbort)]);
+  if (trayKey === lastTrayStatus) return;
+  lastTrayStatus = trayKey;
   const template = [
     { label: 'Открыть LokalAI', click: () => { if (win) { win.show(); win.focus(); } } },
     { label: 'Статус: ' + statusText, enabled: false },
     { type: 'separator' },
-    { label: 'Загрузить модель', click: () => { sup.desiredOn().catch(() => {}); } },
-    { label: 'Выгрузить модель', click: () => { sup.desiredOff().catch(() => {}); } },
+    { label: 'Запустить модель', click: () => { void controlEngine('start'); } },
+    { label: 'Остановить модель', click: () => { void controlEngine('stop'); } },
+    { label: 'Перезапустить модель', click: () => { void controlEngine('restart'); } },
+    { label: 'Проверить соединение', click: async () => {
+      const result = await controlEngine('check');
+      if (win) void dialog.showMessageBox(win, { message: result.ok ? 'Модель готова' : result.error });
+    } },
     { type: 'separator' },
+    { label: voiceService.isActive() ? 'Выключить микрофон' : 'Включить микрофон', click: () => publish('voice:command', 'toggle') },
+    { label: 'Активные задачи', click: () => { if (win) { win.show(); win.focus(); publish('voice:command', 'tasks'); } } },
+    { label: 'Приостановить агента', enabled: Boolean(runningProject || currentAbort), click: () => {
+      if (runningProject) runningProject.controller.abort();
+      else currentAbort?.abort();
+    } },
     { label: 'Экстренный стоп', click: () => {
       const result = emergencyStop();
       if (!result.ok) console.error(result.error);
@@ -1414,7 +1965,7 @@ function quit() {
 // ---------- мониторинг: пушим снапшот раз в секунду ----------
 function startMonitorLoop() {
   const sampleHost = createHostSampler();
-  const slotContext = createContextProbe();
+  const slotContext = createContextProbe((supported) => { nativeReasoningBudget = supported; });
   let busy = false;
   setInterval(async () => {
     if (busy) return; // предыдущий снапшот ещё в пути (nvidia-smi может тормозить)
@@ -1427,8 +1978,9 @@ function startMonitorLoop() {
       snap.host = host;
       currentSlotContext = snap.engine ? slotContext(snap.engine) : null;
       if (snap.engine) snap.engine.slotContext = currentSlotContext;
+      if (snap.engine?.modelLoaded && !engineSwitching && !snap.cached) engineRecovered();
       if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-        win.webContents.send('monitor:tick', snap);
+        win.webContents.send('monitor:tick', { ...snap, engine: { ...snap.engine, phase: enginePhase, busy: Boolean(currentAbort) } });
       }
       const eng = snap.engine || {};
       const statusText = eng.running ? (eng.modelLoaded ? 'модель загружена' : 'сервер работает') : 'выключен';
@@ -1441,48 +1993,142 @@ function startMonitorLoop() {
   }, 1000);
 }
 
+function engineRecovered() {
+  const state = sup.readState();
+  if (state.lastError && !state.starting) sup.writeState({ ...state, lastError: null, lastReady: Date.now(), restarts: 0 });
+  if (enginePhase === 'Ошибка') {
+    enginePhase = null;
+    publish('engine:phase', null);
+  }
+}
+
 // ---------- автозапуск модели (config.engine.autoStart) ----------
+async function controlEngine(action) {
+  function phase(value) {
+    enginePhase = value;
+    publish('engine:phase', value);
+  }
+  if (action === 'check') {
+    try {
+      const status = await engine.status({ retryAuth: true });
+      if (status.modelLoaded && !engineSwitching) engineRecovered();
+      return { ok: status.modelLoaded, status, code: status.code, error: status.error || (status.modelLoaded ? undefined : 'API не подтвердил готовность модели') };
+    } catch { return { ok: false, error: 'API двигателя недоступен' }; }
+  }
+  if (engineSwitching || currentAbort || runningProject || ollamaUpdating || modelDownload) {
+    return { ok: false, error: 'Дождитесь окончания задачи или приостановите её с сохранением контрольной точки' };
+  }
+  engineSwitching = true;
+  phase('Проверка окружения');
+  try {
+    return await telegramGate.gate(async () => {
+      const state = sup.readState();
+      if (action === 'restart') {
+        const status = await engine.status();
+        if (status.code) { phase(null); return { ok: false, status, code: status.code, error: status.error }; }
+      }
+      if (action !== 'start') {
+        phase('Остановка');
+        sup.writeState({ ...state, desired: 'off', starting: false });
+        const result = await engine.stop();
+        if (!result.stopped) {
+          const endpoint = config.getConfig().engine;
+          if (await engine.portOpen(endpoint.host, endpoint.port)) {
+            throw new Error('Остановка не подтверждена. Внешний процесс завершите через его собственный интерфейс.');
+          }
+        }
+        if (action === 'stop') { phase(null); return { ok: true, status: await engine.status() }; }
+      }
+      phase('Запуск движка · ожидание готовности API');
+      const result = await engine.start();
+      const status = result.status;
+      if (status?.code) {
+        if (result.started) sup.writeState({ ...state, desired: 'on', managed: true, lastError: status.error });
+        phase(null);
+        return { ok: false, status, code: status.code, error: status.error };
+      }
+      if (!status?.modelLoaded) throw new Error(status?.running ? 'Сервер отвечает. Выберите доступную модель.' : 'Модель не ответила. Проверьте журнал.');
+      sup.writeState({ ...sup.readState(), desired: 'on', managed: status.mode === 'wsl' ? status.owned === true : result.started === true, restarts: 0, lastError: null, lastReady: Date.now() });
+      phase(null);
+      return { ok: true, status, reused: result.reused };
+    }, { wait: 0 });
+  } catch (error) {
+    phase('Ошибка');
+    return { ok: false, error: String(error.message || error).slice(0, 900), status: await engine.status().catch(() => undefined) };
+  } finally { engineSwitching = false; }
+}
+
 async function autoStartEngine() {
   const cfg = config.getConfig();
   if (!cfg.engine || !cfg.engine.autoStart) return;
   try {
     const st = await engine.status();
+    if (st.code) return;
     if (st.running && st.modelLoaded) {
+      engineRecovered();
       console.log('[lokalai] движок уже работает');
       return;
     }
     console.log('[lokalai] запрашиваю запуск движка (autoStart)');
-    await sup.desiredOn();
+    await controlEngine('start');
   } catch (e) {
     console.error('[lokalai] autoStart error:', e);
   }
 }
 
 // ---------- SQLite: история диалогов, память, задачи ----------
+function diagnose(error, phase, { convId = currentConvId, taskId, level = 'ERROR' } = {}) {
+  const report = diagnosticReport(error, phase, { convId, taskId });
+  diagnosticLog.write(level, report);
+  if (level === 'ERROR' && error instanceof Error && typeof error.stack === 'string') {
+    // Preserve local stack locations, omitting the arbitrary error message and response body.
+    const localError = new Error(report.message);
+    const frames = error.stack.split('\n').filter((line) =>
+      /^    at .{1,1000}:\d+:\d+\)?$/.test(line) &&
+      (line.includes(config.ROOT + path.sep) || /node:internal\/[\w./-]+:\d+:\d+\)?$/.test(line)));
+    localError.stack = [report.exception + ': ' + report.message, ...frames].join('\n');
+    errorlog.logError('diagnostics', localError, { id: report.id, phase: report.phase });
+  }
+  if (convId && store) {
+    try { store.addMessage(convId, { role: 'system', content: '', meta: { kind: 'diagnostic', report } }); }
+    catch (failure) { diagnosticLog.write('ERROR', diagnosticReport(failure, 'database', { convId, taskId: report.taskId })); }
+  }
+  publish('diagnostics:recorded', report);
+  return report;
+}
+
+function savedDiagnostics(convId) {
+  try {
+    const persisted = store?.diagnostics(convId) || [];
+    const fallback = diagnosticLog.recent().filter((entry) => entry.convId === (convId ?? null));
+    return [...new Map([...fallback, ...persisted].map((entry) => [entry.id, entry])).values()]
+      .sort((a, b) => a.at - b.at).slice(-50);
+  } catch (error) { return [diagnose(error, 'database', { convId })]; }
+}
+
 function readProjectSettings() {
   try { return orchestrationSettings(config.getConfig().orchestration); }
   catch { return orchestrationSettings(); }
 }
 
-function localProjects() {
-  const root = config.resolvePath(config.getConfig().paths?.projectsDir || 'data/projects');
-  try {
-    return fs.readdirSync(root, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && validId(entry.name)).map(({ name }) => name).sort();
-  } catch { return []; }
-}
-
 function projectReport(run) {
+  if (!run.tasks.length) {
+    const status = run.status === 'cancelled' ? 'Планирование отменено.' :
+      run.status === 'paused' ? 'Планирование приостановлено.' : 'План проекта не сформирован. Этапы не запускались.';
+    return [status, run.errors.at(-1), 'Подробности в панели «План проекта».'].filter(Boolean).join('\n');
+  }
   const done = run.tasks.filter((task) => task.status === 'done');
   const issue = run.tasks.find((task) => task.status === 'blocked' || task.status === 'paused');
-  const heading = run.status === 'done' ? 'Проверены все этапы проекта.' : 'Состояние сохранено в панели «План проекта».';
+  const heading = run.status === 'done' ? 'Проверены все этапы проекта.' :
+    run.stopReason === 'time-limit' ? 'Достигнут лимит времени. Состояние сохранено в панели «План проекта».' :
+    'Состояние сохранено в панели «План проекта».';
   const lines = done.map((task) => '- ' + task.title + (task.result?.changedFiles?.length ? ' · ' + task.result.changedFiles.join(', ') : ''));
-  const detail = issue ? issue.title + ' · ' + issue.error : run.errors.at(-1);
+  const detail = run.integration?.error || (issue ? issue.title + ' · ' + issue.error : run.errors.at(-1));
   return [heading, 'Завершено ' + done.length + ' из ' + run.tasks.length + ' этапов.', ...lines,
     typeof detail === 'string' ? detail : detail?.error].filter(Boolean).join('\n');
 }
 
-async function projectRun(convId, controller, execute) {
+async function projectRun(convId, controller, execute, fallback) {
   const status = { convId, controller, cancel: false };
   runningProject = status;
   try {
@@ -1491,35 +2137,109 @@ async function projectRun(convId, controller, execute) {
       projectOrchestration.modify(convId, null, 'cancel-project');
       run = projectOrchestration.get(convId);
     }
+    if (fallback && run.status === 'error' && run.diagnostic?.code !== 'PROJECT_BUDGET' &&
+        !run.tasks.length && run.planningAttempts?.length && !controller.signal.aborted) {
+      const result = await fallback(run);
+      return { ...result, projectPlan: true, projectFallback: true };
+    }
     const content = projectReport(run);
+    diagnosticLog.write('INFO', { component: 'Task Orchestrator', phase: 'completion', taskId: run.id, convId, reason: run.status });
+    const diagnostic = run.diagnostic || run.tasks.find((task) => task.status === 'blocked')?.diagnostic;
     store?.addMessage(convId, { role: 'assistant', content });
     store?.touchConversation(convId);
-    return { ok: !['error', 'blocked'].includes(run.status), content, convId, projectPlan: true,
-      ...(run.status === 'error' ? { error: run.errors.at(-1) } : {}) };
+    return { ok: run.config.mode === 'autonomous' ? run.status === 'done' : run.tasks.length > 0 && !['error', 'blocked', 'cancelled'].includes(run.status),
+      aborted: controller.signal.aborted, content, convId, projectPlan: true,
+      ...(run.stopReason === 'time-limit' ? { error: 'Достигнут лимит времени. План можно продолжить.' } : {}),
+      ...(diagnostic ? { diagnostic, error: diagnostic.message, canRetry: !run.tasks.length } : {}) };
   } finally {
     if (runningProject === status) runningProject = null;
     publish('project:changed', { convId });
   }
 }
 
-async function projectFromChat(convId, last, controller, preferences) {
-  projectRoot(preferences.project);
-  if (!store || !convId) throw new Error('Создайте локальный диалог для проекта');
+function saveSubmission(convId, text, requestId, attachments = []) {
+  const id = typeof requestId === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(requestId) ? requestId : null;
+  if (!id || !store.hasSubmission(convId, id)) {
+    store.addMessage(convId, { role: 'user', content: text, meta: { requestId: id, attachments } });
+  }
+}
+
+async function resumeProject(convId) {
+  if (ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь обновления Ollama' };
+  const engine = config.getConfig().engine;
+  if (engine.localGguf || (ollama.enabled(engine) && !engine.structuredTools && (await ollama.capabilities(engine))?.tools !== true)) {
+    return { ok: false, error: 'Выберите модель с поддержкой Tools или включите экспериментальный режим JSON' };
+  }
+  if (currentAbort) throw new Error('Локальный запрос уже выполняется');
+  const controller = new AbortController();
+  currentAbort = controller;
+  activeProjectTurn = convId;
+  try {
+    return await telegramGate.gate(() => projectRun(convId, controller,
+      () => projectOrchestration.resume(convId, controller.signal)), { signal: controller.signal });
+  } finally {
+    activeProjectTurn = null;
+    if (currentAbort === controller) currentAbort = null;
+  }
+}
+
+async function restoreBackgroundProject() {
+  if (!store || !projectOrchestration || useRemoteChat(false)) return;
+  const candidate = store.listConversations().map(({ id }) => store.getOrchestration(id))
+    .find((run) => run?.config.mode === 'autonomous' && run.backgroundActive && run.tasks.length &&
+      ['running', 'paused'].includes(run.status));
+  if (!candidate || remoteConversation(candidate.convId)) return;
+  for (let attempt = 0; attempt < 12 && !quitting; attempt++) {
+    if (engineHttp.failure(engineHttp.current())) return;
+    if (candidate.backgroundDeadlineAt <= Date.now() || await llm.health()) {
+      if (currentAbort || quitting || useRemoteChat(false)) return;
+      const run = projectOrchestration.get(candidate.convId);
+      if (!run?.backgroundActive || run.id !== candidate.id || run.status !== 'paused') return;
+      projectAccess(run, projectPermissions).check('.', 'list');
+      await resumeProject(run.convId);
+      return;
+    }
+    await require('node:timers/promises').setTimeout(5000, undefined, { ref: false });
+  }
+}
+
+async function projectFromChat(convId, last, controller, preferences, payload, taskId) {
+  if (!store || !convId || !projectOrchestration) throw Object.assign(new Error('SQLite unavailable'), { phase: 'database' });
   const previous = projectOrchestration.get(convId);
   if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
-    throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
+    throw Object.assign(new Error('Предыдущий план уже сохранён'), {
+      code: 'PROJECT_PLAN_EXISTS', operation: 'project.submit',
+    });
   }
-  const external = modelSettings.role === 'coordinator' && modelSettings.autoDelegate ? modelSettings.providers : [];
-  const options = { ...preferences, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
-  store.addMessage(convId, { role: 'user', content: last.content });
+  try { saveSubmission(convId, last.content, payload.requestId, attachmentPreviews(payload.attachments)); }
+  catch (error) { throw Object.assign(error, { phase: 'database' }); }
+  const workspaceId = projectPermissions.chat(convId).active;
+  const workspaceKind = workspaceId ? 'external' : 'sandbox';
+  let scope;
+  try {
+    scope = projectAccess({ convId, workspaceId, workspaceKind, project: preferences.project }, projectPermissions);
+    scope.check('.', 'list');
+  } catch (error) { throw Object.assign(error, { phase: 'workspace' }); }
+  diagnosticLog.write('INFO', { component: 'Task Orchestrator', phase: 'submission', taskId, convId });
+  const external = preferences.mode !== 'autonomous' && projectPermissions.canShare(convId) && modelSettings.role === 'coordinator' && modelSettings.autoDelegate ? modelSettings.providers : [];
+  const options = { ...preferences, project: '', ...(scope.sandbox ? { testCommand: '' } : {}), planner: !external.length ? 'local' : preferences.planner, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
   autoTitleConversation(convId, last.content);
   deleteAgentResume(convId);
   return projectRun(convId, controller, async () => {
-    const run = await projectOrchestration.start({ convId, goal: last.content, constraints: preferences.constraints,
-      config: options, providers: external.map(({ id }) => id), signal: controller.signal });
-    return run.tasks.length && options.autoContinue && !controller.signal.aborted
-      ? projectOrchestration.resume(convId, controller.signal) : run;
-  });
+    const run = await projectOrchestration.start({ convId, taskId, submissionId: payload.requestId, goal: last.content, constraints: preferences.constraints,
+      config: options, providers: external.map(({ id }) => id), signal: controller.signal, workspaceId, workspaceKind, root: scope.root,
+      thinking: generation.resolve(config.getConfig(), payload.profile, currentSlotContext).thinking });
+    return run.tasks.length && (options.autoContinue || options.mode === 'autonomous') && !controller.signal.aborted
+      ? projectOrchestration.resume(convId, controller.signal).catch((error) => { throw Object.assign(error, { phase: error.phase || 'started' }); }) : run;
+  }, preferences.mode === 'auto' ? async (run) => {
+    if (remoteConversation(convId)) return { ok: false, error: 'Доступ к рабочей директории изменился', convId };
+    const fallbackScope = projectAccess(run, projectPermissions);
+    fallbackScope.check('.', 'list');
+    const index = payload.messages.lastIndexOf(last);
+    const prompt = last.content + (preferences.constraints ? '\nОграничения проекта: ' + preferences.constraints : '');
+    return runAgentTurn({ convId, prompt, history: payload.messages.slice(0, index),
+      provider: null, controller, profile: payload.profile, projectFallback: fallbackScope });
+  } : undefined);
 }
 
 function initDb() {
@@ -1528,15 +2248,22 @@ function initDb() {
     const file = config.resolvePath(cfg.paths && cfg.paths.sqlite);
     store = db.createStore(file);
     projectOrchestration = createProjectOrchestration({
-      store, providers: () => modelSettings, context: () => currentSlotContext,
+      store, workspacePermissions: projectPermissions, toolMode: workspace.mode, providers: () => modelSettings, context: () => currentSlotContext, reasoningSupport: () => nativeReasoningBudget,
       changed: (convId) => publish('project:changed', { convId }),
-      tools: (convId, registry, signal) => workspace.turn(convId).tools(registry, signal),
+      failure: (error, phase, run) => diagnose(error, phase, { convId: run.convId, taskId: run.id }),
+      redact: (value) => delegation?.redact(value) ?? value,
+      tools: (convId, registry, signal, scope, unattended, observe) => workspace.turn(convId, observe).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects(), true, unattended, scope?.sandbox),
       model: {
+        providerReady: (id) => delegation?.providers().find((provider) => provider.id === id)?.ready ?? false,
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),
         async external(convId, provider, text, signal, used) {
-          const registry = createRegistry().addMany(delegationTools(convId, signal, used).tools);
+          const turn = delegationTools(convId, signal, used);
+          const ask = turn.tools.find(({ name }) => name === 'delegate.ask');
+          if (!ask) throw new Error('Делегирование отключено');
+          // Keep the existing tool policies and confirmation for planning, while allowing a full specification.
+          const registry = createRegistry().register({ ...ask, run: ({ provider, text }) => turn.plan(provider, text) });
           const result = await workspace.turn(convId).tools(registry, signal).call('delegate.ask', { provider, text });
-          if (!result.ok) throw new Error(result.error);
+          if (!result.ok) throw Object.assign(new Error(result.error), { code: result.code });
           return result.result;
         },
       },
@@ -1550,7 +2277,7 @@ function initDb() {
     }
     console.log('[lokalai] база: ' + file + ' (диалог #' + currentConvId + ')');
   } catch (e) {
-    console.error('[lokalai] db error:', e);
+    diagnose(e, 'database');
     store = null;
     currentConvId = null;
   }
@@ -1560,9 +2287,23 @@ function initDb() {
 // Базовые инструменты (fs/terminal/browser/project) + серверы из config.mcp.servers.
 // Ошибка одного MCP-сервера не мешает остальным (addMcpTools изолирует сбои).
 async function initTools() {
+  try { sandboxRoot({ initialize: true, manager: projectPermissions }); }
+  catch (error) { diagnose(error, 'workspace', { level: 'WARN' }); }
   try {
     const cfg = config.getConfig();
-    const reg = toolsIndex.buildTools(cfg, { getBrowserSession: () => browserSettings, protect: projectPermissions.protect, hasProjects: projectPermissions.hasProjects });
+    const reg = toolsIndex.buildTools(cfg, {
+      async approveUpload(action, details, signal) {
+        const payload = JSON.stringify(details, null, 2);
+        if (payload.length > 6000) return false;
+        const answer = await workspace.confirm({
+          type: 'warning',
+          title: action === 'send' ? 'Отправка вложений Telegram' : 'Доступ сайта к локальным файлам',
+          message: action === 'send' ? 'Отправить вложения?' : 'Передать файлы открытой странице?',
+          detail: payload, buttons: ['Отклонить', 'Подтвердить'], defaultId: 0, cancelId: 0, noLink: true,
+        }, signal);
+        return answer.response === 1;
+      },
+      getBrowserSession: () => browserSettings, protect: projectPermissions.protect, hasProjects: projectPermissions.hasProjects });
     closeMcp = await toolsIndex.addMcpTools(
       reg,
       (cfg.mcp && cfg.mcp.servers) || [],
@@ -1577,66 +2318,12 @@ async function initTools() {
 }
 
 function closeTools() {
-  const swallow = (p) => {
-    if (p && typeof p.catch === 'function') p.catch(() => {});
-  };
-  try {
-    if (closeMcp) swallow(closeMcp());
-  } catch (e) {
-    /* ignore */
-  }
-  try {
-    if (toolRegistry) swallow(toolRegistry.close());
-  } catch (e) {
-    /* ignore */
-  }
+  const close = async (handler) => { try { await handler?.(); } catch { /* Continue shutdown. */ } };
+  const registry = toolRegistry;
+  const closing = Promise.all([close(closeMcp), close(registry ? () => registry.close() : null)]);
   closeMcp = null;
   toolRegistry = null;
-}
-
-// ---------- Telegram Personal Assistant (модуль data/projects/telegram-personal-assistant) ----------
-// Подключение через готовый адаптер integration/patch.js (docs/integration-patch.md):
-// адаптер регистрирует 7 инструментов telegram.* в реестр. Исходники модуля не меняются.
-// Инструменты модуля имеют вид { description, parameters, execute(args) },
-// а реестр ожидает { name, description, inputSchema, run } — конвертация ниже.
-let telegramAssistant = null;
-function toRegistryTool(name, raw) {
-  const properties = {};
-  for (const [pname, spec] of Object.entries((raw && raw.parameters) || {})) {
-    properties[pname] = { type: (spec && spec.type) || 'string', description: (spec && spec.description) || '' };
-  }
-  // Обязательные аргументы — те, что требует собственный execute() модуля.
-  const requiredByTool = {
-    'telegram.find_contact': ['query'],
-    'telegram.search_messages': ['q'],
-    'telegram.prepare_message': ['text'],
-    'telegram.send_message': ['draftId', 'confirm'],
-  };
-  return {
-    name,
-    description: (raw && raw.description) || '',
-    inputSchema: { type: 'object', properties, required: requiredByTool[name] || [] },
-    run: (args) => raw.execute(args || {}),
-  };
-}
-async function initTelegramAssistant() {
-  if (!toolRegistry) return;
-  try {
-    const { registerTelegramModule } = require(path.join(config.ROOT, 'data', 'projects', 'telegram-personal-assistant', 'integration', 'patch.js'));
-    const telegram = registerTelegramModule({
-      dataDir: path.join(config.ROOT, 'data'),
-      registry: { register: (name, tool) => toolRegistry.register(toRegistryTool(name, tool)) },
-    });
-    const status = await telegram.start();
-    telegramAssistant = telegram;
-    console.log(
-      '[lokalai] telegram assistant: authorized=' + String(status && status.authorized) +
-      ', инструменты: ' + Object.keys(telegram.tools).join(', ')
-    );
-  } catch (e) {
-    console.error('[lokalai] telegram assistant init error:', e);
-    telegramAssistant = null;
-  }
+  return closing;
 }
 
 // ---------- smoke-тест ----------
@@ -2364,11 +3051,22 @@ if (!gotLock) {
       win.focus();
     }
   });
+  process.on('unhandledRejection', (error) => diagnose(error, 'ipc'));
   app.whenReady().then(async () => {
+    try {
+      if (migrate(config.CONFIG_PATH)) config.resetConfig();
+      const savedWindow = config.getConfig().window;
+      if (savedWindow) applyWindowSettings(windowSettings(savedWindow));
+    } catch (error) { diagnose(error, 'settings-migration'); }
     browserSettings = loadBrowserSettings();
     await initModelNetwork();
     initDelegation();
     await initRemoteControl();
+    updates = require('./app-updates').createUpdates({
+      root: config.ROOT, current: app.getVersion(), executable: process.execPath,
+      sqliteFile: config.resolvePath(config.getConfig().paths.sqlite),
+      emit: (state) => publish('updates:state', state), applyWhenIdle: applyUpdateWhenIdle,
+    });
     registerIpc();
     initDb();
     const toolsReady = initTools();
@@ -2382,6 +3080,7 @@ if (!gotLock) {
     }
     createWindow();
     createTray();
+    voiceService.shortcut(globalShortcut, publish);
     startMonitorLoop();
     if (UI_VERIFY) {
       runUiVerify();
@@ -2390,23 +3089,73 @@ if (!gotLock) {
     } else if (SMOKE) {
       runSmoke();
     } else {
+      const migrationBoot = process.env.LOKALAI_MIGRATION_BOOT;
+      delete process.env.LOKALAI_MIGRATION_BOOT;
+      if (migrationBoot && config.isManagedInstall()) {
+        await toolsReady;
+        const { home, migrationId } = require('./git-migration-worker');
+        if (store && migrationId.test(migrationBoot)) {
+          const transaction = path.join(home(), 'git-migrations', migrationBoot);
+          if (!win || win.isDestroyed()) throw new Error('Migration renderer is unavailable');
+          const contents = win.webContents;
+          if (contents.isLoading()) {
+            await new Promise((resolve, reject) => {
+              contents.once('did-finish-load', resolve);
+              contents.once('did-fail-load', (_event, code, message, _url, isMainFrame) => {
+                if (isMainFrame) reject(new Error('Migration renderer failed: ' + code + ' ' + message));
+              });
+            });
+          }
+          if (!contents.getURL().startsWith('file:')) throw new Error('Migration renderer did not open');
+          fs.writeFileSync(path.join(transaction, 'ready'), 'ready', { flag: 'wx' });
+          const completed = path.join(transaction, 'result.json');
+          const deadline = Date.now() + 10000;
+          while (!fs.existsSync(completed) && Date.now() < deadline) {
+            await require('node:timers/promises').setTimeout(100);
+          }
+          if (!fs.existsSync(completed) || JSON.parse(fs.readFileSync(completed, 'utf8')).status !== 'done') return;
+          try {
+            const desktopShortcut = path.join(app.getPath('desktop'), 'LokalAI.lnk');
+            if (!fs.existsSync(desktopShortcut)) shell.writeShortcutLink(desktopShortcut, 'create', {
+              target: path.join(config.ROOT, 'launcher', 'LokalAI.bat'), cwd: config.ROOT, description: 'LokalAI',
+            });
+          } catch { /* The application can still be opened from its installed directory. */ }
+        } else return;
+      }
       const telegramEnabled = telegramSettings.read().enabled;
       if (remoteSettings.mode !== 'client' || telegramEnabled || modelSettings.listener) autoStartEngine();
       if (telegramEnabled) {
         try {
-          telegramSettings.launch();
+          require('../telegram/integration').startTelegramIntegration(telegramSettings);
         } catch (e) {
           console.error('Telegram: launch failed');
         }
       }
       await toolsReady;
-      await initTelegramAssistant();
+      const ready = process.env.LOKALAI_UPDATE_READY;
+      const updateHome = path.join(path.dirname(config.ROOT), 'app-updates');
+      if (store && ready && path.dirname(ready) === updateHome && /^ready-[a-f0-9-]+$/.test(path.basename(ready))) {
+        fs.writeFileSync(ready, 'ready', { flag: 'wx' });
+      }
+      delete process.env.LOKALAI_UPDATE_READY;
+      if (updates.snapshot().supported) {
+        void checkPreferredUpdates();
+        setInterval(() => { if (!quitting) void checkPreferredUpdates(); }, 6 * 60 * 60 * 1000).unref();
+      }
+      void restoreBackgroundProject().catch((error) => diagnose(error, 'recovery'));
     }
-  });
+  }).catch((error) => diagnose(error, 'submission'));
 }
 
+app.on('before-quit', () => {
+  quitting = true;
+  voiceService.close();
+});
+
 app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
   providerTest?.abort();
+  engine.stopOwnedGguf();
   delegation?.stop();
   closeRemoteHost();
   closeModelWorker();
@@ -2416,11 +3165,6 @@ app.on('will-quit', () => {
     } catch (e) {
       /* ignore */
     }
-  }
-  try {
-    if (telegramAssistant) telegramAssistant.stop().catch(() => {});
-  } catch (e) {
-    /* ignore */
   }
   closeTools();
 });
