@@ -49,7 +49,7 @@ function report(error, phase, { convId, taskId } = {}) {
   if (!Object.hasOwn(messages, phase)) phase = 'submission';
   const reason = ['length', 'repetition', 'aborted', 'llm-error', 'generation-loop', 'max-steps', 'output-limit',
     'workspace-permission', 'approval-required', 'same-action-repeated', 'action-cycle'].includes(err.stopReason) ? err.stopReason : null;
-  const planField = phase === 'plan-validation' && /^(?:JSON|tasks(?:\[\d{1,2}\])?(?:\.(?:files|artifacts|criteria)\[\d{1,2}\](?:\.path)?)?)$/.test(err.field)
+  const planField = phase === 'plan-validation' && /^(?:JSON|tasks(?:\[\d{1,2}\])?(?:\.(?:files|artifacts|criteria|dependencies)\[\d{1,2}\](?:\.(?:path|type))?)?)$/.test(err.field)
     ? err.field : null;
   const id = randomUUID();
   const names = new Set(['Error', 'SyntaxError', 'TypeError', 'RangeError', 'AbortError']);

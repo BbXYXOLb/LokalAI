@@ -60,15 +60,16 @@ function planPath(value, root) {
 }
 
 class PlanValidationError extends Error {
-  constructor(field, message) {
+  constructor(field, message, value) {
     super(field + ': ' + message);
     this.field = field;
+    this.value = value;
   }
 }
 
 function normalizeField(value, root, field) {
   try { return planPath(value, root); }
-  catch (error) { throw new PlanValidationError(field, error.message + ' (' + JSON.stringify(value)?.slice(0, 180) + ')'); }
+  catch (error) { throw new PlanValidationError(field, error.message, value); }
 }
 
 function requiredText(value, length, label) {
@@ -99,38 +100,58 @@ function validatePlan(input, config, providers = [], root) {
     if (!entry || !validId(entry.id) || !['local', ...providers].includes(entry.model) ||
         !Number.isInteger(entry.priority) || entry.priority < 1 || entry.priority > 5) throw new Error('Проверьте ID, модель и приоритет этапа');
     const local = entry.model === 'local';
+    const discovery = entry.discovery === true;
+    if (entry.discovery != null && typeof entry.discovery !== 'boolean') {
+      throw new PlanValidationError(field + '.discovery', 'Ожидается логическое значение', entry.discovery);
+    }
     const weight = entry.weight ?? 1;
     if (!Number.isInteger(weight) || weight < 1 || weight > 100) {
       throw new PlanValidationError(field + '.weight', 'Вес этапа должен быть целым числом от 1 до 100');
     }
-    const files = [...new Map(list(entry.files, 12, (value) => typeof value === 'string', 'файлы')
+    function paths(name, max) {
+      const values = entry[name];
+      if (!Array.isArray(values) || values.length > max) {
+        throw new PlanValidationError(field + '.' + name, 'Ожидается массив до ' + max + ' путей', values);
+      }
+      return values;
+    }
+    const files = [...new Map(paths('files', 12)
       .map((value, i) => normalizeField(value, root, field + '.files[' + i + ']')).map((file) => [key(file), file])).values()];
     const byPath = new Map(files.map((file) => [key(file), file]));
-    const artifacts = list(entry.artifacts, 8, (value) => typeof value === 'string', 'артефакты').map((value, i) => {
+    const artifacts = [...new Set(paths('artifacts', 8).map((value, i) => {
       const label = field + '.artifacts[' + i + ']';
       const file = byPath.get(key(normalizeField(value, root, label)));
-      if (!file) throw new PlanValidationError(label, 'путь артефакта отсутствует в files этапа ' + entry.id);
+      if (!file) throw new PlanValidationError(label, 'путь артефакта отсутствует в files этапа ' + entry.id, value);
       return file;
-    });
+    }))];
     const criteria = entry.criteria;
     if (!Array.isArray(criteria) || !criteria.length || criteria.length > 12) throw new Error('Укажите критерии для ' + entry.id);
+    if (discovery && (!local || files.length || artifacts.length || criteria.length !== 1 || criteria[0]?.type !== 'discovery')) {
+      throw new PlanValidationError(field + '.discovery', 'Нужен локальный этап с пустыми files и artifacts и единственным критерием discovery', entry.discovery);
+    }
     const checks = criteria.map((check, i) => {
       const label = field + ".criteria[" + i + "]";
+      if (discovery) return { type: 'discovery' };
       if (!local && check?.type === 'advice') return { type: 'advice' };
       if (local && check?.type === 'test' && config.testCommand.trim()) return { type: 'test' };
       if (!local || !check || !['exists', 'changed', 'contains', 'json', 'javascript'].includes(check.type)) {
         const reason = check?.type === 'test' ? 'команда тестирования не задана пользователем' : 'неподдерживаемый тип ' + JSON.stringify(check?.type);
-        throw new PlanValidationError(label + '.type', 'Критерий этапа ' + entry.id + ': ' + reason);
+        throw new PlanValidationError(label + '.type', 'Критерий этапа ' + entry.id + ': ' + reason, check?.type);
       }
       const file = byPath.get(key(normalizeField(check.path, root, label + '.path')));
       if (!file) throw new PlanValidationError(label + '.path', 'Критерий вне области этапа ' + entry.id +
-        '. Путь ' + JSON.stringify(check.path) + ' отсутствует в files: ' + JSON.stringify(files));
+        '. Путь ' + JSON.stringify(check.path) + ' отсутствует в files: ' + JSON.stringify(files), check.path);
       return { type: check.type, path: file,
         ...(check.type === 'contains' ? { text: requiredText(check.text, 500, 'фрагмент') } : {}) };
     });
-    if (local && (!files.length || artifacts.some((file) => !checks.some((check) =>
-          check.path === file && ['changed', 'contains', 'json', 'javascript'].includes(check.type))))) {
-      throw new Error('Для каждого артефакта нужен критерий проверки');
+    if (local && !discovery) {
+      if (!files.length) throw new PlanValidationError(field + '.files', 'Нужен хотя бы один файл либо этап discovery', entry.files);
+      const unchecked = artifacts.find((file) => !checks.some((check) =>
+        check.path === file && ['changed', 'contains', 'json', 'javascript'].includes(check.type)));
+      if (unchecked) {
+        const index = entry.artifacts.findIndex((value) => key(planPath(value, root)) === key(unchecked));
+        throw new PlanValidationError(field + '.artifacts[' + index + ']', 'Для артефакта нужен критерий changed, contains, json или javascript', unchecked);
+      }
     }
     if (!local && (files.length || artifacts.length || checks.length !== 1)) throw new Error('Внешний этап может вернуть только структурированную рекомендацию');
     const contracts = entry.contracts ?? [];
@@ -154,7 +175,16 @@ function validatePlan(input, config, providers = [], root) {
     }
     return {
       id: entry.id, title: requiredText(entry.title, 120, 'название'), goal: requiredText(entry.goal, 800, 'цель этапа'),
-      model: entry.model, weight, priority: entry.priority, dependencies: list(entry.dependencies, config.maxTasks, validId, 'зависимости'),
+      model: entry.model, weight, priority: entry.priority, ...(discovery ? { discovery: true } : {}),
+      dependencies: (() => {
+        if (!Array.isArray(entry.dependencies) || entry.dependencies.length > config.maxTasks) {
+          throw new PlanValidationError(field + '.dependencies', 'Ожидается массив ID предшествующих этапов', entry.dependencies);
+        }
+        for (const [i, id] of entry.dependencies.entries()) if (!validId(id)) {
+          throw new PlanValidationError(field + '.dependencies[' + i + ']', 'Недопустимый ID зависимости', id);
+        }
+        return [...new Set(entry.dependencies)];
+      })(),
       files, artifacts, criteria: checks, ...(normalizedContracts.length ? { contracts: normalizedContracts } : {}), inputs: list(entry.inputs || [], 8, (value) => typeof value === 'string' && value.length <= 300, 'входные данные'),
       ...budgets,
     };
@@ -163,12 +193,16 @@ function validatePlan(input, config, providers = [], root) {
   if (byId.size !== tasks.length) throw new Error('Идентификаторы этапов должны быть уникальны');
   const visited = new Set();
   const active = new Set();
+  const positions = new Map(tasks.map((task, index) => [task.id, index]));
   function visit(id) {
-    if (active.has(id)) throw new Error('Циклическая зависимость у ' + id);
     if (visited.has(id)) return;
-    if (!byId.has(id)) throw new Error('Неизвестная зависимость ' + id);
     active.add(id);
-    for (const dependency of byId.get(id).dependencies) visit(dependency);
+    for (const dependency of byId.get(id).dependencies) {
+      const field = 'tasks[' + positions.get(id) + '].dependencies[' + raw.tasks[positions.get(id)].dependencies.indexOf(dependency) + ']';
+      if (active.has(dependency)) throw new PlanValidationError(field, 'Циклическая зависимость у ' + dependency, dependency);
+      if (!byId.has(dependency)) throw new PlanValidationError(field, 'Неизвестная зависимость ' + dependency, dependency);
+      visit(dependency);
+    }
     active.delete(id);
     visited.add(id);
   }
@@ -204,7 +238,10 @@ function plannerPrompt(project, providerIds, hasTestCommand) {
     hasTestCommand ? 'Используй {"type":"test"} для проверки командой, заданной пользователем. Перечисляй в files входы тестирования.' : '',
     'files и artifacts — массивы строк. Каждый путь artifacts и файлового criteria должен совпадать с элементом files того же этапа. Используй относительные пути с /, без .., абсолютных путей, шаблонов и каталогов. criteria — массив объектов type/path, а для contains добавь text.',
     'Для зависимых компонентов укажи contracts: [{kind:"signature"|"data"|"api",path:"файл из files",text:"точный фрагмент исходника"}]. Потребители должны соблюдать эти контракты. Перечисляй в artifacts все файлы, которые план создаёт или меняет.',
-    'Опиши проверку конкретным наблюдаемым состоянием файла. Для исследования укажи короткий файл отчёта. Нумерацию и приоритеты используй осмысленно. Глубина декомпозиции — один уровень.',
+    'В files до 12 конкретных файлов, в artifacts до 8. Каждому artifacts нужен критерий changed, contains, json или javascript для того же пути. Пути пишутся строками и совпадают буквально; например app/src/main/AndroidManifest.xml. Запрещены app/src/** и корневые каталоги.',
+    'dependencies — массив существующих id, без ссылки на себя и без циклов. Не используй названия этапов вместо ID.',
+    'Если точные файлы ещё неизвестны, верни только локальный этап обследования: discovery:true, files:[], artifacts:[], criteria:[{"type":"discovery"}]. Исполнитель прочитает проект и предложит конкретные пути. Пользователь утвердит продолжение в редакторе плана.',
+    'Опиши проверку наблюдаемым состоянием файла. Не выдумывай файлы, особенно в существующем Android-проекте. Глубина декомпозиции — один уровень.',
     'Доступные внешние модели для текстовых консультаций: ' + (providerIds.join(', ') || 'нет') +
       '. У внешнего этапа files и artifacts пусты, единственный критерий {"type":"advice"}.',
     'Не изменяй ограничения пользователя. Проект: ' + project,

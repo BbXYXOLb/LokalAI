@@ -623,3 +623,76 @@ test('техническое задание на 100000 символов сох�
   assert.equal(completed.status, 'done');
   assert.equal(fs.readFileSync(path.join(root, 'long.txt'), 'utf8'), 'Готово');
 });
+
+test('DeepSeek repairs a rejected Android plan and local discovery waits for explicit write scope', async (t) => {
+  const root = fs.mkdtempSync(path.join(tempRoot, 'lokalai-android-repair-'));
+  const permissions = require('../core/workspace-permissions').createWorkspacePermissions(path.join(root, '.permissions.json'));
+  const workspaceId = permissions.add(root);
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(root, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, workspaceId);
+  permissions.set(workspaceId, { read: true, list: true, edit: true, create: true, share: true });
+  const file = 'app/src/main/AndroidManifest.xml';
+  fs.mkdirSync(path.join(root, path.dirname(file)), { recursive: true });
+  fs.writeFileSync(path.join(root, file), '<manifest/>');
+  const discovery = step('inspect', [], { discovery: true, files: [], artifacts: [], criteria: [{ type: 'discovery' }] });
+  const repair = step('repair', ['inspect'], { files: [file], artifacts: [file], criteria: [{ type: 'changed', path: file }] });
+  let attempts = 0;
+  let read = false;
+  let write = false;
+  const service = createProjectOrchestration({
+    store, workspacePermissions: permissions, tools: (_, registry) => registry,
+    context: () => 131072, providers: () => ({ autoDelegate: true, role: 'coordinator', maxProviderRequests: 2, providers: [{ id: 'deepseek' }] }),
+    model: {
+      async external(_id, source, prompt) {
+        assert.equal(source, 'deepseek');
+        if (++attempts === 1) return { content: JSON.stringify({ tasks: [step('broken', [], { artifacts: [file] })] }) };
+        assert.match(prompt, /tasks\[0\]\.artifacts\[0\]/);
+        assert.match(prompt, /AndroidManifest\.xml/);
+        assert.match(prompt, /отсутствует в files/);
+        return { content: JSON.stringify({ tasks: [discovery] }) };
+      },
+      async local(messages, opts) {
+        const input = JSON.parse(messages.find(({ role }) => role === 'user').content);
+        const names = opts.tools.map(({ function: tool }) => tool.name);
+        if (input.task.id === 'inspect') {
+          assert.deepEqual(names.sort(), ['fs.list', 'fs.read', 'fs.search']);
+          if (!read) {
+            read = true;
+            return { toolCalls: [{ id: 'read', name: 'fs.read', arguments: { path: file } }] };
+          }
+          return { content: 'Предлагаю исправить ' + file };
+        }
+        assert.ok(names.includes('fs.write'));
+        if (!write) {
+          write = true;
+          return { toolCalls: [{ id: 'write', name: 'fs.write', arguments: { path: file, content: '<manifest package="example.demo"/>' } }] };
+        }
+        return { content: 'Манифест исправлен' };
+      },
+    },
+  });
+  const start = await service.start({ convId, workspaceId, root, goal: 'Исправь Android-проект',
+    config: settings({ mode: 'project', planner: 'deepseek' }), providers: ['deepseek'] });
+  assert.equal(attempts, 2);
+  assert.equal(start.planningAttempts[0].value, JSON.stringify(file));
+  assert.equal(start.planningAttempts[0].field, 'tasks[0].artifacts[0]');
+  const reviewed = await service.resume(convId);
+  assert.equal(reviewed.integration.code, 'PLAN_REVIEW_REQUIRED');
+  assert.match(reviewed.tasks[0].result.finding, /AndroidManifest/);
+  assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), '<manifest/>');
+  service.edit(convId, { tasks: [discovery, repair] });
+  const finished = await service.resume(convId);
+  assert.equal(finished.tasks[1].status, 'done');
+  assert.match(fs.readFileSync(path.join(root, file), 'utf8'), /example.demo/);
+});
+
+test('plan validation identifies indexed artifact, dependency and criterion values', () => {
+  const verify = (task, extra = []) => validatePlan({ tasks: [task, ...extra] }, settings(), []);
+  assert.throws(() => verify(step('a', [], { artifacts: ['app/src/**'] })), { field: 'tasks[0].artifacts[0]', value: 'app/src/**' });
+  assert.throws(() => verify(step('a', ['missing'])), { field: 'tasks[0].dependencies[0]', value: 'missing' });
+  assert.throws(() => verify(step('a', ['b']), [step('b', ['a'])]), { field: 'tasks[1].dependencies[0]', value: 'a' });
+  assert.throws(() => verify(step('a', [], { criteria: [{ type: 'changed', path: 'b.txt' }] })),
+    { field: 'tasks[0].criteria[0].path', value: 'b.txt' });
+});

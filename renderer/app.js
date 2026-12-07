@@ -954,6 +954,7 @@ function drawProjectPlan({ run: plan, active, budget }) {
     const details = element('details');
     details.append(element('summary', '', 'Попытка ' + attempt.number + ' · ' + attempt.source));
     if (attempt.error) details.append(element('p', '', attempt.error));
+    if (attempt.value !== undefined) details.append(element('p', '', 'Отклонённое значение: ' + attempt.value));
     if (attempt.raw != null) {
       const raw = element('textarea');
       raw.readOnly = true;
@@ -981,7 +982,7 @@ function drawProjectPlan({ run: plan, active, budget }) {
     if (task.error) card.append(element('p', '', task.error));
     if (task.result?.checks?.length) card.append(element('p', '', 'Проверки · ' + task.result.checks.map((check) =>
       check.type + (check.path ? ' ' + check.path : '')).join(', ')));
-    if (task.result?.nextStep) card.append(element('p', '', task.result.finding + ' · ' + task.result.nextStep));
+    if (task.result?.finding) card.append(element('p', '', task.result.finding + (task.result.nextStep ? ' · ' + task.result.nextStep : '')));
     const action = !active && ['blocked', 'paused'].includes(task.status) ? 'retry' :
       (active && ['running', 'verifying'].includes(task.status)) || (!active && task.status === 'pending') ? 'pause' : null;
     if (action) {
