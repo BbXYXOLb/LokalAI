@@ -26,8 +26,11 @@ async function main() {
   const copy = path.join(localAppData, 'LokalAI', 'app');
   await fs.mkdir(copy, { recursive: true });
   let expectedKey = 'electron-fixture';
+  const receivedChat = [];
   let audioRequests = 0;
   let intentRequests = 0;
+  const longIntent = 'Почини VPN.\n' + 'x'.repeat(49982) + '\nконец';
+
   const server = createServer(async (req, res) => {
     const route = new URL(req.url, 'http://127.0.0.1').pathname;
     if (route !== '/inference' && req.headers.authorization !== 'Bearer ' + expectedKey) {
@@ -35,7 +38,7 @@ async function main() {
     }
     if (route === '/v1/models') return res.end('{"data":[{"id":"mock-model"}]}');
     if (route === '/health') return res.end('{"status":"ok"}');
-    if (route === '/props') return res.end('{"default_generation_settings":{"n_ctx":16384}}');
+    if (route === '/props') return res.end('{"default_generation_settings":{"n_ctx":131072}}');
     if (route === '/inference') {
       audioRequests++;
       for await (const _chunk of req) { /* Consume the WAV stream. */ }
@@ -47,6 +50,7 @@ async function main() {
     const input = JSON.parse(Buffer.concat(chunks));
     const compiler = input.messages[0]?.content.includes('Ты интерпретатор намерения');
     if (!compiler) {
+      receivedChat.push(input.messages.at(-1).content);
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       return res.end('data: {"choices":[{"delta":{"content":"Ответ из защищённого чата"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
     }
@@ -56,7 +60,7 @@ async function main() {
     const spec = intentRequests === 1 ?
       { kind: 'ambiguous', goal: 'Исправить VPN', question: 'Исправить сборку или подключение?' } :
       { kind: 'development', goal: 'Исправить сборку VPN', criteria: ['Сборка проходит'], stages: [{ title: 'Проверить сборку', after: [] }] };
-    assert.equal(command.original, 'Почини VPN');
+    assert.equal(command.original, longIntent);
     if (intentRequests === 2) assert.equal(command.answers[0].answer, 'Сборку');
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: JSON.stringify(spec) }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
@@ -117,7 +121,7 @@ async function main() {
     assert.ok(audioRequests > 0);
     await page.getByRole('button', { name: 'Слушать имя', exact: true }).click();
     await page.locator('#voice-status').getByText('Микрофон выключен').waitFor();
-    await page.locator('#input').fill('Почини VPN');
+    await page.locator('#input').fill(longIntent);
     await page.locator('#btn-send').click();
     await page.getByText('Исправить сборку или подключение?').waitFor();
     await page.locator('#input').fill('Сборку');
@@ -157,6 +161,25 @@ async function main() {
       entry.target === 'local-engine' && entry.authorization && entry.status === 200));
     assert.doesNotMatch(JSON.stringify(after), /electron-fixture/);
     assert.equal((await page.evaluate(() => window.api.invoke('engine:check'))).status.model, 'mock-model');
+    const lengths = [4001, 10000, 50000, 100000];
+    const prefix = 'Объясни журнал сборки:\n';
+    const suffix = '\nконец';
+    const longMessages = lengths.map((size) => prefix + 'x'.repeat(size - prefix.length - suffix.length) + suffix);
+    assert.deepEqual(longMessages.map((message) => message.length), lengths);
+    for (const [index, message] of longMessages.entries()) {
+      await page.locator('#input').fill(message);
+      assert.match((await page.locator('#message-size').textContent()).replace(/\D/g, ''), new RegExp('^' + lengths[index]));
+      await page.locator('#btn-send').click();
+      await page.waitForFunction(async (length) => {
+        const { history } = await window.api.invoke('app:ready');
+        return history.some(({ role, content }) => role === 'user' && content.length === length);
+      }, lengths[index]);
+      await page.locator('#btn-abort').waitFor({ state: 'hidden' });
+      assert.equal(receivedChat.at(-1), message);
+    }
+    const beforeRestart = await page.evaluate(() => window.api.invoke('app:ready'));
+    const persisted = beforeRestart.history.filter(({ role, content }) => role === 'user' && content.startsWith('Объясни журнал сборки:'));
+    assert.deepEqual(persisted.map(({ content }) => content), longMessages);
     if (process.platform === 'win32') {
       await page.getByRole('button', { name: 'Настройки', exact: true }).click();
       await page.evaluate(() => window.SettingsCenter.choose('models'));
@@ -168,11 +191,15 @@ async function main() {
       await form.getByRole('button', { name: 'Сохранить авторизацию' }).click();
       await page.locator('#engine-note').getByText('Настройки профиля сохранены').waitFor();
       assert.doesNotMatch(await fs.readFile(configFile, 'utf8'), /rotated-electron-fixture/);
-      await app.close();
-      app = await launch();
-      const reopened = await app.firstWindow();
-      assert.equal((await reopened.evaluate(() => window.api.invoke('engine:check'))).status.model, 'mock-model');
     }
+    await app.close();
+    app = await launch();
+    const reopened = await app.firstWindow();
+    await reopened.getByText('Чем помочь?').waitFor({ state: 'hidden' });
+    assert.equal((await reopened.evaluate(() => window.api.invoke('engine:check'))).status.model, 'mock-model');
+    const restored = await reopened.evaluate(() => window.api.invoke('app:ready'));
+    assert.deepEqual(restored.history.filter(({ role, content }) => role === 'user' && content.startsWith('Объясни журнал сборки:'))
+      .map(({ content }) => content), longMessages);
     console.log('SETTINGS-VOICE-ELECTRON PASS (искусственный аудиосигнал, ответы STT и LLM имитируются)');
   } finally {
     await app?.close();

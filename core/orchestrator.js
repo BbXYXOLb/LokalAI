@@ -5,6 +5,8 @@ const awaitingApproval = (code) => code?.startsWith('APPROVAL_') || code === 'TE
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 
+const { textError } = require('./input-budget');
+
 const defaults = Object.freeze({
   mode: 'agent', project: '', planner: 'local', maxTasks: 12, context: 12000,
   tokenBudget: 1000000, output: 2048, steps: 12, noProgress: 3, attempts: 2, parallel: 2, wallMinutes: 480, autoContinue: true, constraints: '', testCommand: '',
@@ -273,7 +275,9 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
     }
     config = settings(config);
-    const run = { id: taskId || randomUUID(), convId, workspaceId, workspaceKind, root, goal: requiredText(goal, 12000, 'цель'),
+    const invalidGoal = textError(goal);
+    if (invalidGoal) throw new Error(invalidGoal);
+    const run = { id: taskId || randomUUID(), convId, workspaceId, workspaceKind, root, goal,
       constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project,
       thinking: ['on', 'off'].includes(thinking) ? thinking : 'auto',
       config, providers, startedAt: Date.now(), activeSince: Date.now(), status: 'planning', tasks: [], decisions: [], errors: [], submissionId,

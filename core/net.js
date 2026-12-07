@@ -4,7 +4,7 @@ const http = require('http');
 const https = require('https');
 const { URL } = require('url');
 
-function httpJson(method, url, { headers = {}, body = null, timeoutMs = 15000 } = {}) {
+function httpJson(method, url, { headers = {}, body = null, timeoutMs = 15000, maxBytes = Infinity, signal } = {}) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const lib = u.protocol === 'https:' ? https : http;
@@ -15,9 +15,16 @@ function httpJson(method, url, { headers = {}, body = null, timeoutMs = 15000 } 
     );
     if (payload != null) reqHeaders['Content-Length'] = Buffer.byteLength(payload);
 
-    const req = lib.request(u, { method, headers: reqHeaders, timeout: timeoutMs }, (res) => {
+    const req = lib.request(u, { method, headers: reqHeaders, timeout: timeoutMs, signal }, (res) => {
       let data = '';
-      res.on('data', (c) => (data += c));
+      let bytes = 0;
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        bytes += Buffer.byteLength(chunk);
+        if (bytes > maxBytes) req.destroy(new Error('HTTP response exceeds the configured limit'));
+        else data += chunk;
+      });
+      res.on('error', reject);
       res.on('end', () => {
         let parsed;
         try {

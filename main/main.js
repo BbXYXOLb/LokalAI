@@ -22,6 +22,7 @@ const ollama = require('../core/ollama');
 const generation = require('../core/generation');
 const { retrySampling, badToolBatch } = require('../core/generation-loop');
 const modelNetwork = require('../core/model-network');
+const { textError, ipcError, providerContext } = require('../core/input-budget');
 const { createDelegation, route } = require('../core/provider-delegation');
 const remoteControl = require('../core/remote-control');
 const { createRegistry } = require('../core/tools/registry');
@@ -107,7 +108,7 @@ async function confirmProvider({ provider, model, text, signal }) {
   const result = await workspace.confirm({
     type: 'warning', title: 'Передача данных внешней модели',
     message: 'Отправить этот текст провайдеру ' + provider + ' (' + model + ')?',
-    detail: text,
+    detail: text.length > 12000 ? 'Объём отправляемого текста: ' + text.length + ' символов. Ниже начало текста.\n\n' + text.slice(0, 12000) : text,
     buttons: ['Отклонить', 'Отправить один раз'], defaultId: 0, cancelId: 0, noLink: true,
   }, signal);
   return result.response === 1 && !signal?.aborted;
@@ -288,7 +289,7 @@ function makeSummarizer(signal, activity, provider, settings) {
     if (settings && compress.estimateTokens([{ content: prompt }]) + maxTokens > settings.budget) {
       throw new Error('Вход сводки не помещается в рабочий бюджет');
     }
-    const opts = { maxTokens, temperature: 0, signal, provider, cachePrompt: settings?.cache, detectRepetition: settings?.repeatedText };
+    const opts = { maxTokens, contextBudget: settings?.budget, temperature: 0, signal, provider, cachePrompt: settings?.cache, detectRepetition: settings?.repeatedText };
     const r = activity ? await activity.modelCall(invoke, opts, { summary: true }) : await invoke(opts);
     return (r && r.content) || '';
   };
@@ -354,7 +355,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
   try {
     const cfg = config.getConfig();
     let compression = { did: false, before: 0, after: 0 };
-    const gen = generation.resolve(cfg, profile, provider ? null : currentSlotContext, remoteSafe);
+    const gen = generation.resolve(cfg, profile, provider ? providerContext(provider) : currentSlotContext, remoteSafe);
     if (projectFallback && !projectFallback.id) gen.checkpoints = false;
     activity.setLimit(gen.steps);
     const scope = remoteSafe ? null : projectFallback || projectPermissions.scope(projectPermissions.chat(convId).active);
@@ -400,7 +401,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
           const reply = await llm.chatStream(messages, {
             ...options,
             reasoningBudgetTokens: !provider && nativeReasoningBudget ? (options.thinking === 'off' ? 0 : 1024) : undefined,
-            provider,
+            provider, contextBudget: gen.budget,
             onDelta: (delta, full) => collect('content', delta, full),
             onReasoningDelta: (delta, full) => collect('reasoning', delta, full),
           });
@@ -449,7 +450,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       redactErrors: remoteSafe,
       safety: cfg.safety || {},
       limits: { ...cfg.limits, maxAgentSteps: gen.steps, maxToolResultChars: gen.toolChars },
-      generation: gen,
+      generation: gen, checkBudgetInTransport: true,
       signal: controller.signal,
       // Автоматическое сжатие контекста внутри цикла (ARCHITECTURE.md §4).
       compression: gen.compress ? {
@@ -834,12 +835,14 @@ function registerIpc() {
     if (input.action === 'clear') { store.clearIntent(convId); return { ok: true, mode }; }
     if (mode === 'direct') return { ok: true, mode };
     if (currentAbort || runningProject || engineSwitching || ollamaUpdating) return { ok: false, error: 'Дождитесь окончания активной задачи' };
-    const command = typeof input.command === 'string' ? input.command.trim() : '';
-    if (!command || command.length > 4000) return { ok: false, error: 'Введите команду до 4000 символов' };
+    const command = input.command;
+    const invalid = textError(command) || ipcError(input);
+    if (invalid) return { ok: false, error: invalid };
+
     if (['conversation', 'question', 'resume'].includes(chatIntent(command))) return { ok: true, mode, passthrough: true };
     const previous = saved?.workspaceId === workspaceId && input.action === 'reply' ? saved : null;
     const original = previous?.spec.original || command;
-    const answers = [...(previous?.answers || []), ...(previous ? [{ question: previous.spec.question, answer: command }] : [])].slice(-4);
+    const answers = [...(previous?.answers || []), ...(previous ? [{ question: previous.spec.question, answer: command }] : [])];
     const policy = readProjectSettings();
     const project = workspaceId ? projectPermissions.get(workspaceId) : null;
     const run = projectOrchestration.get(convId);
@@ -859,7 +862,7 @@ function registerIpc() {
     currentAbort = controller;
     try {
       const result = await telegramGate.gate(() => llm.chatStream(intent.prompt(original, context, answers, mode), {
-        signal: controller.signal, provider: null, maxTokens: 1800, thinking: 'off', temperature: 0.15, timeoutMs: 90000,
+        signal: controller.signal, provider: null, contextBudget: generation.resolve(cfg, input.profile, currentSlotContext).budget, maxTokens: 1800, thinking: 'off', temperature: 0.15, timeoutMs: 90000,
       }), { signal: controller.signal });
       controller.signal.throwIfAborted();
       if (result.finishReason === 'length') throw new Error('Техническое задание обрезано моделью');
@@ -877,7 +880,7 @@ function registerIpc() {
       store.saveIntent(convId, draft);
       return { ok: true, mode, draft };
     } catch (error) {
-      if (!controller.signal.aborted && error.code === engineHttp.code) return { ok: false, code: error.code, error: error.message };
+      if (!controller.signal.aborted && [engineHttp.code, 'INPUT_BUDGET'].includes(error.code)) return { ok: false, code: error.code, error: error.message };
       return { ok: false, error: controller.signal.aborted ? 'Интерпретация отменена' : 'Модель не сформировала корректное техническое задание' };
     } finally { if (currentAbort === controller) currentAbort = null; }
   });
@@ -1394,7 +1397,7 @@ function registerIpc() {
       if (store && convId && userText && !conversationOnly) deleteAgentResume(convId);
       const cfg = config.getConfig();
       const profile = payload.profile;
-      const gen = generation.resolve(cfg, profile, provider ? null : currentSlotContext, remoteSafe);
+      const gen = generation.resolve(cfg, profile, provider ? providerContext(provider) : currentSlotContext, remoteSafe);
       const localOllama = !provider && ollama.enabled(cfg.engine);
       const caps = localOllama ? await ollama.capabilities(cfg.engine) : null;
       const nativeTools = !!provider || (!cfg.engine.localGguf && (!localOllama || caps?.tools === true));
@@ -1463,7 +1466,6 @@ function registerIpc() {
         return { ...r, ...(modelNotice ? { modelNotice } : {}) };
       }
       // Обычный стриминг (агент выключен или инструменты не собраны).
-      if (!lan && compress.estimateTokens(msgs) > gen.input) throw new Error('Входной бюджет исчерпан; сократите историю или увеличьте контекст');
       if (vision) {
         const lastUser = msgs.findLastIndex(({ role }) => role === 'user');
         msgs = msgs.map((message, index) => index === lastUser ? { ...message, content: [
@@ -1491,7 +1493,7 @@ function registerIpc() {
       const sampling = lan ? { temperature: payload.temperature, maxTokens: payload.maxTokens } : generation.sampling(gen);
       try {
         for (;;) {
-          result = await activity.modelCall((opts) => llm.chatStream(msgs, { ...opts, provider }), {
+          result = await activity.modelCall((opts) => llm.chatStream(msgs, { ...opts, provider, contextBudget: gen.budget }), {
             ...retrySampling(sampling, retries),
             ...(withoutThinking ? { thinking: 'off' } : {}),
             reasoningBudgetTokens: !provider && nativeReasoningBudget ? (withoutThinking || sampling.thinking === 'off' ? 0 : 1024) : undefined,
@@ -1547,7 +1549,7 @@ function registerIpc() {
       };
     } catch (e) {
       if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
-      if (e.code === engineHttp.code) return { ok: false, code: e.code, error: e.message, convId };
+      if ([engineHttp.code, 'INPUT_BUDGET'].includes(e.code)) return { ok: false, code: e.code, error: e.message, convId };
       const diagnostic = diagnose(e, e.phase || 'submission', { convId });
       return { ok: false, error: diagnostic.message, diagnostic, convId };
     } finally {
@@ -1649,6 +1651,12 @@ function registerIpc() {
 
   handle('chat:send', async (evt, payload) => {
     if (!fromMainFrame(evt)) return { ok: false, error: 'Недоступно' };
+    const list = payload?.messages;
+    if (!Array.isArray(list) || list.length > 4096 || list.at(-1)?.role !== 'user') {
+      return { ok: false, error: 'Запрос должен содержать сообщение пользователя и до 4096 сообщений истории' };
+    }
+    const invalid = textError(list.at(-1).content) || ipcError(payload);
+    if (invalid) return { ok: false, error: invalid };
     if (browserChanging || remoteChanging || ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь применения настроек' };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется' };
     const controller = new AbortController();
@@ -1658,7 +1666,7 @@ function registerIpc() {
     try {
       const remoteSafe = remoteConversation(convId);
       const last = Array.isArray(payload?.messages) ? payload.messages.findLast((message) => message?.role === 'user') : null;
-      const routed = !remoteSafe && typeof last?.content === 'string' ? route(last.content) : null;
+      const routed = !remoteSafe && typeof last?.content === 'string' ? route(last.content.trimStart()) : null;
       if (routed && !routed.text.trim()) return { ok: false, error: 'Введите текст после @' + routed.id };
       if (routed && routed.id !== 'local' && (providerTest || payload.attachments?.length)) {
         return { ok: false, error: providerTest ? 'Дождитесь проверки провайдера' : 'Прямой запрос поддерживает только текст' };
@@ -2247,7 +2255,11 @@ function initDb() {
         providerReady: (id) => delegation?.providers().find((provider) => provider.id === id)?.ready ?? false,
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),
         async external(convId, provider, text, signal, used) {
-          const registry = createRegistry().addMany(delegationTools(convId, signal, used).tools);
+          const turn = delegationTools(convId, signal, used);
+          const ask = turn.tools.find(({ name }) => name === 'delegate.ask');
+          if (!ask) throw new Error('Делегирование отключено');
+          // Keep the existing tool policies and confirmation for planning, while allowing a full specification.
+          const registry = createRegistry().register({ ...ask, run: ({ provider, text }) => turn.plan(provider, text) });
           const result = await workspace.turn(convId).tools(registry, signal).call('delegate.ask', { provider, text });
           if (!result.ok) throw Object.assign(new Error(result.error), { code: result.code });
           return result.result;
