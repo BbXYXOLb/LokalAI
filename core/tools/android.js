@@ -95,8 +95,35 @@ function explainBuild(args, scope) {
   return null;
 }
 
+const wrapperName = () => process.platform === 'win32' ? 'gradlew.bat' : 'gradlew';
+function localGradleTask(command) {
+  return /^lokalai-android-local (apk|unit)$/.exec(command)?.[1] || null;
+}
+
 function localGradleArgs(task) {
-  return ['--offline', '--no-daemon', task === 'apk' ? ':app:assembleDebug' : ':app:testDebugUnitTest'];
+  return ['--offline', '--no-daemon', task === 'apk' ? 'assembleDebug' : 'testDebugUnitTest'];
+}
+
+function localBuildProblem(scope, inspect = discover) {
+  const tool = 'android.local_gradle';
+  if (!scope?.id || !scope.permissions().includes('terminal') || !scope.permissions().includes('read')) {
+    return blocker('approval', 'Локальной сборке нужны разрешения чтения и терминала для этого проекта',
+      { tool, permission: 'read + terminal' });
+  }
+  for (const name of [wrapperName(), 'gradle/wrapper/gradle-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties']) {
+    try {
+      const stat = fs.lstatSync(scope.check(name, 'read'), { throwIfNoEntry: false });
+      if (stat?.isFile() && stat.nlink === 1) continue;
+    } catch { /* The same workspace policy is checked again after approval. */ }
+    return blocker('androidLocalWrapper', 'Файл Gradle Wrapper отсутствует, недоступен или является ссылкой: ' + name,
+      { tool, component: name });
+  }
+  const host = inspect();
+  if (!host.java || !host.sdk) {
+    const component = !host.java ? 'JDK' : 'Android SDK';
+    return blocker('androidLocalToolchain', 'Локальная сборка требует установленный ' + component, { tool, component });
+  }
+  return null;
 }
 
 function createAndroidTools({ scope, root, runBuild = runIsolatedTest, probeImage = inspectAndroidImage }) {
@@ -219,15 +246,10 @@ function createAndroidTools({ scope, root, runBuild = runIsolatedTest, probeImag
         if (context.manualApproved !== true) throw blocked(blocker('approval', 'Локальная сборка требует ручного подтверждения точной команды',
           { tool: 'android.local_gradle', permission: 'ручное подтверждение', alternatives: ['android.gradle'] }));
         scope.check('.', 'terminal');
-        const host = discover();
-        if (!host.java || !host.sdk) throw blocked(blocker('incompatible', 'Для локальной сборки нужны JDK и Android SDK',
-          { tool: 'android.local_gradle', component: !host.java ? 'JDK' : 'Android SDK' }));
+        const problem = localBuildProblem(scope);
+        if (problem) throw blocked(problem);
         const win = process.platform === 'win32';
-        const launcher = win ? 'gradlew.bat' : 'gradlew';
-        for (const name of [launcher, 'gradle/wrapper/gradle-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties']) {
-          const stat = fs.lstatSync(scope.check(name, 'read'));
-          if (!stat.isFile() || stat.nlink !== 1) throw new Error('Gradle Wrapper отсутствует или является ссылкой');
-        }
+        const launcher = wrapperName();
         const args = localGradleArgs(task);
         const binary = win ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe') : scope.check(launcher, 'read');
         const argv = win ? ['/d', '/c', '.\\gradlew.bat', ...args] : args;
@@ -365,4 +387,4 @@ function createAndroidTools({ scope, root, runBuild = runIsolatedTest, probeImag
   return tools;
 }
 
-module.exports = { createAndroidTools, discover, detect, planBuild, explainBuild };
+module.exports = { createAndroidTools, discover, detect, planBuild, explainBuild, localGradleTask, localBuildProblem };

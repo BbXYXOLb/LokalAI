@@ -40,7 +40,9 @@ test('project policy keeps physical installation and APK export separate from em
   const tool = (name) => tools.find((entry) => entry.name === 'android.' + name);
   assert.equal(tool('emulator_start').projectPolicy(), false);
   assert.throws(() => manager.setAndroidPolicy(id, { image: 'mutable:latest', emulator: true,
-    physicalInstall: false, exportApk: false }), /ID образа/);
+    physicalInstall: false, exportApk: false }), { code: 'ANDROID_POLICY_IMAGE_INVALID' });
+  assert.throws(() => manager.setAndroidPolicy(id, { image: '', emulator: true,
+    physicalInstall: false, exportApk: false }), { code: 'ANDROID_POLICY_IMAGE_REQUIRED' });
   manager.setAndroidPolicy(id, { image, emulator: true, physicalInstall: false, exportApk: false });
   assert.equal(createWorkspacePermissions(permissions).scope(id).androidPolicy().emulator, true);
   assert.equal(tool('emulator_start').projectPolicy(), true);
@@ -150,4 +152,12 @@ test('Docker readiness distinguishes failed engine, nonexistent image and Linux 
   const mismatch = await inspectAndroidImage(docker, local);
   assert.equal(mismatch.code, 'DOCKER_IMAGE_INCOMPATIBLE');
   assert.match(mismatch.component, /Android SDK/);
+});
+
+test('local verification selects fixed Gradle tasks and rejects trailing commands', () => {
+  const { localGradleTask } = require('../core/tools/android');
+  assert.equal(localGradleTask('lokalai-android-local apk'), 'apk');
+  assert.equal(localGradleTask('lokalai-android-local unit'), 'unit');
+  for (const command of ['lokalai-android-local apk & dir', 'lokalai-android-local unit --init-script rogue',
+    'lokalai-android-local installRelease', 'gradlew.bat assembleDebug']) assert.equal(localGradleTask(command), null);
 });

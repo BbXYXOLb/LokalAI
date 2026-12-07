@@ -1162,6 +1162,10 @@ async function refreshProjectPermissions(input) {
   const id = conversation;
   const result = await invoke('project:permissions', input);
   if (!result?.projects || id !== conversation || request !== projectRequest) return;
+  if (!result.ok && input?.action === 'android-policy') {
+    $('#project-status').textContent = result.error;
+    return;
+  }
   directoryState = { ...result, ok: true };
   if (input && previous !== result.active) await restoreIntent();
   const displayName = (dir) => dir.root.split(/[\\/]/).at(-1);
@@ -1254,7 +1258,7 @@ async function refreshProjectPermissions(input) {
       field.append(input);
       androidPanel.append(field);
     }
-    const imageLabel = element('label', '', 'Локальный образ Android (sha256)');
+    const imageLabel = element('label', '', 'ID Docker-образа для эмулятора (sha256)');
     const image = element('input');
     image.value = dir.androidPolicy?.image || '';
     imageLabel.append(image);
