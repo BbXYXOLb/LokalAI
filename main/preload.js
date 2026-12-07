@@ -97,6 +97,16 @@ const ON_CHANNELS = ['engine:phase', 'voice:command', 'updates:state', 'diagnost
 contextBridge.exposeInMainWorld('api', {
   invoke(ch, payload) {
     if (!INVOKE_CHANNELS.includes(ch)) return Promise.reject(new Error('channel: ' + ch));
+    if (['chat:send', 'intent:compile'].includes(ch)) {
+      try {
+        const json = JSON.stringify(payload) || '';
+        if (json.length > 8 * 1024 * 1024 || new TextEncoder().encode(json).length > 8 * 1024 * 1024) {
+          return Promise.resolve({ ok: false, error: 'Запрос превышает защитный предел 8 МиБ вместе с историей и вложениями.' });
+        }
+      } catch {
+        return Promise.resolve({ ok: false, error: 'Некорректный формат запроса' });
+      }
+    }
     return ipcRenderer.invoke(ch, payload);
   },
   send(ch) {

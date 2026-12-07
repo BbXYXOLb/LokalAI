@@ -247,7 +247,7 @@ function createAgent(opts = {}) {
           try { opts.onCompressed?.(prepared.summary || ''); } catch { /* telemetry only */ }
         }
       }
-      if (generation && compress.estimateTokens(messages) + schemaTokens > generation.input) {
+      if (generation && !opts.checkBudgetInTransport && compress.estimateTokens(messages) + schemaTokens > generation.input) {
         return finish(lastContent, 'llm-error', new Error('Входной бюджет исчерпан; сократите историю или увеличьте контекст'));
       }
       // Optional durable checkpoint for alternate interfaces (complete protocol messages only).

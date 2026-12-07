@@ -586,3 +586,40 @@ test('autonomous recovery verifies the saved stage without repeating its writes 
   assert.equal(expired.status, 'paused');
   assert.deepEqual(calls, ['verify:check', 'integration']);
 });
+
+test('техническое задание на 100000 символов сохраняется и доходит до автономного планировщика', async (t) => {
+  const root = fs.mkdtempSync(path.join(tempRoot, 'lokalai-long-project-'));
+  const permissions = require('../core/workspace-permissions').createWorkspacePermissions(path.join(root, '.permissions.json'));
+  const workspaceId = permissions.add(root);
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(root, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, workspaceId);
+  permissions.set(workspaceId, { read: true, list: true, edit: true, create: true });
+  const prefix = 'Реализуй приложение. ';
+  const suffix = ' Конец';
+  const goal = prefix + 'x'.repeat(100000 - prefix.length - suffix.length) + suffix;
+  let stageCalls = 0;
+  const service = createProjectOrchestration({
+    store, workspacePermissions: permissions, tools: (_, registry) => registry,
+    context: () => 131072, providers: () => ({ providers: [] }),
+    model: { async local(messages, opts) {
+      if (!opts.tools) {
+        assert.equal(opts.contextBudget, 131072);
+        assert.ok(messages[0].content.includes(JSON.stringify(goal)));
+        return { content: JSON.stringify({ tasks: [step('long')] }) };
+      }
+      assert.equal(JSON.parse(messages.find(({ role }) => role === 'user').content).goal, goal);
+      if (++stageCalls === 1) return { toolCalls: [{ id: 'write', name: 'fs.write',
+        arguments: { path: 'long.txt', content: 'Готово' } }] };
+      return { content: 'Готово' };
+    } },
+  });
+  const run = await service.start({ convId, workspaceId, root, goal,
+    config: settings({ mode: 'autonomous' }), providers: [] });
+  assert.equal(run.status, 'paused');
+  assert.equal(store.getOrchestration(convId).goal, goal);
+  const completed = await service.resume(convId);
+  assert.equal(completed.status, 'done');
+  assert.equal(fs.readFileSync(path.join(root, 'long.txt'), 'utf8'), 'Готово');
+});

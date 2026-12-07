@@ -4,6 +4,9 @@ const http = require('http');
 const https = require('https');
 const { createHash } = require('node:crypto');
 const engineHttp = require('./engine-http');
+const net = require('./net');
+const { estimateTokens } = require('./compress');
+const { providerContext, budgetError } = require('./input-budget');
 const ollama = require('./ollama');
 const structuredTools = require('./ollama-structured-tools');
 const { repeated, createLoopDetector } = require('./generation-loop');
@@ -499,7 +502,44 @@ async function withOllama(send, messages, options) {
   }
 }
 
-function chatComplete(messages, opts = {}) { return withOllama(rawChatComplete, messages, opts); }
-function chatStream(messages, opts = {}) { return withOllama(rawChatStream, messages, opts); }
+async function checkInput(messages, opts = {}) {
+  const engine = eng();
+  const provider = opts.provider;
+  const capacity = provider ? providerContext(provider) : engine.contextSize || 32768;
+  const budget = provider ? Math.min(opts.contextBudget || capacity, capacity) : opts.contextBudget || capacity;
+  const reserve = Math.max(opts.reserveTokens || 0, opts.maxTokens || 0) || Math.min(8192, Math.floor(budget / 2));
+  const limit = Math.max(0, budget - reserve);
+  const tools = opts.tools?.length ? [{ role: 'system', content: JSON.stringify(opts.tools) }] : [];
+  let used = estimateTokens([...messages, ...tools]);
+  if (!provider && !engine.external && !ollama.enabled(engine) && used > Math.min(12000, limit * .75) &&
+      messages.every(({ content }) => typeof content === 'string')) {
+    // Older llama.cpp servers may lack these endpoints. Keep the estimate in that case.
+    const options = { headers: engineHttp.headers(engine), timeoutMs: 3000, signal: opts.signal, maxBytes: 16 * 1024 * 1024 };
+    try {
+      const template = await net.httpJson('POST', engineHttp.endpoint(engine) + '/apply-template', {
+        ...options, body: { messages, tools: opts.tools, chat_template_kwargs: ['on', 'off'].includes(opts.thinking) ?
+          { enable_thinking: opts.thinking === 'on' } : undefined },
+      });
+      if (template.status === 200 && typeof template.data?.prompt === 'string') {
+        const tokenizer = await net.httpJson('POST', engineHttp.endpoint(engine) + '/tokenize', {
+          ...options, body: { content: template.data.prompt, add_special: false, parse_special: true },
+        });
+        if (tokenizer.status === 200 && Array.isArray(tokenizer.data?.tokens)) used = tokenizer.data.tokens.length;
+      }
+    } catch { /* Optional tokenizer; generation still uses the normal authenticated API. */ }
+  }
+  (opts.signal?.signal || opts.signal)?.throwIfAborted?.();
+  if (used > limit) throw budgetError(used, limit);
+}
+
+async function chatComplete(messages, opts = {}) {
+  await checkInput(messages, opts);
+  return withOllama(rawChatComplete, messages, opts);
+}
+
+async function chatStream(messages, opts = {}) {
+  await checkInput(messages, opts);
+  return withOllama(rawChatStream, messages, opts);
+}
 
 module.exports = { health, listModels, chatComplete, chatStream };

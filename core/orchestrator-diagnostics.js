@@ -27,7 +27,7 @@ const workspaceMessages = {
   SANDBOX_INVALID: 'Путь встроенной песочницы указывает на ссылку или на объект, который не является каталогом.',
 };
 const codes = new Set([...Object.keys(workspaceMessages), 'EACCES', 'EPERM', 'ENOENT', 'ACCESS_DENIED', 'ENOSPC', 'ERR_SQLITE_ERROR',
-  'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED']);
+  'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'INPUT_BUDGET']);
 
 function report(error, phase, { convId, taskId } = {}) {
   const err = error instanceof Error ? error : new Error('Rejected operation');
@@ -52,6 +52,7 @@ function report(error, phase, { convId, taskId } = {}) {
   const exception = names.has(err.name) ? err.name : 'Error';
   const approval = code?.startsWith('APPROVAL_') || code === 'TERMINAL_SCOPE';
   const message = workspaceMessages[code] || (approval ? 'Для продолжения проверьте разрешения проекта и повторите этап или проверку.' :
+    code === 'INPUT_BUDGET' ? 'Промпт превышает доступный контекст модели с учётом резерва ответа.' :
     code === 'ENGINE_AUTH_REQUIRED' ? 'Проверьте API-ключ llama-server в настройках активного профиля.' :
     code === 'PROJECT_BUDGET' ? 'Исчерпан общий бюджет токенов проекта.' : messages[phase]);
   return { id, component: phase === 'ipc' ? 'Electron IPC' : phase === 'workspace' ? 'Workspace Manager' :

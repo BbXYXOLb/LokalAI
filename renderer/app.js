@@ -98,6 +98,7 @@ function displayHistory(data) {
   $('#input').value = '';
   failedSubmission = null;
   try { $('#input').value = localStorage.getItem(draftKey(conversation)) || ''; } catch { /* Optional draft storage. */ }
+  updateMessageSize();
   const chatHistory = history.filter((m) => m.role === 'user' || m.role === 'assistant');
   rows = chatHistory.flatMap((m) => {
     const intermediate = m.role === 'assistant' && Array.isArray(m.meta?.intermediateReplies)
@@ -301,9 +302,9 @@ let intentDraft = null;
 let compilingIntent = false;
 let voiceTurn = false;
 
-function describeSpec(spec) {
+function describeSpec(spec, answers = []) {
   const fields = [
-    ['Исходная команда', spec.original], ['Цель', spec.goal], ['Требования', spec.requirements],
+    ['Исходная команда', spec.original], ['Уточнения пользователя', answers.map(({ question, answer }) => question + '\n' + answer)], ['Цель', spec.goal], ['Требования', spec.requirements],
     ['Ограничения проекта', spec.context.constraints], ['Рабочий проект', spec.context.project],
     ['Допущения', spec.assumptions], ['Артефакты', spec.artifacts], ['Критерии', spec.criteria],
     ['Этапы', spec.stages.map((stage, index) => (index + 1) + '. ' + stage.title +
@@ -321,7 +322,7 @@ function showIntent(draft) {
   $('#intent-question').textContent = [draft?.spec.question, draft?.blocker?.reason, draft?.blocker?.action].filter(Boolean).join(' · ');
   $('#intent-readiness').hidden = !draft?.blocker;
   $('#intent-fix-settings').hidden = !draft?.blocker;
-  $('#intent-spec').value = draft ? describeSpec(draft.spec) : '';
+  $('#intent-spec').value = draft ? describeSpec(draft.spec, draft.answers) : '';
   $('#intent-context').textContent = draft ? JSON.stringify(draft.spec.context, null, 2) : '';
   $('#intent-accept').hidden = !!(draft?.spec.question || draft?.blocker);
 }
@@ -344,18 +345,20 @@ async function compileIntent(command) {
   status('Уточняю намерение…');
   try {
     const reply = !!intentDraft;
-    const result = await invoke('intent:compile', { action: reply ? 'reply' : 'compile', command });
-    if (chatId !== conversation || field.value.trim() !== command) return false;
+    const result = await invoke('intent:compile', { action: reply ? 'reply' : 'compile', command, profile: $('#generation-chat-profile').value });
+    if (chatId !== conversation || field.value !== command) return false;
     if (!result.ok) { notify(result.error || 'Интерпретация недоступна'); return false; }
     if (!result.draft) return result.passthrough ? 'passthrough' : true;
     showIntent(result.draft);
     if (result.draft.spec.question) {
       field.value = '';
+      updateMessageSize();
       if (voiceTurn) window.LokalVoice.speak(result.draft.spec.question);
       return false;
     }
     if (result.mode !== 'auto' || result.draft.blocker) {
       field.value = '';
+      updateMessageSize();
       if (voiceTurn) window.LokalVoice.speak(result.draft.spec.goal);
       return false;
     }
@@ -459,26 +462,27 @@ async function voiceCommand(text, spoken = true) {
 async function send(continuation = false, retry, approvedIntent = false) {
   if (compilingIntent || activeTurn || switching || readingFiles || (remote && remoteReadOnly)) return;
   const input = $('#input');
-  let draft = input.value.trim();
+  let draft = input.value;
   let intentKind;
   const files = attachments;
-  if (!continuation && !retry && !files.length && !remote && intentMode !== 'direct' && (draft || approvedIntent) && !/^@[\w-]+(?:\s|$)/.test(draft)) {
+  if (!continuation && !retry && !files.length && !remote && intentMode !== 'direct' && (draft.trim() || approvedIntent) && !/^@[\w-]+(?:\s|$)/.test(draft.trimStart())) {
     if (!approvedIntent && window.VoiceLanguage.control(draft)) {
       input.value = '';
+      updateMessageSize();
       return voiceCommand(draft, voiceTurn);
     }
     const interpretation = approvedIntent || await compileIntent(draft);
     if (!interpretation) return;
     if (intentDraft && interpretation !== 'passthrough') {
-      draft = $('#intent-spec').value.trim();
-      if (!draft || draft.length > 12000 || intentDraft.spec.question || intentDraft.blocker) return;
+      draft = $('#intent-spec').value;
+      if (!draft.trim() || intentDraft.spec.question || intentDraft.blocker) return;
       intentKind = intentDraft.spec.kind;
       await invoke('intent:compile', { action: 'clear' });
       $('#intent-card').open = false;
       intentDraft = null;
     }
   }
-  if (!retry && (continuation ? !resumable : !draft && !files.length)) return;
+  if (!retry && (continuation ? !resumable : !draft.trim() && !files.length)) return;
   const text = continuation ? '⟳ Продолжить выполнение' : [
     draft,
     ...files.map((file) => file.src ? 'Приложено изображение для просмотра: ' + file.name :
@@ -497,6 +501,7 @@ async function send(continuation = false, retry, approvedIntent = false) {
   resumable = false;
   if (!continuation) {
     input.value = '';
+    updateMessageSize();
     attachments = [];
     showAttachmentList();
   }
@@ -553,6 +558,7 @@ async function send(continuation = false, retry, approvedIntent = false) {
   scheduleTaskProgress();
   resumable = !!result.resumable;
   syncControls();
+  updateMessageSize();
   const loopSources = { content: 'ответ', reasoning: 'рассуждение' };
   const loopSource = result.loopChannel?.startsWith('tool:') ? 'аргументы инструмента' : loopSources[result.loopChannel];
   const retryNote = result.retries ? ' · повторов: ' + result.retries : '';
@@ -1505,6 +1511,13 @@ $('#jump-end').onclick = () => chat.jump(true);
 $('#btn-send').onclick = () => send();
 $('#btn-continue').onclick = () => send(true);
 $('#btn-abort').onclick = stop;
+function updateMessageSize() {
+  const size = $('#input').value.length;
+  const format = new Intl.NumberFormat('ru');
+  $('#message-size').textContent = size ?
+    format.format(size) + ' симв. · ≈ ' + format.format(Math.ceil(size / 3) + 8) + ' ток.' : '';
+}
+$('#input').addEventListener('input', updateMessageSize);
 $('#input').onkeydown = (e) => {
   if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
   e.preventDefault();
@@ -1659,7 +1672,7 @@ $('#model-example').onclick = () => {
   const field = $('#model-settings-json');
   try {
     const settings = JSON.parse(field.value);
-    const example = { id: 'deepseek', url: 'https://api.deepseek.com', model: 'deepseek-chat', keyEnv: 'LOKALAI_DEEPSEEK_KEY' };
+    const example = { id: 'deepseek', url: 'https://api.deepseek.com', model: 'deepseek-chat', contextSize: 131072, keyEnv: 'LOKALAI_DEEPSEEK_KEY' };
     if (!settings.providers.some((p) => p.id === example.id)) settings.providers.push(example);
     field.value = JSON.stringify(settings, null, 2);
     $('#model-settings-status').textContent = 'Добавлен пример провайдера. Проверьте URL, модель и имя переменной с ключом.';
