@@ -1156,11 +1156,21 @@ function projectControls() {
   $('#project-chat-select').disabled = disabled;
 }
 let projectRequest = 0;
+const androidDrafts = new Map();
+const androidExpanded = new Set();
+
+function androidDraftKey(id, section) { return id + ':' + section; }
 async function refreshProjectPermissions(input) {
   const request = ++projectRequest;
   const previous = directoryState?.active;
   const id = conversation;
+  const draftKey = input?.action === 'android-policy' ? androidDraftKey(input.id, input.section) : null;
   const result = await invoke('project:permissions', input);
+  if (draftKey && result?.ok && androidDrafts.get(draftKey) === input.policy) androidDrafts.delete(draftKey);
+  if (result?.ok && input?.action === 'remove') {
+    androidExpanded.delete(input.id);
+    for (const section of ['local', 'docker']) androidDrafts.delete(androidDraftKey(input.id, section));
+  }
   if (!result?.projects || id !== conversation || request !== projectRequest) return;
   if (!result.ok && input?.action === 'android-policy') {
     $('#project-status').textContent = result.error;
@@ -1174,7 +1184,7 @@ async function refreshProjectPermissions(input) {
     new Option(displayName(dir) + (dir.available ? '' : ' · недоступен'), dir.id)));
   select.value = result.active || '';
   $('#project-chat-path').textContent = result.active ? result.projects.find((dir) => dir.id === result.active)?.root || '' : result.sandbox?.root || '';
-  $('#project-status').textContent = result.error || '';
+  $('#project-status').textContent = result.error || (draftKey ? 'Разрешения Android сохранены' : '');
   if (result.error && $('#page-project-permissions').hidden) notify(result.error);
   const root = $('#project-permission-list');
   root.replaceChildren(...result.projects.map((dir) => {
@@ -1246,27 +1256,63 @@ async function refreshProjectPermissions(input) {
       action: 'approve-command', id: dir.id, cmd: command.value, cwd: cwd.value || '.',
     }));
     const androidPanel = element('details');
+    androidPanel.open = androidExpanded.has(dir.id);
+    androidPanel.ontoggle = () => {
+      if (!androidPanel.isConnected) return;
+      if (androidPanel.open) androidExpanded.add(dir.id);
+      else androidExpanded.delete(dir.id);
+    };
     androidPanel.append(element('summary', '', 'Разрешения Android'));
-    const androidInputs = {};
-    for (const [key, title] of Object.entries({ emulator: 'Изолированный эмулятор', physicalInstall: 'Установка на физическое устройство с подтверждением',
-      exportApk: 'Экспорт APK в проект' })) {
-      const field = element('label', '', title);
-      const input = element('input');
-      input.type = 'checkbox';
-      input.checked = dir.androidPolicy?.[key] === true;
-      androidInputs[key] = input;
-      field.append(input);
-      androidPanel.append(field);
+
+    function androidSection(section, heading, captions, buttonText) {
+      const group = element('fieldset');
+      group.append(element('legend', '', heading));
+      const key = androidDraftKey(dir.id, section);
+      const saved = androidDrafts.get(key) || dir.androidPolicy || {};
+      const inputs = {};
+      for (const [flag, caption] of Object.entries(captions)) {
+        const label = element('label', '', caption);
+        const input = element('input');
+        input.type = 'checkbox';
+        input.checked = flag === 'localGradle' ? saved[flag] !== false : saved[flag] === true;
+        inputs[flag] = () => input.checked;
+        label.append(input);
+        group.append(label);
+      }
+      if (section === 'docker') {
+        const label = element('label', '', 'ID Docker-образа для эмулятора (sha256)');
+        const input = element('input');
+        input.value = saved.image || '';
+        inputs.image = () => input.value;
+        label.append(input);
+        group.append(label);
+      }
+      const read = () => Object.fromEntries(Object.entries(inputs).map(([field, value]) => [field, value()]));
+      group.oninput = () => androidDrafts.set(key, read());
+      const save = element('button', '', buttonText);
+      save.type = 'button';
+      save.onclick = () => run(() => {
+        const policy = read();
+        if (section === 'docker') policy.image = policy.image.trim();
+        androidDrafts.set(key, policy);
+        return refreshProjectPermissions({ action: 'android-policy', id: dir.id, section, policy });
+      });
+      group.onkeydown = (event) => {
+        if (event.key === 'Enter' && event.target instanceof HTMLInputElement && event.target.type === 'text') {
+          event.preventDefault();
+          save.click();
+        }
+      };
+      group.append(save);
+      androidPanel.append(group);
     }
-    const imageLabel = element('label', '', 'ID Docker-образа для эмулятора (sha256)');
-    const image = element('input');
-    image.value = dir.androidPolicy?.image || '';
-    imageLabel.append(image);
-    const saveAndroid = element('button', '', 'Сохранить разрешения Android');
-    saveAndroid.type = 'button';
-    saveAndroid.onclick = () => run(() => refreshProjectPermissions({ action: 'android-policy', id: dir.id,
-      policy: { image: image.value.trim(), ...Object.fromEntries(Object.entries(androidInputs).map(([key, input]) => [key, input.checked])) } }));
-    androidPanel.append(imageLabel, saveAndroid);
+
+    androidSection('local', 'Локальный Gradle, APK и устройства', {
+      localGradle: 'Локальный Gradle с подтверждением',
+      physicalInstall: 'Установка на физическое устройство с подтверждением',
+      exportApk: 'Экспорт APK в проект',
+    }, 'Сохранить локальные разрешения Android');
+    androidSection('docker', 'Эмулятор Docker', { emulator: 'Изолированный эмулятор' }, 'Сохранить настройки эмулятора');
     card.append(fields, save, open, remove, trust, reset, terminalLabel, commandLabel, cwdLabel, approve, androidPanel);
     return card;
   }));

@@ -110,19 +110,26 @@ function createWorkspacePermissions(file) {
     if (!get(id) || !['confirm', 'approved-only'].includes(policy)) throw new Error('Недопустимая политика терминала');
     update(() => { get(id).terminalPolicy = policy; });
   }
-  function setAndroidPolicy(id, value) {
+  function setAndroidPolicy(id, value, section) {
     const reject = (code) => { throw Object.assign(new Error(code), { code }); };
-    if (!get(id)) reject('WORKSPACE_UNREGISTERED');
-    if (!value || ['emulator', 'physicalInstall', 'exportApk'].some((key) => typeof value[key] !== 'boolean')) {
-      reject('ANDROID_POLICY_INVALID');
+    const project = get(id);
+    if (!project) reject('WORKSPACE_UNREGISTERED');
+    if (!value || ![undefined, 'local', 'docker'].includes(section)) reject('ANDROID_POLICY_INVALID');
+    const policy = { ...project.androidPolicy };
+    if (section !== 'docker') {
+      const flags = section === 'local' ? ['localGradle', 'physicalInstall', 'exportApk'] : ['physicalInstall', 'exportApk'];
+      if (flags.some((key) => typeof value[key] !== 'boolean')) reject('ANDROID_POLICY_INVALID');
+      for (const key of flags) policy[key] = value[key];
     }
-    const image = value.image ?? '';
-    if (image !== '' && (typeof image !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(image))) reject('ANDROID_POLICY_IMAGE_INVALID');
-    if (value.emulator && !image) reject('ANDROID_POLICY_IMAGE_REQUIRED');
-    try {
-      update(() => { get(id).androidPolicy = { image, emulator: value.emulator,
-        physicalInstall: value.physicalInstall, exportApk: value.exportApk }; });
-    } catch (error) {
+    if (section !== 'local') {
+      if (typeof value.emulator !== 'boolean') reject('ANDROID_POLICY_INVALID');
+      const image = value.image ?? '';
+      if (image !== '' && (typeof image !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(image))) reject('ANDROID_POLICY_IMAGE_INVALID');
+      if (value.emulator && !image) reject('ANDROID_POLICY_IMAGE_REQUIRED');
+      Object.assign(policy, { image, emulator: value.emulator });
+    }
+    try { update(() => { project.androidPolicy = policy; }); }
+    catch (error) {
       throw Object.assign(new Error('Не удалось записать правила Android', { cause: error }), { code: 'ANDROID_POLICY_SAVE_FAILED' });
     }
   }

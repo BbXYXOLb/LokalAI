@@ -67,8 +67,59 @@ async function main() {
     const configFile = path.join(appRoot, 'config', 'config.json');
     const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
     Object.assign(config.engine, { autoStart: false, port: server.address().port, modelId: 'fixture' });
-    config.orchestration = { mode: 'autonomous', testCommand: 'lokalai-android-local apk' };
+    config.orchestration = { mode: 'autonomous' };
     await fs.writeFile(configFile, JSON.stringify(config));
+    app = await launch();
+    const window = await app.firstWindow();
+    await window.getByText('Чем помочь?').waitFor();
+    const added = await window.evaluate((root) => window.api.invoke('project:permissions', { action: 'add', root }), project);
+    assert.equal(added.active, null);
+    const { id } = added.projects[0];
+    assert.equal(added.projects[0].available, true);
+    async function openSettings(page) {
+      await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+      await page.evaluate(() => window.SettingsCenter.choose('projects'));
+      await page.getByRole('button', { name: 'Рабочие директории', exact: true }).click();
+      const card = page.locator('#project-permission-list form');
+      const panel = card.getByText('Разрешения Android', { exact: true });
+      if (!await panel.evaluate((element) => element.parentElement.open)) await panel.click();
+      return card;
+    }
+    const card = await openSettings(window);
+    await card.getByLabel('Изолированный эмулятор').check();
+    await card.getByRole('button', { name: 'Сохранить настройки эмулятора' }).click();
+    await window.getByText(/Для изолированного эмулятора укажите ID Docker-образа/).waitFor();
+    await card.getByLabel('Локальный Gradle с подтверждением').uncheck();
+    await card.getByLabel('Локальный Gradle с подтверждением').check();
+    await card.getByLabel('Экспорт APK в проект').check();
+    await card.getByLabel('Установка на физическое устройство с подтверждением').check();
+    await card.getByRole('button', { name: 'Сохранить локальные разрешения Android' }).click();
+    await window.getByText('Разрешения Android сохранены', { exact: true }).waitFor();
+    const policyFile = path.join(appRoot, 'data', 'workspace-permissions.json');
+    const beforeRefresh = await fs.readFile(policyFile, 'utf8');
+    assert.deepEqual(JSON.parse(beforeRefresh).projects[id].androidPolicy,
+      { localGradle: true, physicalInstall: true, exportApk: true });
+    await window.getByRole('button', { name: 'Проверить доступность', exact: true }).click();
+    await window.getByText('Разрешения Android сохранены', { exact: true }).waitFor({ state: 'hidden' });
+    assert.equal(await fs.readFile(policyFile, 'utf8'), beforeRefresh);
+    assert.equal(await card.getByLabel('Экспорт APK в проект').isChecked(), true);
+    assert.equal(await card.getByLabel('Установка на физическое устройство с подтверждением').isChecked(), true);
+    assert.equal(await card.getByLabel('Изолированный эмулятор').isChecked(), true); // Unsaved Docker draft survives the read.
+    await window.getByRole('button', { name: 'Чаты', exact: true }).click();
+    const reopenedSettings = await openSettings(window);
+    assert.equal(await reopenedSettings.getByLabel('Экспорт APK в проект').isChecked(), true);
+    assert.equal(await reopenedSettings.getByLabel('Изолированный эмулятор').isChecked(), true);
+    const binding = await window.evaluate(async (id) => {
+      await window.api.invoke('project:permissions', { action: 'save', id, permissions: { read: true, list: true, create: true, edit: true, terminal: true } });
+      return window.api.invoke('project:permissions', { action: 'bind', id });
+    }, id);
+    assert.equal(binding.active, id);
+    await window.getByRole('button', { name: 'План проекта', exact: true }).click();
+    await window.getByLabel('Команда для критерия «тест»').fill('lokalai-android-local apk');
+    await window.getByRole('button', { name: 'Сохранить настройки проекта' }).click();
+    await window.getByText('Настройки сохранены', { exact: true }).waitFor();
+    assert.equal(JSON.parse(await fs.readFile(configFile, 'utf8')).orchestration.testCommand, 'lokalai-android-local apk');
+    await app.close();
     app = await launch();
     await app.evaluate(({ dialog }) => {
       globalThis.gradleConfirmations = [];
@@ -77,49 +128,29 @@ async function main() {
         return { response: options.message === 'android.local_gradle' && globalThis.gradleConfirmations.length === 1 ? 0 : 1 };
       };
     });
-    const window = await app.firstWindow();
-    await window.getByText('Чем помочь?').waitFor();
-    const added = await window.evaluate((root) => window.api.invoke('project:permissions', { action: 'add', root }), project);
-    assert.equal(added.active, null);
-    const { id } = added.projects[0];
-    assert.equal(added.projects[0].available, true);
-    await window.getByRole('button', { name: 'Настройки', exact: true }).click();
-    await window.evaluate(() => window.SettingsCenter.choose('projects'));
-    await window.getByRole('button', { name: 'Рабочие директории', exact: true }).click();
-    const card = window.locator('#project-permission-list form');
-    await card.getByText('Разрешения Android', { exact: true }).click();
-    await card.getByLabel('Изолированный эмулятор').check();
-    await card.getByRole('button', { name: 'Сохранить разрешения Android' }).click();
-    await window.getByText(/Для изолированного эмулятора укажите ID Docker-образа/).waitFor();
-    await card.getByLabel('Изолированный эмулятор').uncheck();
-    await card.getByLabel('Экспорт APK в проект').check();
-    await card.getByRole('button', { name: 'Сохранить разрешения Android' }).click();
-    await window.waitForFunction(async () => (await window.api.invoke('project:permissions')).projects[0]?.androidPolicy?.exportApk);
-    const binding = await window.evaluate(async (id) => {
-      await window.api.invoke('project:permissions', { action: 'save', id, permissions: { read: true, list: true, create: true, edit: true, terminal: true } });
-      return window.api.invoke('project:permissions', { action: 'bind', id });
-    }, id);
-    assert.equal(binding.active, id);
-    const response = await window.evaluate(() => window.api.invoke('chat:send', {
+    const reopened = await app.firstWindow();
+    const retained = await reopened.evaluate(() => window.api.invoke('project:permissions'));
+    assert.equal(retained.active, id);
+    assert.deepEqual(retained.projects[0].androidPolicy, { localGradle: true, physicalInstall: true, exportApk: true });
+    const persistedSettings = await reopened.evaluate(() => window.api.invoke('project:settings'));
+    assert.equal(persistedSettings.settings.testCommand, 'lokalai-android-local apk');
+    const retainedCard = await openSettings(reopened);
+    assert.equal(await retainedCard.getByLabel('Экспорт APK в проект').isChecked(), true);
+    assert.equal(await retainedCard.getByLabel('Изолированный эмулятор').isChecked(), false);
+    const response = await reopened.evaluate(() => window.api.invoke('chat:send', {
       messages: [{ role: 'user', content: 'Реализуй Android приложение и собери APK' }], intentKind: 'development',
     }));
     assert.equal(response.projectPlan, true);
     assert.equal(response.ok, false);
     await assert.rejects(fs.access(path.join(project, 'gradle-invoked.txt')), { code: 'ENOENT' });
     assert.equal(writes.length, 1);
-    const completed = await window.evaluate(() => window.api.invoke('project:control', { action: 'resume' }));
+    const completed = await reopened.evaluate(() => window.api.invoke('project:control', { action: 'resume' }));
     assert.equal(completed.ok, true, completed.error);
     assert.match(await fs.readFile(path.join(project, 'gradle-invoked.txt'), 'utf8'), /--offline --no-daemon assembleDebug/);
     const confirmed = await app.evaluate(() => globalThis.gradleConfirmations);
     assert.equal(confirmed.length, 2);
     assert.match(confirmed[1], win ? /gradlew\.bat --offline/ : /\.\/gradlew --offline/);
     assert.equal(writes.length, 1);
-    await app.close();
-    app = await launch();
-    const reopened = await app.firstWindow();
-    const retained = await reopened.evaluate(() => window.api.invoke('project:permissions'));
-    assert.equal(retained.active, id);
-    assert.equal(retained.projects[0].androidPolicy.exportApk, true);
     console.log('ANDROID WORKSPACE ELECTRON PASS');
   } finally {
     await app?.close();
