@@ -386,6 +386,7 @@
               <label>Профиль <select id="engine-profile"></select></label>
               <div class="button-row"><button type="button" id="engine-select-profile">Применить профиль</button></div>
               <form id="engine-profile-form" autocomplete="off">
+                <fieldset><legend>Запуск</legend>
                 <label>Название <input name="name" maxlength="100" required></label>
                 <label>Тип <select name="type">
                   <option value="wsl">llama.cpp в WSL</option><option value="native-llama">Локальный llama.cpp</option>
@@ -398,19 +399,22 @@
                 <label data-engine-types="wsl native-llama">Путь к весам <input name="model"></label>
                 <label data-engine-types="docker-ollama">Имя контейнера <input name="container"></label>
                 <label data-engine-types="docker-ollama">Контекст Docker <input name="dockerContext"></label>
+                <label><input name="autoStart" type="checkbox"> Запускать при открытии LokalAI</label>
+                </fieldset>
+                <fieldset><legend>Подключение к API</legend>
                 <label>Адрес API <input name="host" placeholder="127.0.0.1"></label>
                 <label>Порт <input name="port" type="number" min="1" max="65535"></label>
                 <label>Идентификатор модели из /v1/models <input name="modelId"></label>
                 <label>Контекст, токенов <input name="contextSize" type="number" min="256" max="1048576"></label>
                 <label>Ожидание запуска, секунд <input name="readyTimeoutSec" type="number" min="5" max="1800"></label>
-                <label><input name="autoStart" type="checkbox"> Запускать при открытии LokalAI</label>
-                <details id="engine-profile-advanced"><summary>Расширенный JSON</summary>
-                  <label>Параметры профиля, включая args и env <textarea id="engine-profile-json" rows="8"></textarea></label>
-                </details>
                 <label>Авторизация <select name="keyRef"><option value="">По умолчанию для типа профиля</option>
                   <option value="legacy">Ключ прежней конфигурации</option><option value="profile">Отдельный защищённый ключ</option>
                   <option value="none">Сервер без ключа</option></select></label>
                 <label id="engine-profile-key-label" hidden>API-ключ профиля <input id="engine-profile-key" type="password" maxlength="2048" placeholder="Оставьте пустым, чтобы сохранить текущий" autocomplete="new-password"></label>
+                </fieldset>
+                <details id="engine-profile-advanced"><summary>Расширенный JSON</summary>
+                  <label>Параметры профиля, включая args и env <textarea id="engine-profile-json" rows="8"></textarea></label>
+                </details>
                 <div class="button-row"><button type="submit" id="engine-save-profile">Сохранить профиль</button>
                   <button type="button" id="engine-new-profile">Новый профиль</button>
                   <button type="button" id="engine-save-key">Сохранить авторизацию</button></div>

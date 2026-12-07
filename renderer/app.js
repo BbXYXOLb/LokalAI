@@ -1917,6 +1917,7 @@ engineForm.onsubmit = (event) => {
 $('#engine-save-key').onclick = () => run(() => saveEngineProfile('credentials'));
 editEngine('');
 
+let engineActionFailed = false;
 async function engineAction(action) {
   if (['journal', 'auth-diagnostics'].includes(action)) {
     const result = await invoke('engine:' + action);
@@ -1938,6 +1939,7 @@ async function engineAction(action) {
     return;
   }
   const result = await invoke('engine:' + action);
+  engineActionFailed = !result.ok;
   if (result.status) telemetry.engine(result.status);
   const label = result.ok ? action === 'stop' ? 'Модель остановлена' :
     result.reused && !result.status?.owned ? 'Подключено к уже запущенному серверу' : 'API подтвердил готовность модели' :
@@ -1956,6 +1958,10 @@ for (const button of document.querySelectorAll('[data-engine-action]')) {
   });
 }
 subscribe('engine:phase', (phase) => {
+  if (!phase && engineActionFailed) {
+    engineActionFailed = false;
+    $('#engine-note').textContent = '';
+  }
   if (phase) $('#engine-state').textContent = phase;
   for (const button of document.querySelectorAll('[data-engine-action]')) {
     if (['start', 'stop', 'restart'].includes(button.dataset.engineAction)) button.disabled = Boolean(phase && phase !== 'Ошибка');

@@ -98,7 +98,13 @@ async function main() {
     await page.locator('#engine-profile').selectOption({ label: 'WSL fixture' });
     await page.getByRole('button', { name: 'Применить профиль' }).click();
     await page.locator('#engine-note').getByText('Профиль применён').waitFor();
-    assert.equal((await page.evaluate(() => window.api.invoke('engine:check'))).status.model, 'mock-model');
+    const data = path.join(copy, 'data');
+    await fs.writeFile(path.join(data, 'supervisor-state.json'), JSON.stringify({ lastError: 'Предыдущий сбой', restarts: 2 }));
+    const connection = await page.evaluate(() => window.api.invoke('engine:start'));
+    assert.equal(connection.status.model, 'mock-model');
+    assert.equal(connection.status.owned, false);
+    assert.equal(connection.reused, true);
+    assert.equal((await page.evaluate(() => window.api.invoke('engine:status'))).lastError, null);
     await page.locator('#engine-profile').selectOption({ label: 'WSL fixture' });
     await form.getByLabel('Авторизация').selectOption('profile');
     assert.equal(await form.getByLabel('API-ключ профиля').getAttribute('type'), 'password');
