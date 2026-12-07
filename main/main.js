@@ -1702,7 +1702,7 @@ function registerIpc() {
         } catch (error) {
           if (controller.signal.aborted) return { ok: false, aborted: true, convId };
           const diagnostic = diagnose(error, error?.phase || 'submission', { convId, taskId });
-          return { ok: false, convId, error: diagnostic.message, diagnostic, canRetry: error?.phase !== 'started' };
+          return { ok: false, convId, error: diagnostic.message, diagnostic, canRetry: error?.phase !== 'started' && error.code !== 'PROJECT_PLAN_EXISTS' };
         }
       }
       const handle = () => chatSendHandler(payload, controller, convId, remoteSafe, routed);
@@ -2205,6 +2205,12 @@ async function restoreBackgroundProject() {
 
 async function projectFromChat(convId, last, controller, preferences, payload, taskId) {
   if (!store || !convId || !projectOrchestration) throw Object.assign(new Error('SQLite unavailable'), { phase: 'database' });
+  const previous = projectOrchestration.get(convId);
+  if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
+    throw Object.assign(new Error('Предыдущий план уже сохранён'), {
+      code: 'PROJECT_PLAN_EXISTS', operation: 'project.submit',
+    });
+  }
   try { saveSubmission(convId, last.content, payload.requestId, attachmentPreviews(payload.attachments)); }
   catch (error) { throw Object.assign(error, { phase: 'database' }); }
   const workspaceId = projectPermissions.chat(convId).active;
@@ -2215,10 +2221,6 @@ async function projectFromChat(convId, last, controller, preferences, payload, t
     scope.check('.', 'list');
   } catch (error) { throw Object.assign(error, { phase: 'workspace' }); }
   diagnosticLog.write('INFO', { component: 'Task Orchestrator', phase: 'submission', taskId, convId });
-  const previous = projectOrchestration.get(convId);
-  if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
-    throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
-  }
   const external = preferences.mode !== 'autonomous' && projectPermissions.canShare(convId) && modelSettings.role === 'coordinator' && modelSettings.autoDelegate ? modelSettings.providers : [];
   const options = { ...preferences, project: '', ...(scope.sandbox ? { testCommand: '' } : {}), planner: !external.length ? 'local' : preferences.planner, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
   autoTitleConversation(convId, last.content);
@@ -2228,7 +2230,7 @@ async function projectFromChat(convId, last, controller, preferences, payload, t
       config: options, providers: external.map(({ id }) => id), signal: controller.signal, workspaceId, workspaceKind, root: scope.root,
       thinking: generation.resolve(config.getConfig(), payload.profile, currentSlotContext).thinking });
     return run.tasks.length && (options.autoContinue || options.mode === 'autonomous') && !controller.signal.aborted
-      ? projectOrchestration.resume(convId, controller.signal).catch((error) => { throw Object.assign(error, { phase: 'started' }); }) : run;
+      ? projectOrchestration.resume(convId, controller.signal).catch((error) => { throw Object.assign(error, { phase: error.phase || 'started' }); }) : run;
   }, preferences.mode === 'auto' ? async (run) => {
     if (remoteConversation(convId)) return { ok: false, error: 'Доступ к рабочей директории изменился', convId };
     const fallbackScope = projectAccess(run, projectPermissions);

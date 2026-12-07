@@ -114,10 +114,10 @@ function access(run, manager) {
 }
 
 function fileData(root, file, missing = false, scope) {
-  const target = scope ? scope.check(file, 'read') : safePath(root, file);
   try {
+    const target = scope ? scope.check(file, 'read') : safePath(root, file);
     const stat = fs.lstatSync(target);
-    if (!stat.isFile() || stat.size > maxFile) throw new Error('Ожидается обычный файл до 1 МБ: ' + file);
+    if (!stat.isFile() || stat.size > maxFile) throw Object.assign(new Error('Ожидается обычный файл до 1 МБ'), { code: 'PROJECT_FILE_INVALID' });
     const bytes = scope ? readCheckedFile(scope.check, target, maxFile) : fs.readFileSync(target);
     return { text: bytes.toString('utf8'), bytes: bytes.length, hash: createHash('sha256').update(bytes).digest('hex') };
   } catch (error) {
@@ -366,9 +366,18 @@ function androidBuildRequested(scope, goal) {
 function baseline(run, task, manager) {
   if (task.model !== 'local') return {};
   const scope = access(run, manager);
-  for (const artifact of task.artifacts) scope.check(artifact, 'write');
+  function checked(file, operation, run) {
+    try { return run(); }
+    catch (error) {
+      throw Object.assign(error, { operation, projectFile: file, code: error.code || 'PROJECT_FILE_INVALID' });
+    }
+  }
+  for (const artifact of task.artifacts) checked(artifact, 'baseline.write', () => scope.check(artifact, 'write'));
   if (scope.id && task.criteria.some(({ type }) => type === 'test')) checkedTestTool(scope, run.config.testCommand.trim());
-  return Object.fromEntries(task.files.map((file) => [file, fileData(scope.root, file, true, scope)?.hash ?? null]));
+  const artifacts = new Set(task.artifacts);
+  return Object.fromEntries(task.files.map((file) => [file, checked(file, 'baseline.read',
+    () => fileData(scope.root, file, artifacts.has(file), scope)?.hash ?? null)]));
+
 }
 
 function verifyContracts(scope, contracts = []) {

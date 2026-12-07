@@ -31,7 +31,7 @@ const workspaceMessages = {
   SANDBOX_INVALID: 'Путь встроенной песочницы указывает на ссылку или на объект, который не является каталогом.',
 };
 const codes = new Set([...Object.keys(workspaceMessages), 'EACCES', 'EPERM', 'ENOENT', 'ACCESS_DENIED', 'ENOSPC', 'ERR_SQLITE_ERROR',
-  'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'INPUT_BUDGET']);
+  'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'INPUT_BUDGET', 'PROJECT_PLAN_EXISTS', 'PROJECT_FILE_INVALID']);
 
 function report(error, phase, { convId, taskId } = {}) {
   const err = error instanceof Error ? error : new Error('Rejected operation');
@@ -54,16 +54,25 @@ function report(error, phase, { convId, taskId } = {}) {
   const id = randomUUID();
   const names = new Set(['Error', 'SyntaxError', 'TypeError', 'RangeError', 'AbortError']);
   const exception = names.has(err.name) ? err.name : 'Error';
+  const operation = ['project.submit', 'baseline.read', 'baseline.write'].includes(err.operation) ? err.operation : null;
+  const path = operation?.startsWith('baseline.') && typeof err.projectFile === 'string' && err.projectFile.length <= 240 &&
+    err.projectFile.split('/').every((part) => /^[\p{L}\p{N}_ -][\p{L}\p{N}_. -]*$/u.test(part))
+    ? err.projectFile.replace(/[^/]*(?:secret|password|token|api[_-]?key|keystore)[^/]*/giu, '[скрыто]') : null;
   const approval = code?.startsWith('APPROVAL_') || code === 'TERMINAL_SCOPE';
   const message = workspaceMessages[code] || (approval ? 'Для продолжения проверьте разрешения проекта и повторите этап или проверку.' :
+    code === 'PROJECT_PLAN_EXISTS' ? 'В чате уже есть план. Продолжите его или отмените в панели «План проекта», чтобы начать новый.' :
+    operation === 'baseline.read' && code === 'ENOENT' ? 'Объявленный входной файл отсутствует.' :
+    operation === 'baseline.read' && code === 'ACCESS_DENIED' ? 'Чтение входного файла запрещено политикой проекта.' :
+    operation === 'baseline.write' && code === 'ACCESS_DENIED' ? 'Создание или редактирование артефакта запрещено политикой проекта.' :
+    code === 'PROJECT_FILE_INVALID' ? 'Для этапа нужен обычный файл до 1 МБ в рабочей директории.' :
     code === 'INPUT_BUDGET' ? 'Промпт превышает доступный контекст модели с учётом резерва ответа.' :
     code === 'ENGINE_AUTH_REQUIRED' ? 'Проверьте API-ключ llama-server в настройках активного профиля.' :
     code === 'PROJECT_BUDGET' ? 'Исчерпан общий бюджет токенов проекта.' : messages[phase]);
   return { id, component: phase === 'ipc' ? 'Electron IPC' : phase === 'workspace' ? 'Workspace Manager' :
     phase === 'database' ? 'SQLite' : 'Task Orchestrator', phase,
     taskId: typeof taskId === 'string' && /^[a-f0-9-]{36}$/i.test(taskId) ? taskId : id,
-    convId: Number.isSafeInteger(convId) ? convId : null, exception, code, httpStatus, reason, planField, at: Date.now(), stack,
-    message: message + (planField ? ' Поле: ' + planField + '.' : '') + (httpStatus ? ' HTTP ' + httpStatus + '.' : '') };
+    convId: Number.isSafeInteger(convId) ? convId : null, exception, code, httpStatus, reason, planField, ...(operation ? { operation } : {}), ...(path ? { path } : {}), at: Date.now(), stack,
+    message: message + (path ? ' Файл «' + path + '».' : '') + (planField ? ' Поле: ' + planField + '.' : '') + (httpStatus ? ' HTTP ' + httpStatus + '.' : '') };
 }
 
 module.exports = { report };

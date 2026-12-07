@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const { realpathSync } = require('node:fs');
 const http = require('node:http');
+const { execFileSync } = require('node:child_process');
 const { once } = require('node:events');
 const os = require('node:os');
 const path = require('node:path');
@@ -20,7 +21,15 @@ async function main() {
   const win = process.platform === 'win32';
   const suffix = win ? '.exe' : '';
   const env = { ...process.env, LOCALAPPDATA: localAppData, ANDROID_SDK_ROOT: sdk, JAVA_HOME: jdk };
-  const writes = [];
+  const calls = [];
+  const toolResults = [];
+  const source = 'app/src/main/java/Sample.kt';
+  const report = 'reports/audit.txt';
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' });
+  const commit = (dir) => {
+    git(dir, 'add', '.');
+    git(dir, '-c', 'user.name=LokalAI Test', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Fixture');
+  };
   const server = http.createServer(async (req, res) => {
     if (req.url === '/health') return res.end('{"status":"ok"}');
     if (req.url === '/v1/models') return res.end('{"data":[{"id":"fixture"}]}');
@@ -29,15 +38,22 @@ async function main() {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const input = JSON.parse(Buffer.concat(chunks));
-    const action = input.tools && !input.messages.some(({ role }) => role === 'tool');
-    const delta = input.tools ? action ? { tool_calls: [{ index: 0, id: 'write', type: 'function', function: {
-      name: 'fs.write', arguments: JSON.stringify({ path: 'Sample.kt', content: 'class Sample' }),
+    const actions = [
+      ['fs.read', { path: path.join(project, source) }],
+      ['fs.write', { path: 'reports\\audit.txt', content: 'Проверен локальный исходник' }],
+      ['fs.edit', { path: source, before: 'class Sample', after: 'class SampleFixed' }],
+    ];
+    const results = input.messages.filter(({ role }) => role === 'tool');
+    if (results.length) toolResults.push(JSON.parse(results.at(-1).content));
+    const action = input.tools && actions[results.length];
+    if (action) calls.push(action[0]);
+    const delta = input.tools ? action ? { tool_calls: [{ index: 0, id: action[0], type: 'function', function: {
+      name: action[0], arguments: JSON.stringify(action[1]),
     } }] } : { content: 'Этап завершён' } : { content: JSON.stringify({ tasks: [{
-      id: 'kotlin', title: 'Добавь класс', goal: 'Запиши Kotlin-класс', priority: 3, model: 'local',
-      dependencies: [], files: ['Sample.kt'], artifacts: ['Sample.kt'],
-      criteria: [{ type: 'changed', path: 'Sample.kt' }],
+      id: 'kotlin', title: 'Проверь и исправь Kotlin', goal: 'Прочитай исходник, создай отчёт и исправь класс', priority: 3, model: 'local',
+      dependencies: [], files: [source, path.join(project, report)], artifacts: [path.join(project, source), report],
+      criteria: [{ type: 'changed', path: source }, { type: 'contains', path: report, text: 'Проверен' }],
     }] }) };
-    if (action) writes.push(action);
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.end('data: ' + JSON.stringify({ choices: [{ delta, finish_reason: action ? 'tool_calls' : 'stop' }] }) +
       '\n\ndata: [DONE]\n\n');
@@ -64,6 +80,20 @@ async function main() {
         '@echo off\r\necho %*>"gradle-invoked.txt"\r\nexit /b 0\r\n' :
         '#!/bin/sh\nprintf "%s\\n" "$*" > gradle-invoked.txt\n', { mode: 0o700 }),
     ]);
+    const moduleRepo = path.join(fixture, 'library');
+    await fs.mkdir(moduleRepo);
+    git(moduleRepo, 'init', '-q');
+    await fs.writeFile(path.join(moduleRepo, 'build.gradle'), "plugins { id 'com.android.library' }");
+    commit(moduleRepo);
+    await fs.mkdir(path.dirname(path.join(project, source)), { recursive: true });
+    await fs.writeFile(path.join(project, 'settings.gradle'), "include ':app', ':library'");
+    await fs.writeFile(path.join(project, 'app/build.gradle.kts'), 'plugins { id("com.android.application") }');
+    await fs.writeFile(path.join(project, 'app/src/main/AndroidManifest.xml'), '<manifest/>');
+    await fs.writeFile(path.join(project, source), 'class Sample\n');
+    git(project, 'init', '-q');
+    git(project, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', moduleRepo, 'library');
+    commit(project);
+    await fs.appendFile(path.join(project, source), '// Правка пользователя\n');
     const configFile = path.join(appRoot, 'config', 'config.json');
     const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
     Object.assign(config.engine, { autoStart: false, port: server.address().port, modelId: 'fixture' });
@@ -143,14 +173,26 @@ async function main() {
     assert.equal(response.projectPlan, true);
     assert.equal(response.ok, false);
     await assert.rejects(fs.access(path.join(project, 'gradle-invoked.txt')), { code: 'ENOENT' });
-    assert.equal(writes.length, 1);
+    assert.deepEqual(calls, ['fs.read', 'fs.write', 'fs.edit']);
+    assert.match(await fs.readFile(path.join(project, source), 'utf8'), /class SampleFixed\n\/\/ Правка пользователя/);
+    assert.equal(await fs.readFile(path.join(project, report), 'utf8'), 'Проверен локальный исходник');
+    assert.ok(toolResults.some((result) => result.ok && result.result?.content?.includes('Правка пользователя')));
+    const before = await reopened.evaluate(() => window.api.invoke('project:plan'));
+    assert.equal(before.run.tasks[0].baseline[report], null);
+    const resubmit = await reopened.evaluate(() => window.api.invoke('chat:send', {
+      messages: [{ role: 'user', content: 'Исправь Android приложение заново' }], intentKind: 'development',
+    }));
+    assert.equal(resubmit.diagnostic.code, 'PROJECT_PLAN_EXISTS');
+    assert.equal(resubmit.diagnostic.operation, 'project.submit');
+    const after = await reopened.evaluate(() => window.api.invoke('project:plan'));
+    assert.equal(after.run.id, before.run.id);
     const completed = await reopened.evaluate(() => window.api.invoke('project:control', { action: 'resume' }));
     assert.equal(completed.ok, true, completed.error);
     assert.match(await fs.readFile(path.join(project, 'gradle-invoked.txt'), 'utf8'), /--offline --no-daemon assembleDebug/);
     const confirmed = await app.evaluate(() => globalThis.gradleConfirmations);
     assert.equal(confirmed.length, 2);
     assert.match(confirmed[1], win ? /gradlew\.bat --offline/ : /\.\/gradlew --offline/);
-    assert.equal(writes.length, 1);
+    assert.deepEqual(calls, ['fs.read', 'fs.write', 'fs.edit']);
     console.log('ANDROID WORKSPACE ELECTRON PASS');
   } finally {
     await app?.close();

@@ -696,3 +696,36 @@ test('plan validation identifies indexed artifact, dependency and criterion valu
   assert.throws(() => verify(step('a', [], { criteria: [{ type: 'changed', path: 'b.txt' }] })),
     { field: 'tasks[0].criteria[0].path', value: 'b.txt' });
 });
+
+test('baseline distinguishes absent input from a new artifact and reports a relative path', async (t) => {
+  const root = fs.mkdtempSync(path.join(tempRoot, 'lokalai-baseline-diagnostic-'));
+  const permissions = require('../core/workspace-permissions').createWorkspacePermissions(path.join(root, '.permissions.json'));
+  const id = permissions.add(root);
+  permissions.set(id, { read: true, list: true, create: true, edit: true });
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(root, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, id);
+  const service = createProjectOrchestration({
+    store, workspacePermissions: permissions, tools: (_, registry) => registry,
+    failure: report, context: () => 32768, providers: () => ({}),
+    model: { async local(_messages, options) {
+      assert.equal(options.tools, undefined);
+      return { content: JSON.stringify({ tasks: [step('audit', [], {
+        files: ['app/Missing.kt', 'reports/new.txt'], artifacts: ['reports/new.txt'],
+        criteria: [{ type: 'changed', path: 'reports/new.txt' }],
+      })] }) };
+    } },
+  });
+  await service.start({ convId, workspaceId: id, root, goal: 'Обследуй Android', config: settings({ attempts: 1 }), providers: [] });
+  const stopped = await service.resume(convId);
+  const diagnostic = stopped.tasks[0].diagnostic;
+  assert.equal(diagnostic.phase, 'stage-start');
+  assert.equal(diagnostic.code, 'ENOENT');
+  assert.equal(diagnostic.operation, 'baseline.read');
+  assert.equal(diagnostic.path, 'app/Missing.kt');
+  assert.match(diagnostic.stack, /main\/project-orchestration\.js/);
+  assert.ok(!JSON.stringify(diagnostic).includes(root));
+  assert.equal(report(Object.assign(new Error('secret contents'), { code: 'ENOENT', operation: 'baseline.read',
+    projectFile: 'config/api_key.txt' }), 'stage-start').path, 'config/[скрыто]');
+});
