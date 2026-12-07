@@ -51,6 +51,19 @@ test('project policy keeps physical installation and APK export separate from em
   assert.equal(tool('physical_install').manualOnly, true);
 });
 
+test('Android local policy and Docker emulator saves are independent', (t) => {
+  const { scope, manager, id, permissions } = fixture(t);
+  const local = { localGradle: false, physicalInstall: true, exportApk: true };
+  manager.setAndroidPolicy(id, local, 'local');
+  assert.throws(() => manager.setAndroidPolicy(id, { emulator: true, image: '' }, 'docker'),
+    { code: 'ANDROID_POLICY_IMAGE_REQUIRED' });
+  assert.deepEqual(createWorkspacePermissions(permissions).scope(id).androidPolicy(), local);
+  manager.setAndroidPolicy(id, { emulator: true, image }, 'docker');
+  assert.deepEqual(scope.androidPolicy(), { ...local, emulator: true, image });
+  const denied = createAndroidTools({ scope }).find(({ name }) => name === 'android.local_gradle');
+  assert.equal(denied.projectPolicy(), false);
+});
+
 test('Gradle recipe fixes tasks and limits resources without sharing host paths or the network', () => {
   const args = containerArgs('fixture', image, undefined, 'android-instrumentation');
   assert.ok(args.includes('--network=none'));

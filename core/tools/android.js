@@ -110,6 +110,10 @@ function localBuildProblem(scope, inspect = discover) {
     return blocker('approval', 'Локальной сборке нужны разрешения чтения и терминала для этого проекта',
       { tool, permission: 'read + terminal' });
   }
+  if (scope.androidPolicy?.().localGradle === false) {
+    return blocker('approval', 'Локальный Gradle отключён в разрешениях Android этого проекта',
+      { tool, permission: 'localGradle' });
+  }
   for (const name of [wrapperName(), 'gradle/wrapper/gradle-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties']) {
     try {
       const stat = fs.lstatSync(scope.check(name, 'read'), { throwIfNoEntry: false });
@@ -379,7 +383,8 @@ function createAndroidTools({ scope, root, runBuild = runIsolatedTest, probeImag
         return !!plan && scope.commandAllowed(plan.key, true);
       }
       if (['android.devices', 'android.physical_install'].includes(tool.name)) return scope.androidPolicy?.().physicalInstall === true;
-      if (tool.name === 'android.local_gradle') return scope.permissions().includes('terminal') && scope.permissions().includes('read');
+      if (tool.name === 'android.local_gradle') return scope.androidPolicy?.().localGradle !== false &&
+        scope.permissions().includes('terminal') && scope.permissions().includes('read');
       if (tool.name === 'android.export') return scope.androidPolicy?.().exportApk === true;
       return allowed();
     };

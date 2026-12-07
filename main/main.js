@@ -728,7 +728,7 @@ function registerIpc() {
         projectPermissions.bind(convId, input.id);
       }
       if (input.action === 'android-policy') {
-        projectPermissions.setAndroidPolicy(input.id, input.policy);
+        projectPermissions.setAndroidPolicy(input.id, input.policy, input.section);
         if (projectPermissions.chat(activeProjectTurn ?? runningProject?.convId).active === input.id) currentAbort?.abort();
       }
       if (input.action === 'diagnostics-policy') {
