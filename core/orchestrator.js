@@ -309,7 +309,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     if (active.has(convId)) throw new Error('Проект уже выполняется');
     const previous = get(convId);
     if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
-      throw new Error('Завершите или отмените предыдущий план в панели «План проекта»');
+      throw Object.assign(new Error('Предыдущий план уже сохранён'), { code: 'PROJECT_PLAN_EXISTS', operation: 'project.submit' });
     }
     config = settings(config);
     const invalidGoal = textError(goal);
