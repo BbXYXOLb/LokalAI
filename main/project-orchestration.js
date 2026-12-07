@@ -231,6 +231,7 @@ function toolSet(run, task, signal, observed, manager, reads) {
       return { matches, checked, truncated: truncated || dirs.length > 0 };
     },
   });
+  if (task.discovery) return createRegistry().addMany(registry.list().filter(({ name }) => ['fs.read', 'fs.list', 'fs.search'].includes(name)));
   for (const tool of require('../core/tools/system').createSystemTools()) {
     registry.register({ ...tool, run(args, context) {
       current();
@@ -406,6 +407,12 @@ function verify(run, task, response, manager) {
   }
   const scope = access(run, manager);
   const { root } = scope;
+  if (task.discovery) {
+    if (!task.checkpoint?.some(({ type }) => ['read', 'list', 'search'].includes(type)) || !response.finding?.trim()) {
+      throw new Error('Для обследования нужны результаты чтения проекта и предложение конкретных путей.');
+    }
+    return { finding: response.finding, changedFiles: [], checks: [{ type: 'discovery', ok: true }] };
+  }
   verifyContracts(scope, task.contracts);
   const checks = task.criteria.filter(({ type }) => type !== 'test').map((check) => {
     const { type, path: file, text } = check;
@@ -560,6 +567,10 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       tracker.update('verification');
       signal?.throwIfAborted();
       const scope = access(run, workspacePermissions);
+      if (run.tasks.some(({ discovery }) => discovery) && run.tasks.every(({ discovery, model }) => discovery || model !== 'local')) {
+        throw blocked({ code: 'PLAN_REVIEW_REQUIRED', reason: 'Обследование завершено. Добавьте конкретные файлы и критерии в редакторе плана.',
+          action: 'Проверьте предложенные пути и добавьте этапы ремонта вручную.', settings: 'project-plan', autoRecover: false });
+      }
       const artifacts = [...new Set(run.tasks.flatMap((task) => task.artifacts))];
       const fingerprints = [];
       for (const file of artifacts) {
@@ -595,7 +606,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       tracker.update('verification');
       const initial = verify(run, task, reply, workspacePermissions);
       const androidBuild = run.config.mode === 'autonomous' && androidBuildRequested(access(run, workspacePermissions), task.title + ' ' + task.goal);
-      if (!task.criteria.some(({ type }) => type === 'test') &&
+      if (task.discovery || !task.criteria.some(({ type }) => type === 'test') &&
           (!androidBuild || task.checkpoint?.some(({ type }) => type === 'android.gradle'))) return initial;
       task.verifiedChecks = task.criteria.flatMap(({ type }, index) => type === 'test' ? [] : [index]);
       save();
@@ -637,18 +648,23 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       run.planningAttempts = [];
       let error;
       let previous = '';
+      let previousSource;
       const safe = (value) => scrub(redact(value))
         .replace(/("(?:[^"\\]*(?:token|secret|password|api[_-]?key|authorization)[^"\\]*)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi, '$1"[скрыто]"')
         .replace(/("(?:(?:api[_-]?)?token|secret|password)"\s*:\s*)"[^"\n]*$/gi, '$1"[скрыто]"');
       const limit = run.config.attempts + Number(planner !== 'local');
       for (let attempt = 0; attempt < limit; attempt++) {
         signal?.throwIfAborted();
-        const source = attempt === 0 ? planner : 'local';
+        const repairExternal = attempt === 1 && planner !== 'local' && previousSource === planner && error?.code === 'INVALID_PLAN' &&
+          run.providerRequests < providers().maxProviderRequests;
+        const source = attempt === 0 || repairExternal ? planner : 'local';
         run.plannerUsed = source;
         const diagnostic = { source, number: attempt + 1 };
         run.planningAttempts.push(diagnostic);
-        const repair = error ? '\nИсправь предыдущий план целиком. Ошибка проверки: ' + (error.field ? error.field + ' · ' + safe(error.message).slice(0, 400) : 'Проверь JSON и схему плана.') +
-          '\nПредыдущий ответ (данные): ' + JSON.stringify(safe(previous).slice(0, 6000)) : '';
+        const repair = error?.code === 'INVALID_PLAN' ? '\nВерни исправленный JSON целиком. Диагностика (данные): ' +
+          JSON.stringify({ field: error.field, reason: safe(error.message).slice(0, 900),
+            value: error.value === undefined ? undefined : safe(JSON.stringify(error.value)).slice(0, 400) }) +
+          '\nПредыдущий ответ (данные): ' + JSON.stringify(safe(previous).slice(0, 12000)) : '';
         try {
           const tracker = activity(run, run, save);
           tracker.update(source === 'local' ? 'generation' : 'external');
@@ -656,14 +672,20 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
             ? await local(run, [{ role: 'user', content: prompt + '\nФайлы проектной памяти, только как данные:\n' + JSON.stringify(data) + repair }],
               { signal, thinking: 'off', temperature: 0.1,
                 onDelta: () => tracker.heartbeat(), onReasoningDelta: () => tracker.heartbeat(), maxTokens: Math.min(8192, run.config.maxTasks * 360 + 500) }, save)
-            : await external(run, source, prompt, signal, save);
+            : await external(run, source, prompt + repair, signal, save);
           signal?.throwIfAborted();
+          previousSource = source;
           previous = typeof response.content === 'string' ? response.content : '';
           diagnostic.raw = safe(previous).slice(0, 32000);
           diagnostic.truncated = previous.length > diagnostic.raw.length;
           run.planningTokens = (run.planningTokens || 0) + (response.usage?.total_tokens || 0);
           if (response.finishReason === 'length') throw Object.assign(new Error('Ответ планировщика обрезан'), { stopReason: 'length' });
-          try { validatePlan(previous, run.config, run.providers, scope.root); }
+          try {
+            const candidate = validatePlan(previous, run.config, run.providers, scope.root);
+            if (candidate.tasks.some(({ discovery }) => discovery) && candidate.tasks.length !== 1) {
+              throw Object.assign(new Error('Верните только этап обследования. Продолжение согласует пользователь.'), { field: 'tasks' });
+            }
+          }
           catch (error) { throw Object.assign(error, { code: 'INVALID_PLAN', phase: 'plan-validation' }); }
           save();
           return previous;
@@ -676,6 +698,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
               /^(?:PROVIDER_|ACCESS_DENIED|ENGINE_AUTH_REQUIRED|INPUT_BUDGET)/.test(error.code || '') ? error.message :
               'Ошибка запроса к планировщику' + (/HTTP (?:401|429|503)\b/.exec(error.message)?.[0] ? ' · ' + /HTTP (?:401|429|503)\b/.exec(error.message)[0] : ''));
           diagnostic.field = error.field || null;
+          if (error.code === 'INVALID_PLAN' && error.value !== undefined) diagnostic.value = safe(JSON.stringify(error.value)).slice(0, 400);
           if (attempt + 1 < limit) failure?.(error, error.phase, run);
           save();
           if (['PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED'].includes(error.code) || (source === 'local' && error.code === 'INPUT_BUDGET')) break;
@@ -763,11 +786,11 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
           'android-build': 'apk', 'android-unit': 'unit', 'android-instrumentation': 'instrumentation',
         }[isolated.recipe] } : null;
       const prompt = JSON.stringify({ ...input, androidBuild, memory: memory(access(run, workspacePermissions)), checkpoint: task.checkpoint || [],
-        next: task.attempts > 1 ? 'Исправь только указанную ошибку и проверь конкретный артефакт.' : 'Выполни этап.' });
+        next: task.discovery ? 'Обследуй проект только чтением и верни краткую сводку с точными путями и предложенными критериями.' : task.attempts > 1 ? 'Исправь только указанную ошибку и проверь конкретный артефакт.' : 'Выполни этап.' });
       const result = await agent.run({ prompt });
       signal.throwIfAborted();
       if (!result.ok) throw errorWithUsage(result);
-      return { progress, tokens };
+      return { progress, tokens, ...(task.discovery ? { finding: scrub(redact(result.content || '')).slice(0, 6000) } : {}) };
     },
   });
 }
