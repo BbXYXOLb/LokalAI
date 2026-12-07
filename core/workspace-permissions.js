@@ -119,8 +119,12 @@ function createWorkspacePermissions(file) {
     const image = value.image ?? '';
     if (image !== '' && (typeof image !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(image))) reject('ANDROID_POLICY_IMAGE_INVALID');
     if (value.emulator && !image) reject('ANDROID_POLICY_IMAGE_REQUIRED');
-    update(() => { get(id).androidPolicy = { image, emulator: value.emulator,
-      physicalInstall: value.physicalInstall, exportApk: value.exportApk }; });
+    try {
+      update(() => { get(id).androidPolicy = { image, emulator: value.emulator,
+        physicalInstall: value.physicalInstall, exportApk: value.exportApk }; });
+    } catch (error) {
+      throw Object.assign(new Error('Не удалось записать правила Android', { cause: error }), { code: 'ANDROID_POLICY_SAVE_FAILED' });
+    }
   }
 
   function setDiagnostics(id, enabled) {

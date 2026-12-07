@@ -17,6 +17,7 @@ const messages = {
   'recovery': 'Не удалось восстановить или изменить сохранённый план.',
 };
 const workspaceMessages = {
+  ANDROID_POLICY_SAVE_FAILED: 'Не удалось сохранить разрешения Android. Проверьте права записи в каталог данных LokalAI.',
   ANDROID_POLICY_INVALID: 'Проверьте значения разрешений Android для выбранного проекта.',
   ANDROID_POLICY_IMAGE_INVALID: 'Укажите ID Docker-образа в формате sha256: и 64 строчных шестнадцатеричных символов.',
   ANDROID_POLICY_IMAGE_REQUIRED: 'Для изолированного эмулятора укажите ID Docker-образа. Другие разрешения Android можно сохранить отдельно.',
