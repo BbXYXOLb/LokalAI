@@ -59,7 +59,7 @@ function effective(profile, legacy) {
     readyTimeoutSec: profile.readyTimeoutSec, contextSize: profile.contextSize ?? legacy.contextSize, autoStart: profile.autoStart };
 }
 
-function wslLaunch(profile, legacy, token, log, pidFile) {
+function wslLaunch(profile, legacy, token, pidFile) {
   const script = profile?.executable || legacy.launchScript;
   if (!script) throw new Error('Не задан пользовательский скрипт запуска WSL');
   const env = profile ? { ...profile.env } : Object.fromEntries(Object.entries({
@@ -67,25 +67,33 @@ function wslLaunch(profile, legacy, token, log, pidFile) {
     PI2_CTX: legacy.forceContext ? String(legacy.contextSize) : undefined,
   }).filter(([, value]) => value != null));
   if (profile?.model && !Object.hasOwn(env, 'PI2_LLAMA_MODEL')) env.PI2_LLAMA_MODEL = profile.model;
+  const runner = [
+    'umask 077',
+    'mkdir -m 700 -- "${1%/*}" || exit 1',
+    'printf "%s\\n" "$$" > "$1" || exit 1',
+    'shift',
+    'exec bash -- "$@"',
+  ].join('\n');
   const args = ['env', ...Object.entries({ ...env, LOKALAI_ENGINE_LEASE: token }).map(([name, value]) => name + '=' + value),
-    'bash', '--', script, ...(profile?.args || [])].map(quote).join(' ');
+    'setsid', '--wait', 'bash', '-c', runner, 'lokalai-wsl', pidFile, script, ...(profile?.args || [])].map(quote).join(' ');
   return [
     profile?.cwd ? 'cd -- ' + quote(profile.cwd) + ' || exit 1' : '',
     'test -r ' + quote(script) + ' || { echo "Launch script not found" >&2; exit 1; }',
-    'nohup setsid ' + args + ' > ' + quote(log) + ' 2>&1 < /dev/null &',
-    'printf "%s\\n" "$!" > ' + quote(pidFile),
+    'exec ' + args,
   ].filter(Boolean).join('\n');
 }
 
-function wslStop(token, pidFile) {
+function wslProbe(token, pidFile) {
   return [
-    'pid=$(cat -- ' + quote(pidFile) + ' 2>/dev/null) || exit 1',
-    'case "$pid" in ""|*[!0-9]*) exit 1 ;; esac',
-    'test "$pid" -gt 1 || exit 1',
-    'grep -Fzx -- ' + quote('LOKALAI_ENGINE_LEASE=' + token) + ' "/proc/$pid/environ" >/dev/null || exit 1',
-    'kill -TERM -- "-$pid" || exit 1',
-    'rm -f -- ' + quote(pidFile),
+    'pid=$(cat -- ' + quote(pidFile) + ' 2>/dev/null) || exit 3',
+    'case "$pid" in ""|*[!0-9]*) exit 3 ;; esac',
+    'test "$pid" -gt 1 || exit 3',
+    'grep -Fzx -- ' + quote('LOKALAI_ENGINE_LEASE=' + token) + ' "/proc/$pid/environ" >/dev/null 2>&1 || exit 3',
   ].join('\n');
 }
 
-module.exports = { validate, effective, wslLaunch, wslStop, quote };
+function wslStop(token, pidFile) {
+  return wslProbe(token, pidFile) + '\nkill -TERM -- "-$pid" || exit 1\nrm -f -- ' + quote(pidFile);
+}
+
+module.exports = { validate, effective, wslLaunch, wslProbe, wslStop, quote };

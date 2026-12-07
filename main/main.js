@@ -1271,11 +1271,7 @@ function registerIpc() {
         text = bytes.toString('utf8');
       } finally { fs.closeSync(fd); }
     }
-    if (!text && mode === 'wsl') {
-      const file = engine.wslProjectRoot() + '/data/llama-server.log';
-      const result = await engine.wslShell("tail -c 24000 -- " + engineProfiles.quote(file), { timeoutMs: 3500 });
-      text = result.ok ? result.stdout : 'Журнал WSL ещё недоступен. ' + (result.stderr || result.error || '').slice(-500);
-    }
+    if (!text && mode === 'wsl') text = 'Журнал заполнится при запуске через LokalAI. Вывод вручную запущенного сервера остаётся в Ubuntu.';
     const cfg = config.getConfig();
     for (const key of new Set([cfg.engine.apiKey, cfg.engineProfiles?.legacy?.apiKey, engineHttp.current().apiKey])) {
       if (key) text = text.replaceAll(key, '[скрыто]');
@@ -1316,7 +1312,7 @@ function registerIpc() {
             if (input.id && !Object.hasOwn(entries, input.id)) throw new Error('Нет такого профиля');
             if (input.id === active) return;
             const state = await engine.status();
-            if (state.owned || engine.readState().wslLease) throw new Error('Сначала остановите запущенный LokalAI движок');
+            if (state.owned) throw new Error('Сначала остановите запущенный LokalAI движок');
             const legacy = active ? { ...saved.legacy } : cfg.engine;
             if (active && engineCredentials.legacyAllowed(entries[active] || cfg.engine.profile || {}) && cfg.engine.apiKey) {
               legacy.apiKey = cfg.engine.apiKey;
@@ -1974,6 +1970,7 @@ function startMonitorLoop() {
       snap.host = host;
       currentSlotContext = snap.engine ? slotContext(snap.engine) : null;
       if (snap.engine) snap.engine.slotContext = currentSlotContext;
+      if (snap.engine?.modelLoaded && !engineSwitching && !snap.cached) engineRecovered();
       if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
         win.webContents.send('monitor:tick', { ...snap, engine: { ...snap.engine, phase: enginePhase, busy: Boolean(currentAbort) } });
       }
@@ -1988,6 +1985,15 @@ function startMonitorLoop() {
   }, 1000);
 }
 
+function engineRecovered() {
+  const state = sup.readState();
+  if (state.lastError && !state.starting) sup.writeState({ ...state, lastError: null, lastReady: Date.now(), restarts: 0 });
+  if (enginePhase === 'Ошибка') {
+    enginePhase = null;
+    publish('engine:phase', null);
+  }
+}
+
 // ---------- автозапуск модели (config.engine.autoStart) ----------
 async function controlEngine(action) {
   function phase(value) {
@@ -1997,6 +2003,7 @@ async function controlEngine(action) {
   if (action === 'check') {
     try {
       const status = await engine.status({ retryAuth: true });
+      if (status.modelLoaded && !engineSwitching) engineRecovered();
       return { ok: status.modelLoaded, status, code: status.code, error: status.error || (status.modelLoaded ? undefined : 'API не подтвердил готовность модели') };
     } catch { return { ok: false, error: 'API двигателя недоступен' }; }
   }
@@ -2033,13 +2040,13 @@ async function controlEngine(action) {
         return { ok: false, status, code: status.code, error: status.error };
       }
       if (!status?.modelLoaded) throw new Error(status?.running ? 'Сервер отвечает. Выберите доступную модель.' : 'Модель не ответила. Проверьте журнал.');
-      sup.writeState({ ...sup.readState(), desired: 'on', managed: result.started === true, restarts: 0, lastError: null, lastReady: Date.now() });
+      sup.writeState({ ...sup.readState(), desired: 'on', managed: status.mode === 'wsl' ? status.owned === true : result.started === true, restarts: 0, lastError: null, lastReady: Date.now() });
       phase(null);
       return { ok: true, status, reused: result.reused };
     }, { wait: 0 });
   } catch (error) {
     phase('Ошибка');
-    return { ok: false, error: String(error.message || error).slice(0, 900) };
+    return { ok: false, error: String(error.message || error).slice(0, 900), status: await engine.status().catch(() => undefined) };
   } finally { engineSwitching = false; }
 }
 
@@ -2050,6 +2057,7 @@ async function autoStartEngine() {
     const st = await engine.status();
     if (st.code) return;
     if (st.running && st.modelLoaded) {
+      engineRecovered();
       console.log('[lokalai] движок уже работает');
       return;
     }

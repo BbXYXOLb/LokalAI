@@ -359,8 +359,8 @@ window.WorkspaceTelemetry = (() => {
         if (!next) return;
         engine = next;
         $('#status-dot').classList.toggle('ok', Boolean(engine.running && engine.modelLoaded));
-        $('#engine-state').textContent = engine.phase || (engine.code === 'ENGINE_AUTH_REQUIRED' ? 'Ошибка авторизации API' : engine.busy ? 'Выполняется запрос' :
-          engine.running ? (engine.modelLoaded ? 'Модель готова' : 'Сервер отвечает · модель не готова') : 'Модель не запущена');
+        $('#engine-state').textContent = (engine.modelLoaded && engine.phase === 'Ошибка' ? null : engine.phase) || (engine.code === 'ENGINE_AUTH_REQUIRED' ? 'Ошибка авторизации API' : engine.busy ? 'Выполняется запрос' :
+          engine.running ? (engine.modelLoaded ? (engine.mode === 'wsl' && !engine.owned ? 'Модель готова · внешний WSL' : 'Модель готова') : engine.loading ? 'Модель загружается' : 'Сервер отвечает · модель не готова') : 'Модель не запущена');
         $('#model-name').textContent = engine.model || 'Модель не загружена';
         if (engine.host && engine.port) $('#provider-endpoint').textContent = engine.host + ':' + engine.port;
         schedule();

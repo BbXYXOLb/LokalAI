@@ -41,25 +41,16 @@ let ggufChild;
 function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return false; } }
 
 // ---------- WSL ----------
-// D:\LokalAI -> /mnt/d/LokalAI
-function wslProjectRoot() {
-  const winRoot = root();
-  const m = winRoot.match(/^([A-Za-z]):[\\/]?(.*)$/);
-  let wsl;
-  if (m) {
-    const drive = m[1].toLowerCase();
-    const rest = m[2].replace(/\\/g, '/').replace(/^\//, '');
-    wsl = `/mnt/${drive}/${rest}`;
-  } else {
-    wsl = winRoot.replace(/\\/g, '/');
-  }
-  return wsl.replace(/\/+$/, '');
-}
+let wslChild;
+let leaseCheck;
+
+function wslArgs(distro, command) { return ['-d', distro, '--', 'bash', '-lc', command]; }
+
+function wslLog() { return path.join(root(), 'data', 'llama-server.log'); }
 
 // Запустить команду в WSL-дистрибутиве, вернуть {ok, code, stdout, stderr}.
-function wslShell(command, { timeoutMs = 120000 } = {}) {
-  const distro = eng().distro;
-  const args = ['-d', distro, '--', 'bash', '-lc', command];
+function wslShell(command, { timeoutMs = 120000, distro = eng().distro } = {}) {
+  const args = wslArgs(distro, command);
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
@@ -90,6 +81,45 @@ function wslShell(command, { timeoutMs = 120000 } = {}) {
       done({ ok: code === 0, code, stdout, stderr });
     });
   });
+}
+
+async function wslOwns(state, fresh = false) {
+  if (!state.wslLease || !state.distro) return false;
+  if (state.wslLease === wslChild?.token) return !wslChild.exited;
+  if (!fresh && leaseCheck?.token === state.wslLease && Date.now() < leaseCheck.until) return leaseCheck.result;
+  if (typeof state.pidFile !== 'string' || !state.pidFile.startsWith('/')) return null;
+  const result = await wslShell(profiles.wslProbe(state.wslLease, state.pidFile), { timeoutMs: 3500, distro: state.distro });
+  const owned = result.ok ? true : result.code === 3 ? false : null;
+  leaseCheck = { token: state.wslLease, until: Date.now() + 5000, result: owned };
+  return owned;
+}
+
+async function ownedWsl(state, distro) {
+  return state.distro === distro && await wslOwns(state) === true;
+}
+
+function launchWsl(e, token, pidFile) {
+  const command = profiles.wslLaunch(e.profile, e, token, pidFile);
+  const log = wslLog();
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  const fd = fs.openSync(log, 'a');
+  let child;
+  try {
+    fs.writeSync(fd, '\n[' + new Date().toISOString() + '] Запуск WSL ' + e.distro + '\n');
+    child = spawn('wsl', wslArgs(e.distro, command), { windowsHide: true, stdio: ['ignore', fd, fd] });
+  } finally { fs.closeSync(fd); }
+  const attempt = { token, exited: false };
+  wslChild = attempt;
+  function finished(message) {
+    if (attempt.exited) return;
+    attempt.exited = true;
+    attempt.message = message;
+    try { fs.appendFileSync(log, '\n' + message + '\n'); } catch { /* The exit is still reported to the GUI. */ }
+  }
+  child.once('error', (error) => finished('Не удалось запустить wsl.exe: ' + (error.code || 'ошибка запуска')));
+  child.once('close', (code, signal) => finished('Скрипт WSL завершился' + (signal ? ' (' + signal + ')' : ' с кодом ' + code)));
+  child.unref();
+  return attempt;
 }
 
 // ---------- API / статус ----------
@@ -127,7 +157,18 @@ async function status({ retryAuth = false } = {}) {
   if (retryAuth) engineHttp.retry(e);
   let running = false;
   let auth;
-  try { running = e.external || await readyHttp(e); }
+  try {
+    if (e.external) running = true;
+    else {
+      const health = await engineHttp.get(e, '/health', 4000);
+      running = health.status === 200 && health.data?.status === 'ok' || health.status === 503;
+      if (health.status === 503) {
+        const mode = currentMode();
+        const owned = Boolean(ggufChild || (mode === 'wsl' && await ownedWsl(readState(), e.distro)));
+        return { running, loading: true, owned, modelLoaded: false, ok: false, host, port, mode };
+      }
+    }
+  }
   catch (error) { if (error.code === engineHttp.code) auth = error; }
   let model = null;
   let ctx = null;
@@ -158,9 +199,16 @@ async function status({ retryAuth = false } = {}) {
       pid = fs.readFileSync(pidFile, 'utf8').trim() || null;
     } catch (err) { /* нет pidfile */ }
   }
+  if (auth && !e.authError && !await portOpen(host, port)) {
+    engineHttp.retry(e);
+    auth = null;
+    running = false;
+  }
+  const mode = currentMode();
+  const owned = Boolean(ggufChild || (mode === 'wsl' && await ownedWsl(st, e.distro)));
   return { ...(auth ? { code: auth.code, error: auth.message } : {}),
     running: auth ? !e.authError : e.external ? !!model : running, modelLoaded: !!model, ok, model, ctx, host, port, pid,
-    owned: Boolean(ggufChild || (st.wslLease && st.distro === e.distro)), mode: currentMode() };
+    owned, mode };
 }
 
 async function waitForReady(timeoutMs) {
@@ -263,24 +311,35 @@ function portOpen(host, port) {
 async function startWsl() {
   const e = eng();
   const cur = await status();
-  if (cur.code) return { reused: true, status: cur };
-  if (cur.modelLoaded) return { started: false, reused: true, status: cur };
-  if (await portOpen(e.host, e.port)) throw new Error('Порт занят или модель уже загружается. Проверьте соединение и журнал.');
-  if (readState().wslLease) throw new Error('Предыдущий запуск ещё зарегистрирован. Сначала остановите его.');
-  const wslRoot = wslProjectRoot();
-  const log = wslRoot + '/data/llama-server.log';
-  const token = randomUUID();
-  const pidFile = wslRoot + '/data/engine-wsl-' + token + '.pid';
-  fs.mkdirSync(path.join(root(), 'data'), { recursive: true });
-  const launched = await wslShell(profiles.wslLaunch(e.profile, e, token, log, pidFile), { timeoutMs: 15000 });
-  if (!launched.ok) {
-    fs.appendFileSync(path.join(root(), 'data', 'llama-server.log'), '\n' + (launched.stderr || launched.error || 'Ошибка запуска WSL').slice(-4000) + '\n');
-    throw new Error('Не удалось запустить WSL. Проверьте журнал движка.');
+  if (cur.code || cur.modelLoaded) return { reused: true, status: cur };
+  const timeout = (e.readyTimeoutSec || 300) * 1000;
+  if (cur.loading) return { reused: true, status: await waitForReady(timeout) };
+  if (await portOpen(e.host, e.port)) throw new Error('Порт занят. API llama-server на нём не подтвердил готовность.');
+  const saved = readState();
+  if (saved.wslLease) {
+    const owned = await wslOwns(saved, true);
+    if (owned === null) throw new Error('Не удалось проверить предыдущий запуск WSL. Откройте журнал движка.');
+    if (owned) {
+      if (saved.distro !== e.distro) throw new Error('В другом дистрибутиве WSL уже работает движок LokalAI.');
+      return { reused: true, status: await waitForReady(timeout) };
+    }
+    writeState({ mode: 'wsl' });
   }
+  const token = randomUUID();
+  const pidFile = '/tmp/lokalai-engine-' + token + '/pid';
+  const attempt = launchWsl(e, token, pidFile);
   writeState({ mode: 'wsl', wslLease: token, pidFile, distro: e.distro, startedAt: Date.now() });
-  const st = await waitForReady((e.readyTimeoutSec || 300) * 1000);
-  if (!st.modelLoaded && !st.code) throw new Error('API не подтвердил готовность. Проверьте журнал, CUDA и доступную VRAM.');
-  return { started: true, status: st };
+  const deadline = Date.now() + timeout;
+  do {
+    const result = await status();
+    if (result.modelLoaded || result.code) return { started: !attempt.exited, reused: attempt.exited, status: result };
+    if (attempt.exited && !result.loading) {
+      if (readState().wslLease === token) writeState({ mode: 'wsl' });
+      throw new Error(attempt.message + '. Проверьте журнал движка.');
+    }
+    await sleep(500);
+  } while (Date.now() < deadline);
+  throw new Error('WSL запущен, но API не подтвердил готовность модели за отведённое время. Проверьте журнал движка.');
 }
 
 async function stopWsl() {
@@ -291,7 +350,10 @@ async function stopWsl() {
   const deadline = Date.now() + 12000;
   while (Date.now() < deadline && await portOpen(eng().host, eng().port)) await sleep(400);
   const stopped = !await portOpen(eng().host, eng().port);
-  if (stopped) writeState({ mode: 'wsl' });
+  if (stopped) {
+    engineHttp.retry(apiEngine());
+    writeState({ mode: 'wsl' });
+  }
   return { stopped, status: await status() };
 }
 
@@ -368,7 +430,7 @@ function stopOwnedGguf() {
 }
 
 module.exports = {
-  status, start, stop, health, apiEngine, wslShell, wslProjectRoot,
+  status, start, stop, health, apiEngine, wslShell,
   portOpen, currentMode, setMode, startLocal, stopLocal, stopOwnedGguf, readState, writeState,
 };
 

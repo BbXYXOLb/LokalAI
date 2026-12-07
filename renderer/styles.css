@@ -260,3 +260,22 @@ progress::-webkit-progress-value { transition: width 180ms ease-out; }
 #engine-quick > summary { cursor: pointer; }
 #engine-quick-actions { position: absolute; top: 100%; right: 0; z-index: 20; min-width: 220px; display: grid; padding: 8px; }
 #engine-log { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }
+
+#engine-profile-form fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px 14px;
+  min-inline-size: 0;
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+#engine-profile-form label:has(input:is([name="executable"], [name="cwd"], [name="model"], [type="password"])) {
+  grid-column: 1 / -1;
+}
+#engine-profile-form label > :is(input:not([type="checkbox"]), select, textarea) {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+}

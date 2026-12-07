@@ -17,7 +17,7 @@ test('custom WSL profiles preserve literal CUDA, context, arguments and paths', 
   assert.equal(effective({ ...profile, keyRef: 'none' }, { apiKey: 'fixture' }).apiKey, '');
   assert.equal(result.contextSize, 131072);
   assert.equal(result.localGguf, null);
-  const command = wslLaunch(profile, {}, 'fixture', '/tmp/log', '/tmp/pid');
+  const command = wslLaunch(profile, {}, 'fixture', '/tmp/lokalai-fixture/pid');
   assert.match(command, /setsid/);
   assert.match(command, /'PI2_CTX=131072'/);
   assert.match(command, /'\$\(echo injected\)'/);
@@ -81,4 +81,22 @@ test('native engine starts once, waits for the model API and only stops its own 
     assert.equal(await engine.portOpen('127.0.0.1', port), false);
     assert.equal((await engine.stop()).stopped, false);
   } finally { engine.stopOwnedGguf(); }
+});
+
+
+test('WSL command runs the original script in foreground and returns its real exit code', { skip: process.platform === 'win32' }, (t) => {
+  const { spawnSync } = require('node:child_process');
+  const path = require('node:path');
+  const folder = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'lokalai-wsl-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const script = path.join(folder, "скрипт с 'кавычкой'");
+  fs.writeFileSync(script, 'printf "%s|%s|%s\n" "$PWD" "$PI2_CTX" "$1"\nprintf "ошибка запуска\n" >&2\nexit 23\n');
+  const profile = validate({ type: 'wsl', name: 'fixture', distro: 'Ubuntu', cwd: folder, executable: script,
+    env: { PI2_CTX: '131072' }, args: ['аргумент с пробелами'] });
+  const result = spawnSync('bash', ['-lc', wslLaunch(profile, {}, 'fixture', path.join(folder, 'lease', 'pid'))],
+    { encoding: 'utf8', timeout: 5000 });
+  assert.equal(result.status, 23);
+  assert.equal(result.stdout.trim(), folder + '|131072|аргумент с пробелами');
+  assert.match(result.stderr, /ошибка запуска/);
+  assert.match(fs.readFileSync(path.join(folder, 'lease', 'pid'), 'utf8'), /^\d+\n$/);
 });

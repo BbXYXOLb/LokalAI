@@ -17,6 +17,7 @@ test('custom WSL launch, health, models, props and tool streaming use the effect
   for (const dir of ['core', 'telegram']) fs.cpSync(path.join(__dirname, '..', dir), path.join(temp, dir), { recursive: true });
   const calls = [];
   let required = 'fixture-bearer';
+  let ready = true;
   const server = http.createServer(async (req, res) => {
     calls.push(req.url);
     if (req.headers.authorization !== 'Bearer ' + required) {
@@ -24,6 +25,7 @@ test('custom WSL launch, health, models, props and tool streaming use the effect
       return;
     }
     const model = 'qwen-fixture';
+    if (req.url === '/health' && !ready) return res.writeHead(503).end('{"status":"loading model"}');
     if (req.url === '/health') return res.end('{"status":"ok"}');
     if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: model, meta: { n_ctx: 131072 } }] }));
     if (req.url.startsWith('/props?')) return res.end('{"default_generation_settings":{"n_ctx":131072}}');
@@ -45,16 +47,31 @@ test('custom WSL launch, health, models, props and tool streaming use the effect
   await new Promise((resolve) => reservation.close(resolve));
   t.after(() => server.close());
   let launches = 0;
-  t.mock.method(require('node:child_process'), 'spawn', (file, args) => {
+  let failLaunch = false;
+  let processHandle;
+  t.mock.method(require('node:child_process'), 'spawn', (file, args, options) => {
     assert.equal(file, 'wsl');
     assert.equal(args[1], 'Ubuntu-24.04');
+        if (args.at(-1).startsWith('pid=')) {
+      const probe = new EventEmitter();
+      probe.stdout = new PassThrough();
+      probe.stderr = new PassThrough();
+      queueMicrotask(() => probe.emit('close', 3));
+      return probe;
+    }
     assert.match(args.at(-1), /launch-fixture/);
     assert.doesNotMatch(args.at(-1), /fixture-bearer/);
     launches++;
     const child = new EventEmitter();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
-    server.listen(port, '127.0.0.1', () => child.emit('close', 0));
+    child.unref = () => {};
+    processHandle = child;
+    if (failLaunch) {
+      fs.writeSync(options.stdio[2], 'Ошибка из Ubuntu\n');
+      queueMicrotask(() => child.emit('close', 23));
+    }
+    else server.listen(port, '127.0.0.1');
     return child;
   });
 
@@ -110,6 +127,28 @@ test('custom WSL launch, health, models, props and tool streaming use the effect
   assert.equal((await engine.status()).modelLoaded, true);
   assert.equal((await llm.chatComplete(messages)).content, 'Ответ');
   assert.equal(launches, 1);
+
+  processHandle.emit('close', 0);
+  assert.equal((await engine.status()).owned, false);
+  ready = false;
+  assert.equal((await engine.status()).loading, true);
+  setTimeout(() => { ready = true; }, 250);
+  const external = await engine.start();
+  assert.equal(external.reused, true);
+  assert.equal(external.status.modelLoaded, true);
+  assert.equal(external.status.owned, false);
+  assert.equal(launches, 1);
+  await new Promise((resolve) => server.close(resolve));
+  failLaunch = true;
+  const started = Date.now();
+  await assert.rejects(engine.start(), /с кодом 23/);
+  assert.ok(Date.now() - started < 4500);
+  assert.equal(engine.readState().wslLease, undefined);
+  const journal = fs.readFileSync(path.join(temp, 'data', 'llama-server.log'), 'utf8');
+  assert.match(journal, /Запуск WSL Ubuntu-24.04/);
+  assert.match(journal, /с кодом 23/);
+  assert.match(journal, /Ошибка из Ubuntu/);
+  assert.doesNotMatch(journal, /fixture-bearer|rotated-fixture/);
 });
 
 test('Windows DPAPI key survives serialisation and does not become a raw engine field', { skip: process.platform !== 'win32' }, () => {
