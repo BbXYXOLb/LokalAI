@@ -54,7 +54,7 @@ function report(error, phase, { convId, taskId } = {}) {
   const id = randomUUID();
   const names = new Set(['Error', 'SyntaxError', 'TypeError', 'RangeError', 'AbortError']);
   const exception = names.has(err.name) ? err.name : 'Error';
-  const operation = ['project.submit', 'baseline.read', 'baseline.write'].includes(err.operation) ? err.operation : null;
+  const operation = ['project.submit', 'project.inventory', 'baseline.read', 'baseline.write'].includes(err.operation) ? err.operation : null;
   const path = operation?.startsWith('baseline.') && typeof err.projectFile === 'string' && err.projectFile.length <= 240 &&
     err.projectFile.split('/').every((part) => /^[\p{L}\p{N}_ -][\p{L}\p{N}_. -]*$/u.test(part))
     ? err.projectFile.replace(/[^/]*(?:secret|password|token|api[_-]?key|keystore)[^/]*/giu, '[скрыто]') : null;

@@ -420,6 +420,31 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     }
   }
 
+  function dependenciesDone(run, task) {
+    return task.dependencies.every((id) => run.tasks.find((candidate) => candidate.id === id)?.status === 'done');
+  }
+
+  function clearPreflight(task) {
+    task.status = 'pending';
+    task.error = null;
+    delete task.blocker;
+    delete task.preflightBlocked;
+    delete task.diagnostic;
+  }
+
+  async function preflight(run, task, signal, probes) {
+    const problem = await checkBlocked(run, task, signal, probes);
+    if (!problem) {
+      if (task.preflightBlocked) clearPreflight(task);
+      return true;
+    }
+    task.status = 'blocked';
+    task.error = problem.reason;
+    task.blocker = problem;
+    task.preflightBlocked = true;
+    return false;
+  }
+
   async function recheck(convId, signal) {
     if (active.has(convId)) throw new Error('Проверка уже выполняется или проект активен');
     const run = get(convId);
@@ -431,20 +456,13 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       for (const task of run.tasks) {
         signal?.throwIfAborted();
         if (task.status !== 'pending' && !(task.status === 'blocked' && task.blocker)) continue;
-        const problem = await checkBlocked(run, task, signal, probes);
-        if (problem) {
-          task.status = 'blocked';
-          task.error = problem.reason;
-          task.blocker = problem;
-          task.preflightBlocked = true;
-        } else if (task.preflightBlocked) {
-          resolved = true;
-          task.status = 'pending';
-          task.error = null;
-          delete task.blocker;
-          delete task.preflightBlocked;
-          delete task.diagnostic;
+        if (!dependenciesDone(run, task)) {
+          // Older releases persisted speculative denials before a producer could create its outputs.
+          if (task.preflightBlocked) clearPreflight(task);
+          continue;
         }
+        const wasBlocked = task.preflightBlocked;
+        if (await preflight(run, task, signal, probes) && wasBlocked) resolved = true;
       }
       if (prepare && run.config.mode === 'autonomous' && run.integration?.blocker) {
         const problem = await checkBlocked(run, null, signal, probes);
@@ -521,15 +539,21 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       run.activeSince = Date.now();
       run.startedAt ??= run.activeSince;
       save(run);
+      const probes = new Map();
       while (!signal?.aborted) {
         const ready = run.tasks.filter((task) => task.status === 'pending' &&
-          task.dependencies.every((id) => run.tasks.find((candidate) => candidate.id === id)?.status === 'done'))
+          dependenciesDone(run, task))
           .sort((a, b) => b.priority - a.priority);
         for (const task of ready) {
           const runningTasks = [...running.values()];
           const limit = task.model === 'local' ? 1 : run.config.parallel;
           const sameKind = runningTasks.filter((job) => (job.task.model === 'local') === (task.model === 'local')).length;
           if (sameKind >= limit) continue;
+          if (!await preflight(run, task, signal, probes)) {
+            save(run);
+            continue;
+          }
+          if (signal?.aborted) break;
           const controller = new AbortController();
           const job = { task, controller };
           running.set(task.id, job);

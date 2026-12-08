@@ -34,6 +34,7 @@ function discover() {
   const javaHome = process.env.JAVA_HOME && path.join(process.env.JAVA_HOME, 'bin', executable('java'));
   return { sdk: sdk || null, studio: studio || null, adb: sdk ? path.join(sdk, 'platform-tools', executable('adb')) : null,
     emulator: !!sdk && file(path.join(sdk, 'emulator', executable('emulator'))),
+    javaHome: file(javaHome) ? process.env.JAVA_HOME : file(bundledJava) ? path.dirname(path.dirname(bundledJava)) : null,
     java: file(javaHome) || file(bundledJava) || require('./system').which('java').length > 0,
     gradle: require('./system').which('gradle').length > 0,
     docker: !!dockerExecutable(process.platform) };
@@ -250,7 +251,8 @@ function createAndroidTools({ scope, root, runBuild = runIsolatedTest, probeImag
         if (context.manualApproved !== true) throw blocked(blocker('approval', 'Локальная сборка требует ручного подтверждения точной команды',
           { tool: 'android.local_gradle', permission: 'ручное подтверждение', alternatives: ['android.gradle'] }));
         scope.check('.', 'terminal');
-        const problem = localBuildProblem(scope);
+        const host = discover();
+        const problem = localBuildProblem(scope, () => host);
         if (problem) throw blocked(problem);
         const win = process.platform === 'win32';
         const launcher = wrapperName();
@@ -259,13 +261,19 @@ function createAndroidTools({ scope, root, runBuild = runIsolatedTest, probeImag
         const argv = win ? ['/d', '/c', '.\\gradlew.bat', ...args] : args;
         const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
           /^(?:PATH|JAVA_HOME|ANDROID_HOME|ANDROID_SDK_ROOT|GRADLE_USER_HOME|USERPROFILE|HOME|TEMP|TMP|SYSTEMROOT|WINDIR)$/i.test(key)));
+        for (const key of Object.keys(env)) {
+          if (/^(?:ANDROID_HOME|ANDROID_SDK_ROOT)$/i.test(key) || (host.javaHome && /^JAVA_HOME$/i.test(key))) delete env[key];
+        }
+        env.ANDROID_HOME = env.ANDROID_SDK_ROOT = host.sdk;
+        if (host.javaHome) env.JAVA_HOME = host.javaHome;
         try {
           const { stdout, stderr } = await run(binary, argv, { cwd: scope.root, env, windowsHide: true,
             signal: context.signal, timeout: 300000, maxBuffer: 2 * 1024 * 1024 });
           return { exit: 0, stdout: stdout.slice(-12000), stderr: stderr.slice(-8000) };
         } catch (error) {
           context.signal?.throwIfAborted();
-          return { exit: typeof error.code === 'number' ? error.code : null, stderr: String(error.stderr || error.message).slice(-8000) };
+          return { exit: typeof error.code === 'number' ? error.code : null, stdout: String(error.stdout || '').slice(-12000),
+            stderr: String(error.stderr || error.message).slice(-8000) };
         }
       }, { manualOnly: true, approvalDetail: (args) =>
         'Рабочая директория: ' + scope.root + '\nКоманда: ' + (process.platform === 'win32' ? 'gradlew.bat' : './gradlew') +
