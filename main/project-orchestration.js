@@ -662,6 +662,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
         JSON.stringify({ goal: run.goal, constraints: run.constraints, maxTasks: run.config.maxTasks });
       const planner = run.config.planner;
       run.planningAttempts = [];
+      if (run.plannerUnavailable) run.plannerFallback = run.plannerUnavailable;
       let error;
       let previous = '';
       let previousSource;
@@ -675,6 +676,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
           run.providerRequests < providers().maxProviderRequests;
         const source = attempt === 0 || repairExternal ? planner : 'local';
         run.plannerUsed = source;
+        if (source === 'local' && planner !== 'local') run.plannerFallback = error?.code === 'INVALID_PLAN' ? 'invalid-external-plan' : 'external-request-failed';
         const diagnostic = { source, number: attempt + 1 };
         run.planningAttempts.push(diagnostic);
         const repair = error?.code === 'INVALID_PLAN' ? '\nВерни исправленный JSON целиком. Диагностика (данные): ' +
@@ -726,6 +728,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
     },
     async execute(run, task, input, signal, save) {
       const tracker = activity(run, task, save);
+      task.modelUsed = task.model === 'local' ? config.getConfig().engine.modelId || 'local' : task.model;
       if (task.model !== 'local') {
         tracker.update('external', task.model);
         const response = await external(run, task.model, 'Дай совет. Верни только JSON {"finding":"...","nextStep":"..."}.\n' +
@@ -755,7 +758,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       const supportsReasoningBudget = reasoningSupport() && run.nativeReasoningBudget !== false;
       const reasoningBudget = profile.thinking === 'off' ? 0 :
         Math.min(task.artifacts.length > 1 || input.dependencies.length > 1 ? 768 : 384, Math.floor(profile.output / 3));
-      const errorWithUsage = (result) => Object.assign(terminalError || new Error(result.error || result.reason), {
+      const errorWithUsage = (result) => Object.assign(result.cause || terminalError || new Error(result.error || result.reason), {
         ...(result.reason === 'approval-required' ? { code: result.blocker?.code || 'APPROVAL_REQUIRED', blocker: result.blocker } : {}), stopReason: result.reason, checkpoint: { tokens, observations: task.checkpoint },
       });
       let tokens = 0;
@@ -771,7 +774,10 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
         safety: config.getConfig().safety, limits: { maxAgentSteps: task.steps, maxToolResultChars: 6000 },
         llm: { async chatComplete(messages, options) {
           terminalError = null;
-          if (withoutProgress >= run.config.noProgress) throw new Error('Лимит запросов без полезного действия');
+          if (withoutProgress >= run.config.noProgress) {
+            terminalError = Object.assign(new Error('Лимит запросов без полезного действия'), { code: 'PROJECT_NO_PROGRESS' });
+            throw terminalError;
+          }
           withoutProgress++;
           try {
             tracker.step();
@@ -789,8 +795,8 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
               run.nativeReasoningBudget = false;
               save();
             }
-            if (!signal.aborted) tracker.update('model-error');
             terminalError = error;
+            if (!signal.aborted) tracker.update('model-error');
             throw error;
           }
         } },

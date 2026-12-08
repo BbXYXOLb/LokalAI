@@ -202,6 +202,7 @@ function createAgent(opts = {}) {
         ...(error?.blocker ? { blocker: error.blocker } : {}),
         ...(error?.workspaceCode ? { workspaceCode: error.workspaceCode } : {}),
       };
+      if (error instanceof Error) Object.defineProperty(r, 'cause', { value: error });
       if (resumable) r.history = messages.slice(); // для «Продолжить выполнение»
       sendStep({ kind: 'final', reason, ok: r.ok, steps: steps.length, limit: maxAgentSteps });
       return r;
@@ -277,7 +278,7 @@ function createAgent(opts = {}) {
               sendStep({ kind: 'retry', step: llmCalls, attempt: retries, channel: 'reasoning', error: 'Достигнут лимит рассуждения' });
               continue;
             }
-            return finish(lastContent, 'llm-error', new Error('Достигнут лимит рассуждения без завершения генерации'));
+            return finish(lastContent, 'llm-error', Object.assign(new Error('Достигнут лимит рассуждения без завершения генерации'), { code: 'LLM_REASONING_LIMIT', cancelInitiator: 'reasoning-guard' }));
           }
           if (res.finishReason === 'repetition') {
             loopChannel = res.loopChannel;
@@ -313,7 +314,8 @@ function createAgent(opts = {}) {
         } catch (e) {
           const message = String(e.message || e);
           const invalidJson = /failed to parse tool call arguments as json/i.test(message);
-          if (attempt < maxRetries && llmCalls < maxAgentSteps && (invalidJson ? generation?.repairJson : /HTTP (408|429|5\d\d)|timeout|ETIMEDOUT|ECONNRESET|socket hang up|stream (error|closed)/i.test(message))) {
+          const transient = ['LLM_IDLE_TIMEOUT', 'LLM_CONNECT_TIMEOUT', 'LLM_STREAM_CLOSED'].includes(e.code);
+          if (attempt < maxRetries && llmCalls < maxAgentSteps && (invalidJson ? generation?.repairJson : transient || /HTTP (408|429|5\d\d)|timeout|ETIMEDOUT|ECONNRESET|socket hang up|stream (error|closed)/i.test(message))) {
             repair ||= invalidJson;
             retries++;
             sendStep({ kind: 'retry', step: llmCalls, attempt: retries, error: invalidJson ? 'Некорректный JSON вызова' : 'Временная ошибка API' });

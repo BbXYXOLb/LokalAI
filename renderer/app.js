@@ -921,11 +921,19 @@ function drawProjectPlan({ run: plan, active, budget }) {
   const tasks = plan?.tasks || [];
   const completed = tasks.filter(({ status }) => status === 'done').length;
   $('#orchestration-goal').textContent = plan?.goal || 'Текущий план';
-  const lastError = plan?.integration?.error || plan?.errors?.at(-1);
+  const lastError = plan?.integration?.status === 'blocked' ? plan.integration.error : plan?.diagnostic?.message;
+  const plannerFallback = {
+    'autonomous-consent': 'Автономный режим не запрашивает согласие на передачу данных внешней модели',
+    'project-sharing': 'Передача данных проекта запрещена настройками проекта',
+    'delegation-disabled': 'Делегирование выключено в настройках моделей',
+    'provider-unavailable': 'Выбранный провайдер недоступен',
+    'invalid-external-plan': 'Внешняя модель вернула некорректный план',
+    'external-request-failed': 'Запрос к внешней модели завершился ошибкой',
+  }[plan?.plannerFallback];
   $('#orchestration-progress').textContent = plan
     ? projectStates[plan.status] + (tasks.length ? ' · ' + completed + ' из ' + tasks.length + ' этапов'
       : plan.status === 'planning' ? '' : ' · Этапы не запускались') + ' · Планировщик ' +
-      (plan.plannerUsed || plan.config.planner) + (plan.stopReason === 'time-limit' ? ' · Достигнут лимит времени' : '') + (typeof lastError === 'string' ? ' · ' + lastError : '')
+      (plan.plannerUsed || plan.config.planner) + (plannerFallback ? ' · Выбран ' + (plan.plannerRequested || plan.config.planner) + ' · ' + plannerFallback : '') + (plan.stopReason === 'time-limit' ? ' · Достигнут лимит времени' : '') + (typeof lastError === 'string' ? ' · ' + lastError : '')
     : 'В этом диалоге пока нет плана';
   const number = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
   const local = $('#orchestration-budget');
@@ -976,20 +984,33 @@ function drawProjectPlan({ run: plan, active, budget }) {
     const blockedBy = task.dependencies.filter((id) => !tasks.some((dep) => dep.id === id && dep.status === 'done'));
     const status = task.status === 'pending' && blockedBy.length ? 'Ожидает зависимость' : projectStates[task.status];
     card.append(element('strong', '', task.title),
-      element('p', '', status + ' · ' + task.model + ' · Приоритет ' + task.priority + ' · Попыток ' + task.attempts +
+      element('p', '', status + ' · ' + (task.modelUsed || task.model) + ' · Приоритет ' + task.priority + ' · Попыток ' + task.attempts +
         ' · Токенов ' + task.tokens + ' · ' + (task.durationMs / 1000).toFixed(1) + ' с'));
     if (task.dependencies.length) card.append(element('p', 'muted', 'Зависимости · ' + task.dependencies.join(', ')));
     if (task.error) card.append(element('p', '', task.error));
+    if (task.blocker) card.append(element('p', 'muted', [task.blocker.tool, task.blocker.reason, task.blocker.action].filter(Boolean).join(' · ')));
+    const cancellation = {
+      'project-deadline': 'Лимит времени проекта', 'stage-pause': 'Ручная пауза этапа',
+      'project-control': 'Ручная остановка проекта', caller: 'Запрос отменён приложением',
+    }[task.cancelInitiator];
+    if (cancellation) card.append(element('p', 'muted', cancellation));
+    const confirmVerification = task.verificationPending && task.status === 'blocked' &&
+      task.diagnostic?.code?.startsWith('APPROVAL_') && /^lokalai-android-local (apk|unit)$/.test(plan.config.testCommand);
+    if (confirmVerification) {
+      card.append(element('p', '', 'Повтор этапа запросит подтверждение команды «' + plan.config.testCommand + '».'));
+    }
     if (task.result?.checks?.length) card.append(element('p', '', 'Проверки · ' + task.result.checks.map((check) =>
       check.type + (check.path ? ' ' + check.path : '')).join(', ')));
     if (task.result?.finding) card.append(element('p', '', task.result.finding + (task.result.nextStep ? ' · ' + task.result.nextStep : '')));
     const action = !active && ['blocked', 'paused'].includes(task.status) ? 'retry' :
       (active && ['running', 'verifying'].includes(task.status)) || (!active && task.status === 'pending') ? 'pause' : null;
     if (action) {
-      const button = element('button', '', action === 'retry' ? 'Повторить этап' : 'Приостановить этап');
+      const button = element('button', '', confirmVerification ? 'Подтвердить проверку' : action === 'retry' ? 'Повторить этап' : 'Приостановить этап');
       button.type = 'button';
       button.dataset.taskAction = task.id + ':' + action;
-      button.onclick = () => run(() => projectControl(action, { id: task.id }));
+      button.onclick = () => run(async () => {
+        if (await projectControl(action, { id: task.id }) && confirmVerification) await projectControl('resume');
+      });
       card.append(button);
     }
     return card;
