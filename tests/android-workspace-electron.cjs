@@ -38,7 +38,11 @@ async function main() {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const input = JSON.parse(Buffer.concat(chunks));
-    const actions = [
+    const task = input.tools && JSON.parse(input.messages.find(({ role }) => role === 'user').content).task;
+    const actions = task?.id === 'review' ? [
+      ['fs.read', { path: report }],
+      ['fs.write', { path: 'reports/verified.txt', content: 'Проверен отчёт этапа' }],
+    ] : [
       ['fs.read', { path: path.join(project, source) }],
       ['fs.write', { path: 'reports\\audit.txt', content: 'Проверен локальный исходник' }],
       ['fs.edit', { path: source, before: 'class Sample', after: 'class SampleFixed' }],
@@ -53,6 +57,10 @@ async function main() {
       id: 'kotlin', title: 'Проверь и исправь Kotlin', goal: 'Прочитай исходник, создай отчёт и исправь класс', priority: 3, model: 'local',
       dependencies: [], files: [source, path.join(project, report)], artifacts: [path.join(project, source), report],
       criteria: [{ type: 'changed', path: source }, { type: 'contains', path: report, text: 'Проверен' }],
+    }, {
+      id: 'review', title: 'Проверь отчёт', goal: 'Прочитай отчёт предыдущего этапа', priority: 3, model: 'local',
+      dependencies: ['kotlin'], files: [report, 'reports/verified.txt'], artifacts: ['reports/verified.txt'],
+      criteria: [{ type: 'changed', path: 'reports/verified.txt' }],
     }] }) };
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.end('data: ' + JSON.stringify({ choices: [{ delta, finish_reason: action ? 'tool_calls' : 'stop' }] }) +
@@ -173,12 +181,14 @@ async function main() {
     assert.equal(response.projectPlan, true);
     assert.equal(response.ok, false);
     await assert.rejects(fs.access(path.join(project, 'gradle-invoked.txt')), { code: 'ENOENT' });
-    assert.deepEqual(calls, ['fs.read', 'fs.write', 'fs.edit']);
+    assert.deepEqual(calls, ['fs.read', 'fs.write', 'fs.edit', 'fs.read', 'fs.write']);
     assert.match(await fs.readFile(path.join(project, source), 'utf8'), /class SampleFixed\n\/\/ Правка пользователя/);
     assert.equal(await fs.readFile(path.join(project, report), 'utf8'), 'Проверен локальный исходник');
     assert.ok(toolResults.some((result) => result.ok && result.result?.content?.includes('Правка пользователя')));
     const before = await reopened.evaluate(() => window.api.invoke('project:plan'));
     assert.equal(before.run.tasks[0].baseline[report], null);
+    assert.ok(before.run.tasks[1].baseline[report]);
+    assert.deepEqual(before.run.tasks.map(({ status }) => status), ['done', 'done']);
     const resubmit = await reopened.evaluate(() => window.api.invoke('chat:send', {
       messages: [{ role: 'user', content: 'Исправь Android приложение заново' }], intentKind: 'development',
     }));
@@ -192,7 +202,7 @@ async function main() {
     const confirmed = await app.evaluate(() => globalThis.gradleConfirmations);
     assert.equal(confirmed.length, 2);
     assert.match(confirmed[1], win ? /gradlew\.bat --offline/ : /\.\/gradlew --offline/);
-    assert.deepEqual(calls, ['fs.read', 'fs.write', 'fs.edit']);
+    assert.deepEqual(calls, ['fs.read', 'fs.write', 'fs.edit', 'fs.read', 'fs.write']);
     console.log('ANDROID WORKSPACE ELECTRON PASS');
   } finally {
     await app?.close();

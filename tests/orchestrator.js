@@ -729,3 +729,39 @@ test('baseline distinguishes absent input from a new artifact and reports a rela
   assert.equal(report(Object.assign(new Error('secret contents'), { code: 'ENOENT', operation: 'baseline.read',
     projectFile: 'config/api_key.txt' }), 'stage-start').path, 'config/[скрыто]');
 });
+
+test('preflight waits for producers and recovers a persisted speculative denial', async (t) => {
+  const root = fs.mkdtempSync(path.join(tempRoot, 'lokalai-dependent-preflight-'));
+  const database = path.join(root, 'state.sqlite');
+  let store = createStore(database);
+  t.after(() => { store.close(); fs.rmSync(root, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  const created = path.join(root, 'producer.txt');
+  const checks = [];
+  const open = () => createOrchestrator({
+    store, plan: () => ({ tasks: [step('producer'), step('consumer', ['producer'])] }),
+    async prepare(_run, task) {
+      if (!task) return null;
+      checks.push(task.id);
+      if (task.id === 'consumer' && !fs.existsSync(created)) throw new Error('Вход ещё не создан');
+      return null;
+    },
+    baseline: () => ({}), verify: () => ({ checks: [] }), revalidate() {},
+    execute(_run, task) {
+      if (task.id === 'producer') fs.writeFileSync(created, 'Готово');
+      else assert.equal(fs.readFileSync(created, 'utf8'), 'Готово');
+      return {};
+    },
+  });
+  const run = await open().start({ convId, root, goal: 'Обнови проект', config: settings({ mode: 'autonomous' }), providers: [] });
+  Object.assign(run.tasks[1], { status: 'blocked', preflightBlocked: true, error: 'Старая ошибка', blocker: { code: 'APPROVAL_REQUIRED' } });
+  store.saveOrchestration(run);
+  store.close();
+  store = createStore(database);
+  const resumed = await open().resume(convId);
+  assert.equal(resumed.status, 'done');
+  assert.equal(resumed.tasks[1].error, null);
+  assert.equal(resumed.tasks[1].attempts, 1);
+  assert.equal(checks.filter((id) => id === 'consumer').length, 1);
+  assert.deepEqual(resumed.tasks.map(({ status }) => status), ['done', 'done']);
+});
