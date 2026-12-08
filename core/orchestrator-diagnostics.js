@@ -31,7 +31,8 @@ const workspaceMessages = {
   SANDBOX_INVALID: 'Путь встроенной песочницы указывает на ссылку или на объект, который не является каталогом.',
 };
 const codes = new Set([...Object.keys(workspaceMessages), 'EACCES', 'EPERM', 'ENOENT', 'ACCESS_DENIED', 'ENOSPC', 'ERR_SQLITE_ERROR',
-  'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'INPUT_BUDGET', 'PROJECT_PLAN_EXISTS', 'PROJECT_FILE_INVALID']);
+  'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'INPUT_BUDGET', 'PROJECT_PLAN_EXISTS', 'PROJECT_FILE_INVALID', 'PROJECT_NO_PROGRESS', 'LLM_HTTP_ERROR',
+  'LLM_CONNECT_TIMEOUT', 'LLM_IDLE_TIMEOUT', 'LLM_TOTAL_TIMEOUT', 'LLM_STREAM_CLOSED', 'LLM_SERVER_ERROR', 'LLM_REASONING_LIMIT']);
 
 function report(error, phase, { convId, taskId } = {}) {
   const err = error instanceof Error ? error : new Error('Rejected operation');
@@ -59,7 +60,18 @@ function report(error, phase, { convId, taskId } = {}) {
     err.projectFile.split('/').every((part) => /^[\p{L}\p{N}_ -][\p{L}\p{N}_. -]*$/u.test(part))
     ? err.projectFile.replace(/[^/]*(?:secret|password|token|api[_-]?key|keystore)[^/]*/giu, '[скрыто]') : null;
   const approval = code?.startsWith('APPROVAL_') || code === 'TERMINAL_SCOPE';
-  const message = workspaceMessages[code] || (approval ? 'Для продолжения проверьте разрешения проекта и повторите этап или проверку.' :
+  const cancelInitiator = ['connect-timeout', 'idle-timeout', 'total-timeout', 'project-deadline', 'stage-pause', 'project-control', 'reasoning-guard', 'caller'].includes(err.cancelInitiator) ? err.cancelInitiator : null;
+  const detail = {
+    PROJECT_NO_PROGRESS: 'Модель исчерпала лимит запросов без полезного действия. Этап остановлен, контрольные точки сохранены.',
+    LLM_CONNECT_TIMEOUT: 'Истекло время подключения к модели.',
+    LLM_IDLE_TIMEOUT: 'Модель перестала передавать данные.',
+    LLM_TOTAL_TIMEOUT: 'Истекло общее время генерации.',
+    LLM_STREAM_CLOSED: 'Поток модели оборвался до завершения ответа.',
+    LLM_SERVER_ERROR: 'Сервер модели сообщил об ошибке во время генерации.',
+    LLM_REASONING_LIMIT: 'Защита остановила рассуждение без полезного ответа.',
+    LLM_HTTP_ERROR: 'Сервер модели отклонил запрос.',
+  }[code];
+  const message = detail || workspaceMessages[code] || (approval ? 'Для продолжения проверьте разрешения проекта и повторите этап или проверку.' :
     code === 'PROJECT_PLAN_EXISTS' ? 'В чате уже есть план. Продолжите его или отмените в панели «План проекта», чтобы начать новый.' :
     operation === 'baseline.read' && code === 'ENOENT' ? 'Объявленный входной файл отсутствует.' :
     operation === 'baseline.read' && code === 'ACCESS_DENIED' ? 'Чтение входного файла запрещено политикой проекта.' :
@@ -71,7 +83,7 @@ function report(error, phase, { convId, taskId } = {}) {
   return { id, component: phase === 'ipc' ? 'Electron IPC' : phase === 'workspace' ? 'Workspace Manager' :
     phase === 'database' ? 'SQLite' : 'Task Orchestrator', phase,
     taskId: typeof taskId === 'string' && /^[a-f0-9-]{36}$/i.test(taskId) ? taskId : id,
-    convId: Number.isSafeInteger(convId) ? convId : null, exception, code, httpStatus, reason, planField, ...(operation ? { operation } : {}), ...(path ? { path } : {}), at: Date.now(), stack,
+    convId: Number.isSafeInteger(convId) ? convId : null, exception, code, httpStatus, reason, cancelInitiator, planField, ...(operation ? { operation } : {}), ...(path ? { path } : {}), at: Date.now(), stack,
     message: message + (path ? ' Файл «' + path + '».' : '') + (planField ? ' Поле: ' + planField + '.' : '') + (httpStatus ? ' HTTP ' + httpStatus + '.' : '') };
 }
 
