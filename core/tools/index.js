@@ -49,6 +49,8 @@ function buildTools(cfg, opts = {}) {
     blockedPatterns: safety.blockedCommandPatterns || [],
   });
 
+  if (!opts.scope?.id) termList.pop(); // Log reads require a registered workspace.
+
   const projList = projectTools.createProjectTools({
     check, protect, projectsDir,
     runTerminal: (cmd, cwd, context) => registry.get('terminal.run').run({ cmd, cwd }, context),
