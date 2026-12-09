@@ -279,3 +279,7 @@ progress::-webkit-progress-value { transition: width 180ms ease-out; }
   width: 100%;
   margin-top: 4px;
 }
+
+#process-dialog { width: min(840px, 94vw); }
+#process-log { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55vh; overflow: auto; }
+#process-actions { display: flex; flex-wrap: wrap; gap: 4px; }

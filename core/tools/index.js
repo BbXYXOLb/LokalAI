@@ -45,7 +45,6 @@ function buildTools(cfg, opts = {}) {
   });
   const termList = terminalTools.createTerminalTools({
     check, protect, sandboxRoot, scope: opts.scope,
-    timeoutMs: 60000,
     maxOutputChars: limits.maxToolResultChars || 20000,
     blockedPatterns: safety.blockedCommandPatterns || [],
   });

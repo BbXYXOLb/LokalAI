@@ -52,6 +52,7 @@ const AGENT_SYSTEM_PROMPT = [
   '- Для поиска установленных программ используй system.which, для версии system.version, для диагностики ОС system.environment. Избегай shell и чтения переменных среды. Для тестов и сборки используй только заранее одобренную команду lokalai-project или lokalai-test.',
   '- Для точечного изменения существующего файла прочитай его и вызови fs.edit. Не используй python -c, PowerShell или CMD для изменения файлов.',
   '- Если команда терминала запрещена или требует ручного подтверждения в автономном режиме, выбери доступный файловый инструмент или проверку и продолжи. Не повторяй отказанную команду и не обходи ограничения.',
+  '- Если Gradle сообщает gradle-offline-cache или gradle-dependency-resolution, не меняй исходники и версии библиотек для обхода. Укажи недостающие зависимости и требуемый сетевой доступ.',
   '- Не повторяй действие без изменений: если результат не меняется, смените стратегию.',
   '- Когда задание выполнено, дай краткий финальный ответ БЕЗ вызова инструментов.',
   '- Если задание невозможно, объясни почему и заверши.',
@@ -399,17 +400,34 @@ function createAgent(opts = {}) {
         } catch (e) {
           call = { ok: false, error: String((e && e.message) || e) };
         }
-        if (name === 'android.readiness' && call.ok && call.result?.ready === false && call.result.blocker) {
+        if (call.ok && call.result?.blocker &&
+            ((name === 'android.readiness' && call.result.ready === false) || name === 'android.local_gradle')) {
           const blocker = call.result.blocker;
-          call = { ok: false, code: blocker.code, error: blocker.reason, blocker };
+          call = { ...call, ok: false, code: blocker.code, error: blocker.reason, blocker };
         }
-        let content = truncateForModel(JSON.stringify(call), maxToolResultChars);
+        if (call.ok && call.result?.jobId && call.result.reason === 'cancelled') {
+          const blocker = { code: 'PROCESS_CANCELLED', reason: 'Команда остановлена пользователем',
+            action: 'Проверьте журнал перед повторным запуском.', autoRecover: false };
+          call = { ...call, ok: false, code: blocker.code, error: blocker.reason, blocker };
+        }
+        let content = JSON.stringify(call);
+        if (content.length > maxToolResultChars) {
+          const result = call.result;
+          const preview = (value) => typeof value === 'string' ? truncateForModel(value, Math.floor(maxToolResultChars / 5)) : undefined;
+          content = JSON.stringify({ ok: call.ok, code: call.code, error: preview(call.error), truncated: true,
+            ...(result?.jobId ? { result: { jobId: result.jobId, exit: result.exit, category: result.category,
+              reason: result.reason, stdout: preview(result.stdout), stderr: preview(result.stderr) } } :
+              { preview: preview(content) }) });
+        }
 
         // loop-guard: проверяем действие СО ВСЕМ РЕЗУЛЬТАТОМ (жесткие лимиты +
         // мягкий сигнал «результат не меняется»).
-        const v = generation?.repeatedActions === false ? { ok: true, reason: 'ok' } : guard.check({ tool: name, args }, call);
+        const v = generation?.repeatedActions === false ? { ok: true, reason: 'ok' } : guard.check({ tool: name, args }, call.result?.jobId
+          ? { exit: call.result.exit, reason: call.result.reason, category: call.result.category,
+            ...(call.result.exit === 0 || !call.result.category ? { stdout: call.result.stdout, stderr: call.result.stderr } : {}) }
+          : call);
         if (v.reason === 'repeated-result') {
-          content += '\n[loop-guard: результат не меняется — смените стратегию или завершите]';
+          content = JSON.stringify({ ...JSON.parse(content), guard: '[loop-guard: результат не меняется. Смените стратегию или завершите.]' });
         }
         const info = {
           kind: 'tool',
@@ -430,7 +448,8 @@ function createAgent(opts = {}) {
         // что в tool_calls ассистента выше).
         const key = refusalKey(name, call);
         const failure = key ? Object.assign(new Error(call.error), { blocker: call.blocker }) : null;
-        const waiting = key && refusedApprovals.has(key) ? failure : null;
+        const waiting = key && (['PROCESS_CANCELLED', 'GRADLE_DEPENDENCIES'].includes(call.code) ||
+          refusedApprovals.has(key)) ? failure : null;
         if (key) refusedApprovals.add(key);
         return {
           v, waiting, approval: failure,

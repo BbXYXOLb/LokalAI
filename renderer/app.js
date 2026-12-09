@@ -111,6 +111,9 @@ function displayHistory(data) {
   });
   messages = chatHistory.filter((m) => m.content).map(({ role, content }) => ({ role, content }));
   chat.replace(rows);
+  for (const card of processCards.values()) card.remove();
+  processCards.clear();
+  if ($('#process-dialog').open) $('#process-dialog').close();
   clearTaskProgress();
   scheduleTaskProgress();
   telemetry.load(history, data.delegationEvents);
@@ -205,6 +208,55 @@ subscribe('workspace:draft', ({ convId, stepComplete, discard, content, reasonin
     if (reasoning) updateStream('reasoning', reasoning, undefined, model);
     if (content) updateStream('content', content, undefined, model);
   }
+});
+const processCards = new Map();
+let displayedProcess;
+let processLog;
+function showProcess(job) {
+  $('#process-title').textContent = job.name + ' · ' + job.id;
+  const labels = { interrupted: 'Прервано', starting: 'Запуск', running: 'Выполняется', stopping: 'Остановка', done: 'Завершено', failed: 'Ошибка' };
+  $('#process-status').textContent = [labels[job.status], Number.isFinite(job.ms) ? Math.floor(job.ms / 1000) + ' с' : '',
+    job.exit == null ? '' : 'Код ' + job.exit, job.reason].filter(Boolean).join(' · ');
+  $('#process-stop').hidden = !['starting', 'running'].includes(job.status);
+  if (!processLog) $('#process-log').textContent = [job.stdout, job.stderr].filter(Boolean).join('\n').slice(-12000);
+}
+subscribe('process:changed', (job) => {
+  if (remote || job.convId !== conversation) return;
+  let card = processCards.get(job.id);
+  if (!card) {
+    if (processCards.size >= 20) {
+      const oldest = processCards.keys().next().value;
+      processCards.get(oldest).remove();
+      processCards.delete(oldest);
+    }
+    card = element('button', '', '');
+    card.type = 'button';
+    processCards.set(job.id, card);
+    $('#process-actions').append(card);
+  }
+  card.textContent = job.name + ' · ' + Math.floor(job.ms / 1000) + ' с' +
+    (job.exit == null ? '' : ' · код ' + job.exit);
+  card.onclick = () => {
+    displayedProcess = job.id;
+    processLog = null;
+    showProcess(job);
+    if (!$('#process-dialog').open) $('#process-dialog').showModal();
+  };
+  if (displayedProcess === job.id && $('#process-dialog').open) showProcess(job);
+});
+$('#process-stop').onclick = () => run(() => invoke('process:stop', { id: displayedProcess }));
+$('#process-load').onclick = () => run(async () => {
+  const id = displayedProcess;
+  processLog ||= { stream: 'stdout', offset: 0, decoder: new TextDecoder() };
+  const page = processLog;
+  const data = await invoke('process:output', { id, stream: page.stream, offset: page.offset });
+  if (!data || id !== displayedProcess || page !== processLog) return;
+  const bytes = Uint8Array.from(atob(data.data), (char) => char.charCodeAt(0));
+  const text = page.decoder.decode(bytes, { stream: bytes.length > 0 });
+  $('#process-log').textContent = text || (page.stream === 'stdout' ? 'Конец stdout. Нажмите ещё раз для stderr.' : 'Конец журнала.');
+  if (data.next === page.offset && page.stream === 'stdout') {
+    processLog = { stream: 'stderr', offset: 0, decoder: new TextDecoder() };
+  } else page.offset = data.next;
 });
 subscribe('workspace:event', ({ convId, entry }) => {
   if (!activeTurn || convId !== conversation) return;
@@ -987,6 +1039,17 @@ function drawProjectPlan({ run: plan, active, budget }) {
       element('p', '', status + ' · ' + (task.modelUsed || task.model) + ' · Приоритет ' + task.priority + ' · Попыток ' + task.attempts +
         ' · Токенов ' + task.tokens + ' · ' + (task.durationMs / 1000).toFixed(1) + ' с'));
     if (task.dependencies.length) card.append(element('p', 'muted', 'Зависимости · ' + task.dependencies.join(', ')));
+    for (const process of task.processes || []) {
+      const log = element('button', '', 'Журнал · ' + process.name);
+      log.type = 'button';
+      log.onclick = () => {
+        displayedProcess = process.id;
+        processLog = null;
+        showProcess({ ...process, status: process.state === 'starting' && !active ? 'interrupted' : process.state });
+        $('#process-dialog').showModal();
+      };
+      card.append(log);
+    }
     if (task.error) card.append(element('p', '', task.error));
     if (task.blocker) card.append(element('p', 'muted', [task.blocker.tool, task.blocker.reason, task.blocker.action].filter(Boolean).join(' · ')));
     const cancellation = {
@@ -995,7 +1058,7 @@ function drawProjectPlan({ run: plan, active, budget }) {
     }[task.cancelInitiator];
     if (cancellation) card.append(element('p', 'muted', cancellation));
     const confirmVerification = task.verificationPending && task.status === 'blocked' &&
-      task.diagnostic?.code?.startsWith('APPROVAL_') && /^lokalai-android-local (apk|unit)$/.test(plan.config.testCommand);
+      task.diagnostic?.code?.startsWith('APPROVAL_') && /^lokalai-android-local (apk|unit)(?: (auto|online|offline))?$/.test(plan.config.testCommand);
     if (confirmVerification) {
       card.append(element('p', '', 'Повтор этапа запросит подтверждение команды «' + plan.config.testCommand + '».'));
     }

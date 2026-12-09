@@ -490,7 +490,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       compression.before = Math.max(compression.before || 0, r.compression.before);
       compression.after = r.compression.after;
     }
-    const resumable = r.reason === 'approval-required' || gen.checkpoints && (isResumableReason(r.reason) || (r.reason === 'llm-error' && !!loadAgentResume(convId, remoteSafe)));
+    const resumable = r.reason === 'approval-required' || gen.checkpoints && (isResumableReason(r.reason) || (['llm-error', 'aborted'].includes(r.reason) && !!loadAgentResume(convId, remoteSafe)));
     if (resumable && Array.isArray(r.history) && r.history.length) {
       saveAgentResume(convId, { prompt, remoteSafe, profile, history: r.history, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
     } else if (r.reason === 'done') {
@@ -1610,6 +1610,17 @@ function registerIpc() {
         .filter((run) => run?.config.mode === 'autonomous' && !['done', 'cancelled'].includes(run.status))
         .map(progressSnapshot) : [],
     };
+  });
+  handle('process:output', (evt, input) => {
+    if (!fromMainFrame(evt) || remoteConversation(currentConvId)) return null;
+    const jobs = require('../core/process-jobs').processJobs();
+    if (jobs.describe(input?.id)?.convId !== currentConvId) return null;
+    return jobs.output(input?.id, input?.stream, input?.offset);
+  });
+  handle('process:stop', (evt, input) => {
+    if (!fromMainFrame(evt) || remoteConversation(currentConvId)) return false;
+    const jobs = require('../core/process-jobs').processJobs();
+    return jobs.describe(input?.id)?.convId === currentConvId && jobs.stop(input?.id);
   });
   handle('project:plan', (evt) => {
     if (!fromMainFrame(evt) || remoteConversation(currentConvId)) return { ok: false };
@@ -3155,6 +3166,7 @@ if (!gotLock) {
 app.on('before-quit', () => {
   quitting = true;
   voiceService.close();
+  require('../core/process-jobs').processJobs().stopAll();
 });
 
 app.on('will-quit', () => {

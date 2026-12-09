@@ -31,7 +31,7 @@ const workspaceMessages = {
   SANDBOX_INVALID: 'Путь встроенной песочницы указывает на ссылку или на объект, который не является каталогом.',
 };
 const codes = new Set([...Object.keys(workspaceMessages), 'EACCES', 'EPERM', 'ENOENT', 'ACCESS_DENIED', 'ENOSPC', 'ERR_SQLITE_ERROR',
-  'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'INPUT_BUDGET', 'PROJECT_PLAN_EXISTS', 'PROJECT_FILE_INVALID', 'PROJECT_NO_PROGRESS', 'LLM_HTTP_ERROR',
+  'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'INPUT_BUDGET', 'PROJECT_PLAN_EXISTS', 'PROJECT_FILE_INVALID', 'GRADLE_DEPENDENCIES', 'PROCESS_CANCELLED', 'PROJECT_NO_PROGRESS', 'LLM_HTTP_ERROR',
   'LLM_CONNECT_TIMEOUT', 'LLM_IDLE_TIMEOUT', 'LLM_TOTAL_TIMEOUT', 'LLM_STREAM_CLOSED', 'LLM_SERVER_ERROR', 'LLM_REASONING_LIMIT']);
 
 function report(error, phase, { convId, taskId } = {}) {
@@ -62,6 +62,8 @@ function report(error, phase, { convId, taskId } = {}) {
   const approval = code?.startsWith('APPROVAL_') || code === 'TERMINAL_SCOPE';
   const cancelInitiator = ['connect-timeout', 'idle-timeout', 'total-timeout', 'project-deadline', 'stage-pause', 'project-control', 'reasoning-guard', 'caller'].includes(err.cancelInitiator) ? err.cancelInitiator : null;
   const detail = {
+    PROCESS_CANCELLED: 'Команда остановлена. Журнал и контрольная точка сохранены.',
+    GRADLE_DEPENDENCIES: 'Gradle не смог получить зависимости. Проверьте кэш и доступ к репозиториям.',
     PROJECT_NO_PROGRESS: 'Модель исчерпала лимит запросов без полезного действия. Этап остановлен, контрольные точки сохранены.',
     LLM_CONNECT_TIMEOUT: 'Истекло время подключения к модели.',
     LLM_IDLE_TIMEOUT: 'Модель перестала передавать данные.',

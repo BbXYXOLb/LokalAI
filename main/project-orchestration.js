@@ -262,8 +262,9 @@ function toolSet(run, task, signal, observed, manager, reads) {
     } });
   }
   if (scope.id && scope.permissions().includes('terminal')) {
-    const tool = createTerminalTools({ sandboxRoot: root, scope, check: scope.check, signal, maxOutputChars: 2000,
-      blockedPatterns: config.getConfig().safety?.blockedCommandPatterns })[0];
+    const [tool, outputTool] = createTerminalTools({ sandboxRoot: root, scope, check: scope.check, signal, maxOutputChars: 2000,
+      blockedPatterns: config.getConfig().safety?.blockedCommandPatterns });
+    registry.register(outputTool);
     registry.register({
       ...tool, restrictedToSafe: true,
       description: 'Проверенные операции чтения, node --check, lokalai-test и предодобренные сборки и тесты lokalai-project. Для поиска используй fs.search, для правок — fs.edit.',
@@ -482,7 +483,12 @@ function activity(run, target, save) {
     },
     step() { count('steps'); update('generation'); },
     retry() { count('retries'); update('retry'); },
-    tool(kind, { id, state, name }) {
+    tool(kind, { id, state, name, exit, reason }) {
+      if (kind === 'process') {
+        target.processes = [...(target.processes || []).filter((item) => item.id !== id), { id, state, name, exit, reason }].slice(-20);
+        save();
+        return;
+      }
       if (kind !== 'tool') return;
       if (state === 'running') count('calls');
       if (state === 'executing' && pending.get(id)?.kind !== 'approval') return;
@@ -506,7 +512,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
     // Only the exact verifier selected in settings may ask for a one-time manual approval.
     const unattended = run.config.mode === 'autonomous' && !task;
     return tools(run.convId, registry, signal, scope, unattended, observe).call(tool.name,
-      task ? { task } : { cmd, cwd: scope.root });
+      task ? { task, mode: cmd.split(' ')[2] || 'auto' } : { cmd, cwd: scope.root });
   }
 
   async function local(run, messages, options, save) {
@@ -611,7 +617,10 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
         const response = await runVerification(run, scope, cmd, signal, tracker.tool);
         signal?.throwIfAborted();
         if (!response.ok || response.result?.exit !== 0) {
-          if (response.blocker) throw blocked(response.blocker);
+          if (response.blocker || response.result?.blocker) throw blocked(response.blocker || response.result.blocker);
+          if (response.result?.reason === 'cancelled') throw blocked({
+            code: 'PROCESS_CANCELLED', reason: 'Команда остановлена пользователем',
+          });
           throw Object.assign(new Error('Итоговая проверка завершилась ошибкой: ' + (response.error || 'код ' + response.result?.exit)), { code: response.code });
         }
       }
@@ -636,7 +645,10 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       }
       const response = await runVerification(run, scope, cmd, signal, tracker.tool);
       if (!response.ok || response.result?.exit !== 0) {
-        if (response.blocker) throw blocked(response.blocker);
+        if (response.blocker || response.result?.blocker) throw blocked(response.blocker || response.result.blocker);
+        if (response.result?.reason === 'cancelled') throw blocked({
+          code: 'PROCESS_CANCELLED', reason: 'Команда остановлена пользователем',
+        });
         throw Object.assign(new Error('Проверка командой не прошла: ' + (response.error || (response.result?.timeout ? 'тайм-аут' : 'код ' + response.result?.exit))), { code: response.code });
       }
       const result = verify(run, task, reply, workspacePermissions);

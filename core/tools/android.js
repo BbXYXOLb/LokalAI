@@ -11,6 +11,7 @@ const { safeCommand, dockerExecutable } = require('./safe-terminal');
 const { snapshot, limits, checkSize } = require('./isolated-project');
 const { runIsolatedTest, dockerEndpoint, inspectAndroidImage } = require('./isolated-test');
 
+const { processJobs } = require('../process-jobs');
 const { blocker, blocked } = require('../task-blockers');
 const run = promisify(execFile);
 const lease = new Map();
@@ -98,11 +99,11 @@ function explainBuild(args, scope) {
 
 const wrapperName = () => process.platform === 'win32' ? 'gradlew.bat' : 'gradlew';
 function localGradleTask(command) {
-  return /^lokalai-android-local (apk|unit)$/.exec(command)?.[1] || null;
+  return /^lokalai-android-local (apk|unit)(?: (auto|online|offline))?$/.exec(command)?.[1] || null;
 }
 
-function localGradleArgs(task) {
-  return ['--offline', '--no-daemon', task === 'apk' ? 'assembleDebug' : 'testDebugUnitTest'];
+function localGradleArgs(task, mode) {
+  return ['--console=plain', ...(mode === 'offline' ? ['--offline'] : []), task === 'apk' ? 'assembleDebug' : 'testDebugUnitTest'];
 }
 
 function localBuildProblem(scope, inspect = discover) {
@@ -131,7 +132,7 @@ function localBuildProblem(scope, inspect = discover) {
   return null;
 }
 
-function createAndroidTools({ scope, root, runBuild = runIsolatedTest, probeImage = inspectAndroidImage }) {
+function createAndroidTools({ scope, root, runBuild = runIsolatedTest, probeImage = inspectAndroidImage, jobs = processJobs(), inspectHost = discover }) {
   const prop = { type: 'string' };
   const schema = (properties = {}, required = Object.keys(properties)) => ({ type: 'object', properties, required });
   const result = (name, description, inputSchema, handler, extra = {}) => ({ name: 'android.' + name, description,
@@ -245,39 +246,63 @@ function createAndroidTools({ scope, root, runBuild = runIsolatedTest, probeImag
           stdout: reply.stdout.replace(/^LOKALAI_ANDROID_APK:.*$/gm, '').slice(-12000), stderr: reply.stderr.slice(-8000),
           apk: apks[0], testApk: apks[1] };
       }),
-    result('local_gradle', 'Запустить Gradle Wrapper проекта на этом компьютере после ручного подтверждения. Без изоляции Docker. Task: apk или unit, только offline.',
-      schema({ task: { type: 'string', enum: ['apk', 'unit'] } }), async ({ task }, context) => {
-        if (!['apk', 'unit'].includes(task)) throw new Error('Недопустимая команда Gradle');
+    result('local_gradle', 'Запустить Gradle Wrapper проекта на этом компьютере после ручного подтверждения. Без изоляции Docker. Задачи apk и unit. Auto пробует кэш, затем сеть при промахе; online использует сеть; offline использует кэш.',
+      schema({ task: { type: 'string', enum: ['apk', 'unit'] }, mode: { type: 'string', enum: ['auto', 'online', 'offline'] } }, ['task']), async ({ task, mode = 'auto' }, context) => {
+        if (!['apk', 'unit'].includes(task) || !['auto', 'online', 'offline'].includes(mode)) throw new Error('Недопустимая команда Gradle');
         if (context.manualApproved !== true) throw blocked(blocker('approval', 'Локальная сборка требует ручного подтверждения точной команды',
           { tool: 'android.local_gradle', permission: 'ручное подтверждение', alternatives: ['android.gradle'] }));
         scope.check('.', 'terminal');
-        const host = discover();
+        const host = inspectHost();
         const problem = localBuildProblem(scope, () => host);
         if (problem) throw blocked(problem);
         const win = process.platform === 'win32';
         const launcher = wrapperName();
-        const args = localGradleArgs(task);
         const binary = win ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe') : scope.check(launcher, 'read');
-        const argv = win ? ['/d', '/c', '.\\gradlew.bat', ...args] : args;
         const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-          /^(?:PATH|JAVA_HOME|ANDROID_HOME|ANDROID_SDK_ROOT|GRADLE_USER_HOME|USERPROFILE|HOME|TEMP|TMP|SYSTEMROOT|WINDIR)$/i.test(key)));
+          /^(?:PATH|JAVA_HOME|ANDROID_HOME|ANDROID_SDK_ROOT|USERPROFILE|HOME|TEMP|TMP|SYSTEMROOT|WINDIR)$/i.test(key)));
         for (const key of Object.keys(env)) {
           if (/^(?:ANDROID_HOME|ANDROID_SDK_ROOT)$/i.test(key) || (host.javaHome && /^JAVA_HOME$/i.test(key))) delete env[key];
         }
         env.ANDROID_HOME = env.ANDROID_SDK_ROOT = host.sdk;
         if (host.javaHome) env.JAVA_HOME = host.javaHome;
-        try {
-          const { stdout, stderr } = await run(binary, argv, { cwd: scope.root, env, windowsHide: true,
-            signal: context.signal, timeout: 300000, maxBuffer: 2 * 1024 * 1024 });
-          return { exit: 0, stdout: stdout.slice(-12000), stderr: stderr.slice(-8000) };
-        } catch (error) {
-          context.signal?.throwIfAborted();
-          return { exit: typeof error.code === 'number' ? error.code : null, stdout: String(error.stdout || '').slice(-12000),
-            stderr: String(error.stderr || error.message).slice(-8000) };
+        env.GRADLE_USER_HOME = path.resolve(process.env.GRADLE_USER_HOME || path.join(os.homedir(), '.gradle'));
+        const cwd = fs.realpathSync.native(scope.root);
+        const key = 'gradle:' + (win ? cwd.toLowerCase() : cwd);
+        const attempt = async (network) => {
+          const args = localGradleArgs(task, network);
+          const argv = win ? ['/d', '/c', '.\\gradlew.bat', ...args] : args;
+          let category;
+          const fragments = { stdout: '', stderr: '' };
+          const reply = await jobs.run(binary, argv, {
+            cwd, env, key, convId: context.convId, signal: context.signal, onProgress: context.onProcess,
+            onOutput(stream, text) {
+              const fragment = fragments[stream] + text;
+              if (/no cached version|no cached (?:listing|resource)|not available for offline mode/i.test(fragment)) category = 'gradle-offline-cache';
+              else if (!category && /could not (?:resolve all|download|get resource)|unknownhostexception/i.test(fragment)) category = 'gradle-dependency-resolution';
+              else if (!category && /compilation failed|compilation error|compile\w* FAILED|^e: /im.test(fragment)) category = 'gradle-compilation';
+              fragments[stream] = fragment.slice(-512);
+            },
+          });
+          return { ...reply, mode: network, category: reply.exit === 0 ? null : category || reply.reason || 'gradle-build-failed' };
+        };
+        let reply = await attempt(mode === 'online' ? 'online' : 'offline');
+        if (mode === 'auto' && reply.reason === 'nonzero-exit' && reply.category === 'gradle-offline-cache' && !context.signal?.aborted) {
+          const previousJobId = reply.jobId;
+          reply = { ...await attempt('online'), previousJobId };
         }
-      }, { manualOnly: true, approvalDetail: (args) =>
-        'Рабочая директория: ' + scope.root + '\nКоманда: ' + (process.platform === 'win32' ? 'gradlew.bat' : './gradlew') +
-        ' ' + localGradleArgs(args?.task).join(' ') + '\nGradle запустит код проекта с правами текущего пользователя.\n\n' }),
+        if (reply.reason === 'nonzero-exit' && ['gradle-offline-cache', 'gradle-dependency-resolution'].includes(reply.category)) {
+          reply.blocker = blocker('gradleDependencies', 'Gradle не смог получить зависимости', { tool: 'android.local_gradle', component: 'Кэш Gradle / репозитории' });
+        }
+        return reply;
+      }, { manualOnly: true, approvalDetail: (args) => {
+        const mode = args?.mode || 'auto';
+        const launcher = process.platform === 'win32' ? 'gradlew.bat' : './gradlew';
+        const command = (network) => launcher + ' ' + localGradleArgs(args?.task, network).join(' ');
+        return 'Рабочая директория: ' + scope.root + '\nКоманда: ' + command(mode === 'online' ? 'online' : 'offline') +
+          (mode === 'auto' ? '\nПри отсутствии зависимостей также разрешить одну сетевую попытку: ' + command('online') :
+            mode === 'online' ? '\nРазрешить доступ Gradle к сети для этой сборки.' : '\n--offline запрещает загрузку зависимостей Gradle. Wrapper может скачать сам дистрибутив до старта Gradle.') +
+          '\nGradle запустит код проекта с правами текущего пользователя.\n\n';
+      } }),
     result('emulator_start', 'Запустить изолированный Android Emulator из одобренного образа проекта.', schema(), async () => {
       const policy = scope.androidPolicy?.();
       if (!policy?.emulator || !imagePattern.test(policy.image)) throw new Error('Согласуйте образ эмулятора в карточке проекта');

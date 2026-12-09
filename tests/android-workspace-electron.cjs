@@ -198,10 +198,10 @@ async function main() {
     assert.equal(after.run.id, before.run.id);
     const completed = await reopened.evaluate(() => window.api.invoke('project:control', { action: 'resume' }));
     assert.equal(completed.ok, true, completed.error);
-    assert.match(await fs.readFile(path.join(project, 'gradle-invoked.txt'), 'utf8'), /--offline --no-daemon assembleDebug/);
+    assert.match(await fs.readFile(path.join(project, 'gradle-invoked.txt'), 'utf8'), /--console=plain --offline assembleDebug/);
     const confirmed = await app.evaluate(() => globalThis.gradleConfirmations);
     assert.equal(confirmed.length, 2);
-    assert.match(confirmed[1], win ? /gradlew\.bat --offline/ : /\.\/gradlew --offline/);
+    assert.match(confirmed[1], win ? /gradlew\.bat --console=plain --offline/ : /\.\/gradlew --console=plain --offline/);
     assert.deepEqual(calls, ['fs.read', 'fs.write', 'fs.edit', 'fs.read', 'fs.write']);
     console.log('ANDROID WORKSPACE ELECTRON PASS');
   } finally {
