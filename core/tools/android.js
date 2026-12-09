@@ -274,7 +274,7 @@ function createAndroidTools({ scope, root, runBuild = runIsolatedTest, probeImag
           let category;
           const fragments = { stdout: '', stderr: '' };
           const reply = await jobs.run(binary, argv, {
-            cwd, env, key, convId: context.convId, signal: context.signal, onProgress: context.onProcess,
+            cwd, env, key, convId: context.convId, workspaceId: scope.id, signal: context.signal, onProgress: context.onProcess,
             onOutput(stream, text) {
               const fragment = fragments[stream] + text;
               if (/no cached version|no cached (?:listing|resource)|not available for offline mode/i.test(fragment)) category = 'gradle-offline-cache';

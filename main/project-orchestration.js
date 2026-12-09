@@ -268,11 +268,14 @@ function toolSet(run, task, signal, observed, manager, reads) {
     registry.register({
       ...tool, restrictedToSafe: true,
       description: 'Проверенные операции чтения, node --check, lokalai-test и предодобренные сборки и тесты lokalai-project. Для поиска используй fs.search, для правок — fs.edit.',
-      run(args, context) {
+      async run(args, context) {
         current();
         const safe = tool.safeCommand(args);
         if (!safe || context?.safeOnly !== safe.key) throw new Error('В этапе разрешены только проверенные операции без исполнения кода проекта');
-        return tool.run(args, context);
+        const result = await tool.run(args, context);
+        if (result.exit === 0) observed({ type: 'terminal.run', path: 'terminal.run',
+          hash: createHash('sha256').update(JSON.stringify([safe.key, result.stdout, result.stderr])).digest('hex') });
+        return result;
       },
     });
   }

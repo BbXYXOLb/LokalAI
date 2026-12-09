@@ -30,13 +30,13 @@ function createProcessJobs(root) {
   }
 
   async function run(binary, argv, options = {}) {
-    const { signal, onProgress, onOutput, key, cwd, env, shell, windowsVerbatimArguments, convId, input, preview = 8000, startTimeout = 15000, timeout = 3600000 } = options;
+    const { signal, onProgress, onOutput, key, cwd, env, shell, windowsVerbatimArguments, convId, workspaceId, input, preview = 8000, startTimeout = 15000, timeout = 3600000 } = options;
     signal?.throwIfAborted();
     if (key && locks.has(key)) return { exit: null, reason: 'process-already-running', stdout: '', stderr: '' };
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
     const id = randomUUID();
     const prefix = paths(id);
-    const state = { id, status: 'starting', startedAt: Date.now(), exit: null, convId };
+    const state = { id, status: 'starting', startedAt: Date.now(), exit: null, convId, workspaceId };
     const persist = () => {
       fs.writeFileSync(prefix + '.tmp', JSON.stringify(state), { mode: 0o600 });
       fs.renameSync(prefix + '.tmp', prefix + '.json');

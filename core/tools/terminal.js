@@ -92,7 +92,7 @@ function createTerminalTools(opts = {}) {
       const key = JSON.stringify([process.platform === 'win32' ? cwd.toLowerCase() : cwd, cmd]);
       resolve(processJobs().run(safe ? safe.executable : shell,
         safe ? safe.argv : [process.platform === 'win32' ? '/d' : '-c', ...(process.platform === 'win32' ? ['/s', '/c'] : []), process.platform === 'win32' ? '"' + cmd + '"' : cmd],
-        { cwd, convId: context?.convId, env: environment, windowsVerbatimArguments: !safe && process.platform === 'win32', signal, key, input: source, timeout: timeoutMs, preview: maxOutputChars, onProgress: context?.onProcess }));
+        { cwd, convId: context?.convId, workspaceId: opts.scope?.id, env: environment, windowsVerbatimArguments: !safe && process.platform === 'win32', signal, key, input: source, timeout: timeoutMs, preview: maxOutputChars, onProgress: context?.onProcess }));
     });
 
   return [
@@ -125,7 +125,7 @@ function createTerminalTools(opts = {}) {
         opts.scope?.check('.', 'read');
         const jobs = processJobs();
         const job = jobs.describe(jobId);
-        if (!context?.convId || job?.convId !== context.convId) throw new Error('Журнал недоступен в этом диалоге');
+        if (!context?.convId || job?.convId !== context.convId || job.workspaceId !== opts.scope?.id) throw new Error('Журнал недоступен в этом диалоге');
         const page = jobs.output(jobId, stream, offset, 512);
         if (!page) throw new Error('Недопустимый поток или позиция');
         return { jobId, stream, next: page.next, eof: page.next === offset,
