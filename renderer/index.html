@@ -114,6 +114,7 @@
           </div>
           <div class="composer-footer">
             <span id="chat-meta" role="status"></span>
+            <div id="process-actions" aria-label="Команды текущего диалога"></div>
             <button type="button" id="diagnostic-details" hidden>Подробнее</button><span class="key-tip">Enter — отправить · Shift+Enter — новая строка</span>
           </div>
         </div>
@@ -159,7 +160,7 @@
             <label for="orchestration-planner">Планировщик</label><select id="orchestration-planner" name="planner"></select>
             <label>Ограничения проекта <textarea name="constraints" rows="2" maxlength="4000"></textarea></label>
             <label>Команда для критерия «тест» <input name="testCommand" type="text" maxlength="98304"></label>
-            <small>Для локальной проверки Android укажите <code>lokalai-android-local apk</code> или <code>lokalai-android-local unit</code>. Gradle Wrapper запускается без Docker после подтверждения.</small>
+            <small>Для локальной проверки Android укажите <code>lokalai-android-local apk</code> или <code>lokalai-android-local unit</code>. Режим по умолчанию auto. Можно дописать online или offline. Gradle Wrapper запускается без Docker после подтверждения.</small>
             <details><summary>Бюджеты и запуск</summary>
               <label>Общий бюджет локальных токенов проекта <input name="tokenBudget" type="number" min="30000" max="10000000" step="1" required></label>
               <label>Лимит одного автономного запуска, минуты <input name="wallMinutes" type="number" min="1" max="1440" required></label>
@@ -341,6 +342,7 @@
             <label>До <input name="quietTo" type="time"></label>
             <p id="voice-shortcut"></p>
             <div class="button-row" id="voice-engine-controls">
+              <button type="button" data-voice-engine="install">Установить Whisper и речевую модель</button>
               <button type="button" data-voice-engine="configure">Выбрать whisper-server и модель</button>
               <button type="button" data-voice-engine="start">Запустить STT</button>
               <button type="button" data-voice-engine="stop">Остановить STT</button>
@@ -521,6 +523,14 @@
     <div class="button-row"><button value="cancel">Отмена</button><button class="primary" value="accept" id="action-accept">Подтвердить</button></div>
   </form></dialog>
   <div id="notification" role="status" hidden></div>
+  <dialog id="process-dialog" aria-label="Журнал команды">
+    <strong id="process-title"></strong>
+    <p id="process-status"></p>
+    <pre id="process-log"></pre>
+    <button id="process-load">Читать журнал</button>
+    <button id="process-stop">Остановить команду</button>
+    <form method="dialog"><button>Закрыть</button></form>
+  </dialog>
   <dialog id="diagnostic-dialog" aria-labelledby="diagnostic-title">
     <h2 id="diagnostic-title">Диагностика запроса</h2>
     <pre id="diagnostic-report"></pre>

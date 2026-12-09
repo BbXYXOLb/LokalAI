@@ -490,7 +490,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       compression.before = Math.max(compression.before || 0, r.compression.before);
       compression.after = r.compression.after;
     }
-    const resumable = r.reason === 'approval-required' || gen.checkpoints && (isResumableReason(r.reason) || (r.reason === 'llm-error' && !!loadAgentResume(convId, remoteSafe)));
+    const resumable = r.reason === 'approval-required' || gen.checkpoints && (isResumableReason(r.reason) || (['llm-error', 'aborted'].includes(r.reason) && !!loadAgentResume(convId, remoteSafe)));
     if (resumable && Array.isArray(r.history) && r.history.length) {
       saveAgentResume(convId, { prompt, remoteSafe, profile, history: r.history, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
     } else if (r.reason === 'done') {
@@ -1611,6 +1611,17 @@ function registerIpc() {
         .map(progressSnapshot) : [],
     };
   });
+  handle('process:output', (evt, input) => {
+    if (!fromMainFrame(evt) || remoteConversation(currentConvId)) return null;
+    const jobs = require('../core/process-jobs').processJobs();
+    if (jobs.describe(input?.id)?.convId !== currentConvId) return null;
+    return jobs.output(input?.id, input?.stream, input?.offset);
+  });
+  handle('process:stop', (evt, input) => {
+    if (!fromMainFrame(evt) || remoteConversation(currentConvId)) return false;
+    const jobs = require('../core/process-jobs').processJobs();
+    return jobs.describe(input?.id)?.convId === currentConvId && jobs.stop(input?.id);
+  });
   handle('project:plan', (evt) => {
     if (!fromMainFrame(evt) || remoteConversation(currentConvId)) return { ok: false };
     const run = projectOrchestration?.get(currentConvId);
@@ -1622,7 +1633,7 @@ function registerIpc() {
     try {
       if (['pause-project', 'cancel-project'].includes(input?.action) && runningProject?.convId === convId) {
         if (input.action === 'cancel-project') runningProject.cancel = true;
-        runningProject.controller.abort();
+        runningProject.controller.abort(Object.assign(new Error('Проект остановлен пользователем'), { code: 'PROJECT_CONTROL' }));
       } else if (input?.action === 'recheck') {
         if (currentAbort || runningProject) return { ok: false, error: 'Дождитесь остановки проекта' };
         const run = await projectOrchestration.recheck(convId);
@@ -2115,7 +2126,7 @@ function projectReport(run) {
   if (!run.tasks.length) {
     const status = run.status === 'cancelled' ? 'Планирование отменено.' :
       run.status === 'paused' ? 'Планирование приостановлено.' : 'План проекта не сформирован. Этапы не запускались.';
-    return [status, run.errors.at(-1), 'Подробности в панели «План проекта».'].filter(Boolean).join('\n');
+    return [status, run.diagnostic?.message, 'Подробности в панели «План проекта».'].filter(Boolean).join('\n');
   }
   const done = run.tasks.filter((task) => task.status === 'done');
   const issue = run.tasks.find((task) => task.status === 'blocked' || task.status === 'paused');
@@ -2123,7 +2134,7 @@ function projectReport(run) {
     run.stopReason === 'time-limit' ? 'Достигнут лимит времени. Состояние сохранено в панели «План проекта».' :
     'Состояние сохранено в панели «План проекта».';
   const lines = done.map((task) => '- ' + task.title + (task.result?.changedFiles?.length ? ' · ' + task.result.changedFiles.join(', ') : ''));
-  const detail = run.integration?.error || (issue ? issue.title + ' · ' + issue.error : run.errors.at(-1));
+  const detail = run.integration?.error || (issue?.error ? issue.title + ' · ' + issue.error : run.diagnostic?.message);
   return [heading, 'Завершено ' + done.length + ' из ' + run.tasks.length + ' этапов.', ...lines,
     typeof detail === 'string' ? detail : detail?.error].filter(Boolean).join('\n');
 }
@@ -2221,13 +2232,18 @@ async function projectFromChat(convId, last, controller, preferences, payload, t
     scope.check('.', 'list');
   } catch (error) { throw Object.assign(error, { phase: 'workspace' }); }
   diagnosticLog.write('INFO', { component: 'Task Orchestrator', phase: 'submission', taskId, convId });
-  const external = preferences.mode !== 'autonomous' && projectPermissions.canShare(convId) && modelSettings.role === 'coordinator' && modelSettings.autoDelegate ? modelSettings.providers : [];
-  const options = { ...preferences, project: '', ...(scope.sandbox ? { testCommand: '' } : {}), planner: !external.length ? 'local' : preferences.planner, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
+  const externalAllowed = preferences.mode !== 'autonomous' && projectPermissions.canShare(convId) &&
+    modelSettings.role === 'coordinator' && modelSettings.autoDelegate;
+  const external = externalAllowed ? modelSettings.providers : [];
+  const plannerUnavailable = preferences.planner === 'local' || external.some(({ id }) => id === preferences.planner) ? null :
+    preferences.mode === 'autonomous' ? 'autonomous-consent' : !projectPermissions.canShare(convId) ? 'project-sharing' :
+    !externalAllowed ? 'delegation-disabled' : 'provider-unavailable';
+  const options = { ...preferences, project: '', ...(scope.sandbox ? { testCommand: '' } : {}), planner: plannerUnavailable ? 'local' : preferences.planner, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
   autoTitleConversation(convId, last.content);
   deleteAgentResume(convId);
   return projectRun(convId, controller, async () => {
     const run = await projectOrchestration.start({ convId, taskId, submissionId: payload.requestId, goal: last.content, constraints: preferences.constraints,
-      config: options, providers: external.map(({ id }) => id), signal: controller.signal, workspaceId, workspaceKind, root: scope.root,
+      config: options, plannerUnavailable, plannerRequested: preferences.planner, providers: external.map(({ id }) => id), signal: controller.signal, workspaceId, workspaceKind, root: scope.root,
       thinking: generation.resolve(config.getConfig(), payload.profile, currentSlotContext).thinking });
     return run.tasks.length && (options.autoContinue || options.mode === 'autonomous') && !controller.signal.aborted
       ? projectOrchestration.resume(convId, controller.signal).catch((error) => { throw Object.assign(error, { phase: error.phase || 'started' }); }) : run;
@@ -3150,6 +3166,7 @@ if (!gotLock) {
 app.on('before-quit', () => {
   quitting = true;
   voiceService.close();
+  require('../core/process-jobs').processJobs().stopAll();
 });
 
 app.on('will-quit', () => {

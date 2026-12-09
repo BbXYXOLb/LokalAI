@@ -111,6 +111,9 @@ function displayHistory(data) {
   });
   messages = chatHistory.filter((m) => m.content).map(({ role, content }) => ({ role, content }));
   chat.replace(rows);
+  for (const card of processCards.values()) card.remove();
+  processCards.clear();
+  if ($('#process-dialog').open) $('#process-dialog').close();
   clearTaskProgress();
   scheduleTaskProgress();
   telemetry.load(history, data.delegationEvents);
@@ -205,6 +208,55 @@ subscribe('workspace:draft', ({ convId, stepComplete, discard, content, reasonin
     if (reasoning) updateStream('reasoning', reasoning, undefined, model);
     if (content) updateStream('content', content, undefined, model);
   }
+});
+const processCards = new Map();
+let displayedProcess;
+let processLog;
+function showProcess(job) {
+  $('#process-title').textContent = job.name + ' · ' + job.id;
+  const labels = { interrupted: 'Прервано', starting: 'Запуск', running: 'Выполняется', stopping: 'Остановка', done: 'Завершено', failed: 'Ошибка' };
+  $('#process-status').textContent = [labels[job.status], Number.isFinite(job.ms) ? Math.floor(job.ms / 1000) + ' с' : '',
+    job.exit == null ? '' : 'Код ' + job.exit, job.reason].filter(Boolean).join(' · ');
+  $('#process-stop').hidden = !['starting', 'running'].includes(job.status);
+  if (!processLog) $('#process-log').textContent = [job.stdout, job.stderr].filter(Boolean).join('\n').slice(-12000);
+}
+subscribe('process:changed', (job) => {
+  if (remote || job.convId !== conversation) return;
+  let card = processCards.get(job.id);
+  if (!card) {
+    if (processCards.size >= 20) {
+      const oldest = processCards.keys().next().value;
+      processCards.get(oldest).remove();
+      processCards.delete(oldest);
+    }
+    card = element('button', '', '');
+    card.type = 'button';
+    processCards.set(job.id, card);
+    $('#process-actions').append(card);
+  }
+  card.textContent = job.name + ' · ' + Math.floor(job.ms / 1000) + ' с' +
+    (job.exit == null ? '' : ' · код ' + job.exit);
+  card.onclick = () => {
+    displayedProcess = job.id;
+    processLog = null;
+    showProcess(job);
+    if (!$('#process-dialog').open) $('#process-dialog').showModal();
+  };
+  if (displayedProcess === job.id && $('#process-dialog').open) showProcess(job);
+});
+$('#process-stop').onclick = () => run(() => invoke('process:stop', { id: displayedProcess }));
+$('#process-load').onclick = () => run(async () => {
+  const id = displayedProcess;
+  processLog ||= { stream: 'stdout', offset: 0, decoder: new TextDecoder() };
+  const page = processLog;
+  const data = await invoke('process:output', { id, stream: page.stream, offset: page.offset });
+  if (!data || id !== displayedProcess || page !== processLog) return;
+  const bytes = Uint8Array.from(atob(data.data), (char) => char.charCodeAt(0));
+  const text = page.decoder.decode(bytes, { stream: bytes.length > 0 });
+  $('#process-log').textContent = text || (page.stream === 'stdout' ? 'Конец stdout. Нажмите ещё раз для stderr.' : 'Конец журнала.');
+  if (data.next === page.offset && page.stream === 'stdout') {
+    processLog = { stream: 'stderr', offset: 0, decoder: new TextDecoder() };
+  } else page.offset = data.next;
 });
 subscribe('workspace:event', ({ convId, entry }) => {
   if (!activeTurn || convId !== conversation) return;
@@ -921,11 +973,19 @@ function drawProjectPlan({ run: plan, active, budget }) {
   const tasks = plan?.tasks || [];
   const completed = tasks.filter(({ status }) => status === 'done').length;
   $('#orchestration-goal').textContent = plan?.goal || 'Текущий план';
-  const lastError = plan?.integration?.error || plan?.errors?.at(-1);
+  const lastError = plan?.integration?.status === 'blocked' ? plan.integration.error : plan?.diagnostic?.message;
+  const plannerFallback = {
+    'autonomous-consent': 'Автономный режим не запрашивает согласие на передачу данных внешней модели',
+    'project-sharing': 'Передача данных проекта запрещена настройками проекта',
+    'delegation-disabled': 'Делегирование выключено в настройках моделей',
+    'provider-unavailable': 'Выбранный провайдер недоступен',
+    'invalid-external-plan': 'Внешняя модель вернула некорректный план',
+    'external-request-failed': 'Запрос к внешней модели завершился ошибкой',
+  }[plan?.plannerFallback];
   $('#orchestration-progress').textContent = plan
     ? projectStates[plan.status] + (tasks.length ? ' · ' + completed + ' из ' + tasks.length + ' этапов'
       : plan.status === 'planning' ? '' : ' · Этапы не запускались') + ' · Планировщик ' +
-      (plan.plannerUsed || plan.config.planner) + (plan.stopReason === 'time-limit' ? ' · Достигнут лимит времени' : '') + (typeof lastError === 'string' ? ' · ' + lastError : '')
+      (plan.plannerUsed || plan.config.planner) + (plannerFallback ? ' · Выбран ' + (plan.plannerRequested || plan.config.planner) + ' · ' + plannerFallback : '') + (plan.stopReason === 'time-limit' ? ' · Достигнут лимит времени' : '') + (typeof lastError === 'string' ? ' · ' + lastError : '')
     : 'В этом диалоге пока нет плана';
   const number = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
   const local = $('#orchestration-budget');
@@ -976,20 +1036,44 @@ function drawProjectPlan({ run: plan, active, budget }) {
     const blockedBy = task.dependencies.filter((id) => !tasks.some((dep) => dep.id === id && dep.status === 'done'));
     const status = task.status === 'pending' && blockedBy.length ? 'Ожидает зависимость' : projectStates[task.status];
     card.append(element('strong', '', task.title),
-      element('p', '', status + ' · ' + task.model + ' · Приоритет ' + task.priority + ' · Попыток ' + task.attempts +
+      element('p', '', status + ' · ' + (task.modelUsed || task.model) + ' · Приоритет ' + task.priority + ' · Попыток ' + task.attempts +
         ' · Токенов ' + task.tokens + ' · ' + (task.durationMs / 1000).toFixed(1) + ' с'));
     if (task.dependencies.length) card.append(element('p', 'muted', 'Зависимости · ' + task.dependencies.join(', ')));
+    for (const process of task.processes || []) {
+      const log = element('button', '', 'Журнал · ' + process.name);
+      log.type = 'button';
+      log.onclick = () => {
+        displayedProcess = process.id;
+        processLog = null;
+        showProcess({ ...process, status: process.state === 'starting' && !active ? 'interrupted' : process.state });
+        $('#process-dialog').showModal();
+      };
+      card.append(log);
+    }
     if (task.error) card.append(element('p', '', task.error));
+    if (task.blocker) card.append(element('p', 'muted', [task.blocker.tool, task.blocker.reason, task.blocker.action].filter(Boolean).join(' · ')));
+    const cancellation = {
+      'project-deadline': 'Лимит времени проекта', 'stage-pause': 'Ручная пауза этапа',
+      'project-control': 'Ручная остановка проекта', caller: 'Запрос отменён приложением',
+    }[task.cancelInitiator];
+    if (cancellation) card.append(element('p', 'muted', cancellation));
+    const confirmVerification = task.verificationPending && task.status === 'blocked' &&
+      task.diagnostic?.code?.startsWith('APPROVAL_') && /^lokalai-android-local (apk|unit)(?: (auto|online|offline))?$/.test(plan.config.testCommand);
+    if (confirmVerification) {
+      card.append(element('p', '', 'Повтор этапа запросит подтверждение команды «' + plan.config.testCommand + '».'));
+    }
     if (task.result?.checks?.length) card.append(element('p', '', 'Проверки · ' + task.result.checks.map((check) =>
       check.type + (check.path ? ' ' + check.path : '')).join(', ')));
     if (task.result?.finding) card.append(element('p', '', task.result.finding + (task.result.nextStep ? ' · ' + task.result.nextStep : '')));
     const action = !active && ['blocked', 'paused'].includes(task.status) ? 'retry' :
       (active && ['running', 'verifying'].includes(task.status)) || (!active && task.status === 'pending') ? 'pause' : null;
     if (action) {
-      const button = element('button', '', action === 'retry' ? 'Повторить этап' : 'Приостановить этап');
+      const button = element('button', '', confirmVerification ? 'Подтвердить проверку' : action === 'retry' ? 'Повторить этап' : 'Приостановить этап');
       button.type = 'button';
       button.dataset.taskAction = task.id + ':' + action;
-      button.onclick = () => run(() => projectControl(action, { id: task.id }));
+      button.onclick = () => run(async () => {
+        if (await projectControl(action, { id: task.id }) && confirmVerification) await projectControl('resume');
+      });
       card.append(button);
     }
     return card;

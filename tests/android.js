@@ -174,3 +174,37 @@ test('local verification selects fixed Gradle tasks and rejects trailing command
   for (const command of ['lokalai-android-local apk & dir', 'lokalai-android-local unit --init-script rogue',
     'lokalai-android-local installRelease', 'gradlew.bat assembleDebug']) assert.equal(localGradleTask(command), null);
 });
+
+test('локальный Gradle использует постоянный кэш и запрашивает сеть только в согласованных режимах', async (t) => {
+  const { scope } = fixture(t);
+  const wrapper = process.platform === 'win32' ? 'gradlew.bat' : 'gradlew';
+  fs.mkdirSync(path.join(scope.root, 'gradle/wrapper'), { recursive: true });
+  for (const file of [wrapper, 'gradle/wrapper/gradle-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties']) {
+    fs.writeFileSync(path.join(scope.root, file), 'fixture');
+  }
+  const calls = [];
+  const tool = createAndroidTools({ scope, inspectHost: () => ({ java: true, sdk: scope.root }), jobs: {
+    async run(_, argv, options) {
+      calls.push({ argv, home: options.env.GRADLE_USER_HOME });
+      const offline = argv.includes('--offline');
+      if (offline) {
+        options.onOutput('stderr', 'No cached ');
+        options.onOutput('stderr', 'version of dependency available for offline mode.');
+      }
+      return { jobId: String(calls.length), exit: offline ? 1 : 0, reason: offline ? 'nonzero-exit' : null };
+    },
+  } }).find(({ name }) => name === 'android.local_gradle');
+  await assert.rejects(tool.run({ task: 'apk', mode: 'online' }, {}), { code: 'APPROVAL_REQUIRED' });
+  assert.equal(calls.length, 0);
+  assert.match(tool.approvalDetail({ task: 'apk' }), /сетевую попытку/);
+  const offline = await tool.run({ task: 'apk', mode: 'offline' }, { manualApproved: true });
+  assert.equal(offline.category, 'gradle-offline-cache');
+  assert.equal(offline.blocker.code, 'GRADLE_DEPENDENCIES');
+  assert.equal(calls.length, 1);
+  const automatic = await tool.run({ task: 'apk' }, { manualApproved: true });
+  assert.equal(automatic.exit, 0);
+  assert.equal(automatic.previousJobId, '2');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].argv.includes('--offline'), false);
+  assert.ok(calls.every(({ argv, home }) => argv.includes('--console=plain') && path.isAbsolute(home) && home === calls[0].home));
+});
