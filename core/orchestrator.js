@@ -134,20 +134,34 @@ function validatePlan(input, config, providers = [], root) {
       if (discovery) return { type: 'discovery' };
       if (!local && check?.type === 'advice') return { type: 'advice' };
       if (local && check?.type === 'test' && config.testCommand.trim()) return { type: 'test' };
-      if (!local || !check || !['exists', 'changed', 'contains', 'json', 'javascript'].includes(check.type)) {
+      if (!local || !check || !['exists', 'changed', 'contains', 'json', 'javascript', 'records', 'workbook'].includes(check.type)) {
         const reason = check?.type === 'test' ? 'команда тестирования не задана пользователем' : 'неподдерживаемый тип ' + JSON.stringify(check?.type);
         throw new PlanValidationError(label + '.type', 'Критерий этапа ' + entry.id + ': ' + reason, check?.type);
       }
       const file = byPath.get(key(normalizeField(check.path, root, label + '.path')));
       if (!file) throw new PlanValidationError(label + '.path', 'Критерий вне области этапа ' + entry.id +
         '. Путь ' + JSON.stringify(check.path) + ' отсутствует в files: ' + JSON.stringify(files), check.path);
+      if (check.type === 'workbook' && !/\.xlsx$/i.test(file)) {
+        throw new PlanValidationError(label + '.path', 'Проверка workbook требует файл .xlsx', check.path);
+      }
+      if (check.type === 'records') {
+        const { target, key: recordKey, required = [], quantity = 'minimum', tolerance = 0 } = check;
+        const fieldName = (name) => typeof name === 'string' && /^[\p{L}\p{N}_ -]{1,80}$/u.test(name);
+        if (!/\.json$/i.test(file) || !fieldName(recordKey) || !Array.isArray(required) || required.length > 32 ||
+            !required.every(fieldName) || !Number.isSafeInteger(target) || target < 1 ||
+            !['minimum', 'exact', 'approximate'].includes(quantity) || !Number.isSafeInteger(tolerance) || tolerance < 0 ||
+            (quantity === 'approximate' ? tolerance > Math.floor(target / 10) : tolerance !== 0)) {
+          throw new PlanValidationError(label, 'Некорректная цель records: укажите JSON, key, required, target, quantity и допустимый tolerance', check);
+        }
+        return { type: 'records', path: file, key: recordKey, required, target, quantity, tolerance };
+      }
       return { type: check.type, path: file,
         ...(check.type === 'contains' ? { text: requiredText(check.text, 500, 'фрагмент') } : {}) };
     });
     if (local && !discovery) {
       if (!files.length) throw new PlanValidationError(field + '.files', 'Нужен хотя бы один файл либо этап discovery', entry.files);
       const unchecked = artifacts.find((file) => !checks.some((check) =>
-        check.path === file && ['changed', 'contains', 'json', 'javascript'].includes(check.type)));
+        check.path === file && ['changed', 'contains', 'json', 'javascript', 'records', 'workbook'].includes(check.type)));
       if (unchecked) {
         const index = entry.artifacts.findIndex((value) => key(planPath(value, root)) === key(unchecked));
         throw new PlanValidationError(field + '.artifacts[' + index + ']', 'Для артефакта нужен критерий changed, contains, json или javascript', unchecked);
@@ -239,6 +253,7 @@ function plannerPrompt(project, providerIds, hasTestCommand) {
     'files и artifacts — массивы строк. Каждый путь artifacts и файлового criteria должен совпадать с элементом files того же этапа. Используй относительные пути с /, без .., абсолютных путей, шаблонов и каталогов. criteria — массив объектов type/path, а для contains добавь text.',
     'Для зависимых компонентов укажи contracts: [{kind:"signature"|"data"|"api",path:"файл из files",text:"точный фрагмент исходника"}]. Потребители должны соблюдать эти контракты. Перечисляй в artifacts все файлы, которые план создаёт или меняет.',
     'В files до 12 конкретных файлов, в artifacts до 8. Каждому artifacts нужен критерий changed, contains, json или javascript для того же пути. Пути пишутся строками и совпадают буквально; например app/src/main/AndroidManifest.xml. Запрещены app/src/** и корневые каталоги.',
+    'Для проверяемой количественной цели используй records для массива JSON-объектов: path, key (уникальный ID), required (обязательные поля), target, quantity:minimum/exact/approximate, tolerance. Допуск допустим только для явно приблизительной цели пользователя (до 10%). Записи сохраняются партиями через data.merge. Для итогового XLSX используй workbook.',
     'dependencies — массив существующих id, без ссылки на себя и без циклов. Не используй названия этапов вместо ID.',
     'Если точные файлы ещё неизвестны, верни только локальный этап обследования: discovery:true, files:[], artifacts:[], criteria:[{"type":"discovery"}]. Исполнитель прочитает проект и предложит конкретные пути. После обследования планировщик составит этапы и проверит область записи.',
     'Опиши проверку наблюдаемым состоянием файла. Не выдумывай файлы, особенно в существующем Android-проекте. Глубина декомпозиции — один уровень.',
@@ -377,11 +392,13 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       task.tokens += response.tokens || 0;
       task.status = 'verifying';
       task.verificationPending = response.progress === true;
+      if (response.finding) task.pendingFinding = response.finding;
       save(run);
       phase = 'stage-verification';
       const result = await verify(run, task, response, signal, () => save(run));
       if (cancelled()) return;
       task.result = result;
+      delete task.pendingFinding;
       task.error = null;
       delete task.diagnostic;
       delete task.blocker;
@@ -522,9 +539,10 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
             task.status = canRetry(run, task) ? 'pending' : 'blocked';
             continue;
           }
-          const result = await verify(run, task, { progress: true }, signal, () => save(run));
+          const result = await verify(run, task, { progress: true, finding: task.pendingFinding }, signal, () => save(run));
           if (signal?.aborted) break;
           task.result = result;
+          delete task.pendingFinding;
           delete task.diagnostic;
           delete task.blocker;
           delete task.recoverable;

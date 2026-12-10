@@ -30,7 +30,7 @@ function progressSnapshot(run) {
   const completedWeight = execution.reduce((total, stage) => total + stage.weight * stage.percent / 100, 0);
   const completed = stages.filter((stage) => stage.status === 'done').length;
   const percent = run.status === 'done' && completed === stages.length && weight ? 100 :
-    weight ? Math.min(99, Math.floor(100 * completedWeight / weight)) : null;
+    weight ? Math.min(stages.some((stage) => stage.status !== 'done') ? 98 : 99, Math.floor(100 * completedWeight / weight)) : null;
   const metrics = run.telemetry || {};
   const ended = !['running', 'planning'].includes(run.status);
   return {

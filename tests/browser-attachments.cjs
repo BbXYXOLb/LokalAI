@@ -111,7 +111,7 @@ test('изолированный браузер исследования чит�
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  assert.deepEqual(browser.tools.map(({ name }) => name), ['browser.goto', 'browser.read']);
+  assert.deepEqual(browser.tools.map(({ name }) => name), ['browser.goto', 'browser.read', 'browser.scroll']);
   const [navigate, read] = browser.tools;
   const url = 'http://127.0.0.1:' + server.address().port;
   const task = {};
@@ -130,4 +130,50 @@ test('изолированный браузер исследования чит�
   assert.equal(guard.record('browser.read', '.', after.text), true);
   guard.flush();
   assert.equal(task.progressDiagnostics.at(-1).stagnant, 0);
+});
+
+test('нативное колесо прокручивает вложенный виртуальный список и ждёт новые карточки', async (t) => {
+  const { createBrowserTools, createPlaywrightAdapter } = require('../core/tools/browser');
+  const profileDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalai-scroll-'));
+  const server = http.createServer((request, response) => {
+    response.setHeader('content-type', 'text/html');
+    if (request.url === '/rows') return setTimeout(() => response.end('<li data-id="b">Second record</li>'), 220);
+    response.end(`<!doctype html><title>Dynamic catalogue</title>
+      <style>#outer{height:320px;overflow:auto}#panel{height:170px;width:420px;overflow:auto}#spacer{height:2200px}</style>
+      <div id="outer"><div id="panel"><div id="spacer"><ul><li data-id="a">First record</li></ul></div></div><div style="height:600px"></div></div>
+      <script>
+      const panel = document.querySelector('#panel');
+      panel.addEventListener('wheel', (event) => {
+        if (event.isTrusted && !window.loading) {
+          window.loading = true;
+          fetch('/rows').then((r) => r.text()).then((text) => document.querySelector('ul').innerHTML = text);
+        }
+      });
+      </script>`);
+  });
+  const browser = createBrowserTools({ readOnly: true, hasProjects: () => true,
+    createAdapter: () => createPlaywrightAdapter({ profileDir, executablePath: process.env.LOKALAI_TEST_CHROMIUM || undefined }),
+  });
+  t.after(async () => {
+    await browser.close();
+    server.close();
+    await fs.rm(profileDir, { recursive: true, force: true });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const [navigate, read, scroll] = browser.tools;
+  await navigate.run({ url: 'http://127.0.0.1:' + server.address().port });
+  const args = { selector: 'ul', itemSelector: 'li', keyAttribute: 'data-id', delta: 240, waitMs: 1800 };
+  const result = await scroll.run(args);
+  assert.equal(result.before.clientHeight, 170);
+  assert.ok(result.after.scrollTop > result.before.scrollTop);
+  assert.equal(result.newItems, 1);
+  assert.deepEqual(result.items.map(({ key }) => key), ['a', 'b']);
+  assert.doesNotMatch((await read.run({ selector: 'ul' })).text, /First record/);
+  const retry = await scroll.run({ ...args, delta: 4000, waitMs: 300 });
+  assert.equal(retry.items.length, 0);
+  const end = await scroll.run({ ...args, waitMs: 250 });
+  assert.equal(end.moved, false);
+  assert.equal(end.atEnd, true);
+  assert.equal(end.reason, 'end-or-waiting-for-data');
 });

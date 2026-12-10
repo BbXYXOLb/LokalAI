@@ -917,3 +917,59 @@ test('сохранённые лимиты применяются только к
   assert.equal(updated.config.noProgress, 6);
   assert.equal(updated.config.progressRetries, 2);
 });
+
+test('партии сохраняются перед сбоем второго источника, 198 из примерно 200 проходят объективную проверку', async (t) => {
+  const parent = fs.mkdtempSync(path.join(tempRoot, 'lokalai-durable-results-'));
+  const root = path.join(parent, 'project');
+  fs.mkdirSync(root);
+  const permissions = require('../core/workspace-permissions').createWorkspacePermissions(path.join(parent, 'permissions.json'));
+  const workspaceId = permissions.add(root);
+  const db = path.join(parent, 'state.sqlite');
+  let store = createStore(db);
+  t.after(() => { store.close(); fs.rmSync(parent, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, workspaceId);
+  permissions.set(workspaceId, { read: true, list: true, create: true, edit: true });
+  const file = 'companies.json';
+  const criterion = { type: 'records', path: file, key: 'id', target: 200, quantity: 'approximate', tolerance: 2, required: ['name'] };
+  const task = step('research', [], { files: [file], artifacts: [file], criteria: [criterion] });
+  const batch = (start, count) => Array.from({ length: count }, (_, n) => ({ id: start + n, name: 'Организация ' + (start + n) }));
+  let request = 0;
+  let finalization = false;
+  const reopen = () => createProjectOrchestration({
+    store, workspacePermissions: permissions, tools: (_, registry) => registry,
+    context: () => 131072, providers: () => ({}),
+    model: { async local(messages, options) {
+      if (!options.tools) return { content: JSON.stringify({ tasks: [task] }) };
+      request++;
+      if (request === 2) throw Object.assign(new Error('Источник недоступен'), { code: 'LLM_HTTP_ERROR' });
+      if (request === 3) {
+        const input = JSON.parse(messages.find(({ role }) => role === 'user').content);
+        assert.equal(input.records[0].complete, 120);
+      }
+      if (request === 4) {
+        finalization = messages.at(-1).content.includes('Количественные критерии по сохранённым данным выполнены');
+        return { content: 'Проверены 198 записей.' };
+      }
+      return { toolCalls: [{ id: 'merge-' + request, name: 'data.merge', arguments: {
+        path: file, records: request === 1 ? batch(0, 120) : [...batch(119, 1), ...batch(120, 78)],
+      } }] };
+    } },
+  });
+  const initial = reopen();
+  await initial.start({ convId, workspaceId, root, goal: 'Собери около 200 организаций', config: settings({ mode: 'autonomous' }), providers: [] });
+  assert.equal((await initial.resume(convId)).status, 'blocked');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, file))).length, 120);
+  store.close();
+  store = createStore(db);
+  const restored = reopen();
+  restored.modify(convId, 'research', 'retry');
+  const result = await restored.resume(convId);
+  assert.equal(result.status, 'done', JSON.stringify(result.tasks[0].diagnostic));
+  assert.equal(finalization, true);
+  assert.equal(result.tasks[0].recordMetrics[file].total, 198);
+  const records = JSON.parse(fs.readFileSync(path.join(root, file)));
+  assert.equal(records.length, 198);
+  const { evaluateRecords } = require('../core/project-records');
+  assert.equal(evaluateRecords(records, { ...criterion, quantity: 'exact' }).ok, false);
+});

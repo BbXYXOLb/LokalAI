@@ -1070,6 +1070,10 @@ function drawProjectPlan({ run: plan, active, budget }) {
       window.WorkspaceChat.renderReport(report, task.result.finding + (task.result.nextStep ? '\n\n' + task.result.nextStep : ''));
       card.append(report);
     }
+    for (const [file, count] of Object.entries(task.recordMetrics || {})) {
+      card.append(element('p', 'muted', file + ' · записей ' + count.total + ' · полных ' +
+        count.complete + ' · до минимума ' + count.missing));
+    }
     if (task.progressDiagnostics?.length) {
       const details = element('details', 'project-progress-diagnostics');
       details.append(element('summary', '', 'Диагностика прогресса'), element('pre', '', task.progressDiagnostics.map((round) =>
