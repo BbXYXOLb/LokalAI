@@ -68,7 +68,6 @@ function change(config, input, { protect = credentials.protect, owned = false } 
     if (id === active && action === 'credentials') {
       const current = engine.profile || source;
       const applied = validate({ ...current, keyRef: profile.keyRef });
-      if (credentials.legacyAllowed(current) && engine.apiKey) legacy = { ...legacy, apiKey: engine.apiKey };
       engine = { ...engine, profile: applied, apiKey: credentials.legacyAllowed(applied) ?
         engine.apiKey || legacy?.apiKey || '' : '' };
     }

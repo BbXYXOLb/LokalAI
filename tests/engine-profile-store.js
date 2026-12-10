@@ -65,3 +65,17 @@ test('JSON errors report the precise line and column when V8 omits the offset', 
   assert.deepEqual(describeJsonError('{\n  "flag": nope\n}', "Unexpected token 'o'"), { line: 2, column: 12 });
   assert.deepEqual(describeJsonError('{\n  "flag": [1,\n}', "Unexpected token '}'"), { line: 3, column: 1 });
 });
+
+test('moving an active profile to DPAPI leaves the original legacy key and does not persist the new key in plaintext', () => {
+  const created = change({ engine: legacy }, { action: 'create', profile: first });
+  const selected = change(created, { action: 'select', id: created.id });
+  selected.engine.apiKey = 'rotated-key';
+  const secured = change(selected, { action: 'credentials', id: created.id, keyRef: 'profile', apiKey: 'rotated-key' },
+    { protect: () => 'protected-value' });
+  assert.equal(secured.engineProfiles.legacy.apiKey, legacy.apiKey);
+  assert.equal(secured.engine.apiKey, '');
+  assert.equal(secured.engineProfiles.credentials[created.id], 'protected-value');
+  assert.doesNotMatch(JSON.stringify(secured), /rotated-key/);
+  const restored = change(secured, { action: 'credentials', id: created.id, keyRef: 'legacy' });
+  assert.equal(credentials.resolve(restored).apiKey, legacy.apiKey);
+});
