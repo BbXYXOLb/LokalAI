@@ -240,7 +240,7 @@ test('LectureNotes на макете: локальный резервный пл
     assert.equal(all.status, 'done');
     assert.deepEqual(executed, [...ids.slice(0, -1), 'tests', ...ids.slice(-1)]);
     assert.equal(all.tasks.find(({ id }) => id === 'ocr').attempts, 2);
-    assert.equal(all.tasks.find(({ id }) => id === 'ffmpeg').attempts, 2);
+    assert.equal(all.tasks.find(({ id }) => id === 'ffmpeg').attempts, 1);
     assert.ok(reports.some(({ phase }) => phase === 'stage-verification'));
     assert.equal(terminalRuns, 3); // Includes the final test after all artifacts exist.
     assert.ok(all.tasks.find(({ id }) => id === 'tests').result.checks.some(({ type }) => type === 'test'));
@@ -282,7 +282,7 @@ test('Progress Guard прекращает уникальное длинное р
     } },
   });
   try {
-    await service.start({ convId, goal: 'Проект', config: settings({ project: 'guard', noProgress: 1, attempts: 2 }), providers: [] });
+    await service.start({ convId, goal: 'Проект', config: settings({ project: 'guard', noProgress: 1, progressRetries: 0, attempts: 2 }), providers: [] });
     const result = await service.resume(convId);
     assert.equal(result.status, 'blocked');
     assert.equal(result.tasks[0].attempts, 1);
@@ -361,7 +361,7 @@ test('повторное чтение с тем же SHA-256 не возвращ
     } },
   });
   await service.start({ convId, root, workspaceId, goal: 'Прочитай и обнови файл',
-    config: settings({ attempts: 1, noProgress: 2 }), providers: [] });
+    config: settings({ attempts: 1, noProgress: 2, progressRetries: 0 }), providers: [] });
   const run = await service.resume(convId);
   assert.equal(run.status, 'blocked');
   assert.equal(calls, 3);
@@ -851,4 +851,69 @@ test('пустой доверенный проект проходит обсле
   assert.equal(result.integration.commandChecked, false);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'companies.json'), 'utf8')), [{ name: 'Fixture' }]);
   assert.equal(fs.existsSync(path.join(parent, 'escape.json')), false);
+});
+
+test('этап меняет стратегию после промежуточного текста и выполняет 120 инструментальных действий', async (t) => {
+  const parent = fs.mkdtempSync(path.join(tempRoot, 'lokalai-long-stage-'));
+  const root = path.join(parent, 'project');
+  fs.mkdirSync(root);
+  for (let i = 0; i < 120; i++) fs.writeFileSync(path.join(root, 'input-' + i + '.txt'), 'result ' + i);
+  const permissions = require('../core/workspace-permissions').createWorkspacePermissions(path.join(parent, 'permissions.json'));
+  const workspaceId = permissions.add(root);
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(parent, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, workspaceId);
+  permissions.set(workspaceId, { read: true, list: true, create: true });
+  const task = step('report');
+  let reads = 0;
+  let next = 0;
+  let changedStrategy = false;
+  const service = createProjectOrchestration({
+    store, workspacePermissions: permissions, tools: (_, registry) => registry,
+    context: () => 131072, providers: () => ({}),
+    model: { async local(messages, opts) {
+      if (!opts.tools) return { content: JSON.stringify({ tasks: [task] }) };
+      if (next++ === 0) return { content: 'Сначала изучу входные файлы.' };
+      if (next === 2) {
+        changedStrategy = messages.at(-1).content.includes('Не повторяй');
+        assert.equal(opts.thinking, 'off');
+      }
+      if (reads < 120) {
+        const i = reads++;
+        return { toolCalls: [{ id: 'read-' + i, name: 'fs.read', arguments: { path: 'input-' + i + '.txt' } }] };
+      }
+      if (next === 122) return { toolCalls: [{ id: 'save', name: 'fs.write', arguments: { path: 'report.txt', content: '120 записей' } }] };
+      return { content: '## Отчёт\n\n- Прочитано 120 файлов.' };
+    } },
+  });
+  await service.start({ convId, workspaceId, root, goal: 'Проверь файлы и подготовь отчёт', config: settings({
+    mode: 'autonomous', steps: 140, tokenBudget: 3000000, noProgress: 1, progressRetries: 1,
+  }), providers: [] });
+  const run = await service.resume(convId);
+  assert.equal(run.status, 'done', JSON.stringify([run.tasks[0].diagnostic, run.tasks[0].progressDiagnostics?.at(-1), reads]));
+  assert.equal(changedStrategy, true);
+  assert.equal(reads, 120);
+  assert.equal(run.tasks[0].progressQueries, 123);
+  assert.equal(run.tasks[0].progressDiagnostics.at(-1).response, 'verified-text');
+  assert.match(run.tasks[0].result.finding, /^## Отчёт/);
+  assert.equal(fs.readFileSync(path.join(root, 'report.txt'), 'utf8'), '120 записей');
+});
+
+test('сохранённые лимиты применяются только к незавершённым этапам приостановленного плана', async (t) => {
+  const store = createStore(':memory:');
+  t.after(() => store.close());
+  const convId = store.createConversation();
+  const flow = createOrchestrator({
+    store, plan: () => ({ tasks: [step('first'), step('next', ['first'])] }),
+    baseline: () => ({}), execute() {}, verify() {}, revalidate() {},
+  });
+  const plan = await flow.start({ convId, goal: 'Проверка лимитов', config: settings(), providers: [] });
+  plan.tasks[0].status = 'done';
+  store.saveOrchestration(plan);
+  flow.setProgressLimits(convId, { steps: 140, noProgress: 6, progressRetries: 2 });
+  const updated = flow.get(convId);
+  assert.deepEqual(updated.tasks.map(({ steps }) => steps), [12, 140]);
+  assert.equal(updated.config.noProgress, 6);
+  assert.equal(updated.config.progressRetries, 2);
 });

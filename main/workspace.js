@@ -11,7 +11,7 @@ const { createApprovalQueue } = require('./approval');
 
 // read-only инструменты авто-одобряются (mode «allow»), если пользователь не
 // выбрал для них другой режим вручную (data/workspace-tool-policy.json).
-const READ_ONLY = new Set(['android.discover', 'android.project', 'system.which', 'system.environment', 'system.version', 'fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'document.read', 'document.ocr']);
+const READ_ONLY = new Set(['android.discover', 'android.project', 'system.which', 'system.environment', 'system.version', 'fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'browser.read', 'document.read', 'document.ocr']);
 const DEFAULT_ALLOW = new Set([...READ_ONLY, 'delegate.list', 'delegate.list_tasks', 'delegate.status', 'delegate.result',
   'delegate.cancel', 'delegate.ask', 'delegate.review', 'delegate.submit']);
 const AUTOMATION_KEY = '$automatic';
@@ -262,6 +262,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             const saved = await readPolicy();
             selected = individualMode(saved, name);
             if (!saved[name] && (scope?.id || scopedSandbox) && ['fs.write', 'fs.edit'].includes(name)) selected = 'allow';
+            if (!saved[name] && autonomousProject && tool?.projectResearch === true && name === 'browser.goto') selected = 'allow';
             if (!saved[name] && autonomousProject && scope?.permissions().includes('create') && name === 'document.create') selected = 'allow';
           }
           const restricted = (config.isManagedInstall() || hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);

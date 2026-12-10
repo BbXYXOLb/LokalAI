@@ -168,8 +168,9 @@
               <label>Максимум этапов <input name="maxTasks" type="number" min="1" max="24" required></label>
               <label>Входных токенов на этап <input name="context" type="number" min="2048" max="32000" required></label>
               <label>Выходных токенов на запрос <input name="output" type="number" min="256" max="4096" required></label>
-              <label>Шагов агента на этап <input name="steps" type="number" min="1" max="50" required></label>
-              <label>Запросов без прогресса <input name="noProgress" type="number" min="1" max="8" required></label>
+              <label>Шагов агента на этап <input name="steps" type="number" min="1" max="500" required></label>
+              <label>Запросов без прогресса <input name="noProgress" type="number" min="1" max="30" required></label>
+              <label>Автоповторов со сменой стратегии <input name="progressRetries" type="number" min="0" max="4" required></label>
               <label>Попыток на этап <input name="attempts" type="number" min="1" max="4" required></label>
               <label>Одновременных внешних этапов <input name="parallel" type="number" min="1" max="4" required></label>
               <label><input name="autoContinue" type="checkbox"> Выполнить этапы сразу после планирования</label>

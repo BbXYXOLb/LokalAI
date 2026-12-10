@@ -82,7 +82,8 @@ async function main() {
         finish = 'tool_calls';
       } else {
         if (input?.task?.id === 'ocr' && writes.length === 1) totalTokens = 29549;
-        delta = { content: 'Готово' };
+        delta = { content: input?.task?.id === 'export' ?
+          '## Отчёт экспорта\n\n- Итоговая строка\n\n| Колонка |\n| --- |\n| Значение |\n\n<iframe src="https://invalid.example"></iframe>' : 'Готово' };
         finish = 'stop';
       }
     }
@@ -146,6 +147,11 @@ async function main() {
     await page.getByText(/Приостановлен · 1 из 2 этапов/).waitFor();
     await page.getByRole('button', { name: 'Продолжить план' }).click();
     await page.getByText(/Завершён · 2 из 2 этапов/).waitFor();
+    const stageReport = page.locator('.project-stage .markdown').filter({ hasText: 'Отчёт экспорта' });
+    await stageReport.getByRole('heading', { name: 'Отчёт экспорта' }).waitFor();
+    assert.equal(await stageReport.locator('li').textContent(), 'Итоговая строка');
+    assert.equal(await stageReport.locator('td').textContent(), 'Значение');
+    assert.equal(await stageReport.locator('iframe').count(), 0);
     assert.deepEqual(writes, ['ocr', 'export']);
     await page.locator('#task-progress-panel .task-progress-number').filter({ hasText: /^100%$/ }).waitFor();
     assert.equal(await page.locator('#chat-task-progress progress').getAttribute('value'), '100');

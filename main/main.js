@@ -1600,8 +1600,9 @@ function registerIpc() {
         const previous = cfg.orchestration;
         cfg.orchestration = orchestrationSettings({ ...previous, ...input });
         try { config.saveConfig(); } catch (error) { cfg.orchestration = previous; throw error; }
-        if (!currentAbort && input.testCommand && !remoteConversation(currentConvId)) {
-          projectOrchestration?.setIntegrationCommand(currentConvId, cfg.orchestration.testCommand);
+        if (!currentAbort && !remoteConversation(currentConvId)) {
+          if (input.testCommand) projectOrchestration?.setIntegrationCommand(currentConvId, cfg.orchestration.testCommand);
+          projectOrchestration?.setProgressLimits(currentConvId, input);
         }
       }
       return { ok: true, settings: readProjectSettings(), workspace: projectPermissions.get(projectPermissions.chat(currentConvId).active)?.root || 'Песочница',

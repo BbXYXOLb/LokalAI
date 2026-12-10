@@ -1065,7 +1065,20 @@ function drawProjectPlan({ run: plan, active, budget }) {
     }
     if (task.result?.checks?.length) card.append(element('p', '', 'Проверки · ' + task.result.checks.map((check) =>
       check.type + (check.path ? ' ' + check.path : '')).join(', ')));
-    if (task.result?.finding) card.append(element('p', '', task.result.finding + (task.result.nextStep ? ' · ' + task.result.nextStep : '')));
+    if (task.result?.finding) {
+      const report = element('div', 'markdown');
+      window.WorkspaceChat.renderReport(report, task.result.finding + (task.result.nextStep ? '\n\n' + task.result.nextStep : ''));
+      card.append(report);
+    }
+    if (task.progressDiagnostics?.length) {
+      const details = element('details', 'project-progress-diagnostics');
+      details.append(element('summary', '', 'Диагностика прогресса'), element('pre', '', task.progressDiagnostics.map((round) =>
+        'Запрос ' + round.query + ' · ' + round.response + ' · без прогресса ' + round.stagnant + '/' + round.limit +
+        ' · смен стратегии ' + round.recovery + '\n' +
+        [...round.fresh.map((type) => '+ ' + type), ...round.repeated.map((type) => '= ' + type),
+          ...round.tools.map(({ name, outcome }) => name + ': ' + outcome)].join(' · ')).join('\n')));
+      card.append(details);
+    }
     const action = !active && ['blocked', 'paused'].includes(task.status) ? 'retry' :
       (active && ['running', 'verifying'].includes(task.status)) || (!active && task.status === 'pending') ? 'pause' : null;
     if (action) {

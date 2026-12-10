@@ -349,6 +349,12 @@ function createAgent(opts = {}) {
           continue;
         }
         if (pendingApproval) return finish(res.content, 'approval-required', pendingApproval);
+        const nextAction = llmCalls < maxAgentSteps && opts.onIncomplete?.(res.content || '');
+        if (nextAction) {
+          if (res.content) messages.push({ role: 'assistant', content: res.content });
+          messages.push({ role: 'user', content: nextAction });
+          continue;
+        }
         return finish(res.content || '', 'done');
       }
 
@@ -476,7 +482,10 @@ function createAgent(opts = {}) {
         const denied = verdicts.find((verdict) => verdict.denied);
         if (denied) return finish(lastContent, 'workspace-permission', denied.denied);
         const failed = verdicts.find(({ v }) => !v.ok);
-        if (failed) return finish(lastContent || null, failed.v.reason); // частичный
+        if (failed) {
+          if (!opts.onRepeatedAction?.()) return finish(lastContent || null, failed.v.reason);
+          guard.reset();
+        }
       } else {
         for (let ti = 0; ti < toolCalls.length; ti++) {
           if (signal && signal.aborted) return finish(null, 'aborted');
@@ -492,7 +501,9 @@ function createAgent(opts = {}) {
             if (opts.onCheckpoint && ti !== toolCalls.length - 1) opts.onCheckpoint(messages);
             if (waiting) return finish(lastContent, 'approval-required', waiting);
             if (denied) return finish(lastContent, 'workspace-permission', denied);
-            return finish(lastContent || null, v.reason); // частичный результат
+            if (!opts.onRepeatedAction?.()) return finish(lastContent || null, v.reason);
+            guard.reset();
+            break;
           }
         }
       }

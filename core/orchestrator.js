@@ -9,11 +9,11 @@ const { textError } = require('./input-budget');
 
 const defaults = Object.freeze({
   mode: 'agent', project: '', planner: 'local', maxTasks: 12, context: 12000,
-  tokenBudget: 1000000, output: 2048, steps: 12, noProgress: 3, attempts: 2, parallel: 2, wallMinutes: 480, autoContinue: true, constraints: '', testCommand: '',
+  tokenBudget: 1000000, output: 2048, steps: 12, noProgress: 3, progressRetries: 1, attempts: 2, parallel: 2, wallMinutes: 480, autoContinue: true, constraints: '', testCommand: '',
 });
 const settingsRanges = {
-  tokenBudget: [30000, 10000000], maxTasks: [1, 24], context: [2048, 32000], output: [256, 4096], steps: [1, 50],
-  noProgress: [1, 8], attempts: [1, 4], parallel: [1, 4], wallMinutes: [1, 1440],
+  tokenBudget: [30000, 10000000], maxTasks: [1, 24], context: [2048, 32000], output: [256, 4096], steps: [1, 500],
+  noProgress: [1, 30], progressRetries: [0, 4], attempts: [1, 4], parallel: [1, 4], wallMinutes: [1, 1440],
 };
 
 function settings(input = {}) {
@@ -675,6 +675,23 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     save(run);
   }
 
+  function setProgressLimits(convId, input) {
+    if (active.has(convId)) return;
+    const run = get(convId);
+    if (!run?.tasks.length || !['blocked', 'paused'].includes(run.status)) return;
+    const keys = ['steps', 'noProgress', 'progressRetries'];
+    const limits = settings({ ...run.config, ...Object.fromEntries(keys.filter((key) => Object.hasOwn(input, key))
+      .map((key) => [key, input[key]])) });
+    if (keys.every((key) => run.config[key] === limits[key])) return;
+    if (limits.steps !== run.config.steps) {
+      for (const task of run.tasks) {
+        if (task.status !== 'done' && task.model === 'local') task.steps = limits.steps;
+      }
+    }
+    for (const key of keys) run.config[key] = limits[key];
+    save(run);
+  }
+
   function increaseBudget(convId, limit) {
     if (active.has(convId)) throw new Error('Приостановите проект перед увеличением бюджета');
     const run = get(convId);
@@ -724,7 +741,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     save(run);
   }
 
-  return { get, start, resume, edit, modify, increaseBudget, setIntegrationCommand, recheck };
+  return { get, start, resume, edit, modify, increaseBudget, setIntegrationCommand, setProgressLimits, recheck };
 }
 
 module.exports = { settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };

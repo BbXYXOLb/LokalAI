@@ -286,3 +286,5 @@ progress::-webkit-progress-value { transition: width 180ms ease-out; }
 
 #engine-profile-dialog { width: min(680px, 94vw); }
 #engine-profile-diff { max-height: 55vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.project-progress-diagnostics pre { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
