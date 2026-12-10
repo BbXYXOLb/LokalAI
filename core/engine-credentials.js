@@ -25,7 +25,7 @@ let cached;
 function resolve(config) {
   const engine = config.engine;
   const profiles = config.engineProfiles;
-  const profile = profiles?.entries?.[profiles.active] || engine.profile;
+  const profile = engine.profile || profiles?.entries?.[profiles.active];
   if (!profile) return engine;
   if (profile.keyRef === 'profile') {
     if (!local(engine.host)) return { ...engine, apiKey: '', authError: 'Защищённый ключ доступен только на localhost.' };

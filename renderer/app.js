@@ -111,6 +111,9 @@ function displayHistory(data) {
   });
   messages = chatHistory.filter((m) => m.content).map(({ role, content }) => ({ role, content }));
   chat.replace(rows);
+  for (const card of processCards.values()) card.remove();
+  processCards.clear();
+  if ($('#process-dialog').open) $('#process-dialog').close();
   clearTaskProgress();
   scheduleTaskProgress();
   telemetry.load(history, data.delegationEvents);
@@ -206,6 +209,55 @@ subscribe('workspace:draft', ({ convId, stepComplete, discard, content, reasonin
     if (content) updateStream('content', content, undefined, model);
   }
 });
+const processCards = new Map();
+let displayedProcess;
+let processLog;
+function showProcess(job) {
+  $('#process-title').textContent = job.name + ' · ' + job.id;
+  const labels = { interrupted: 'Прервано', starting: 'Запуск', running: 'Выполняется', stopping: 'Остановка', done: 'Завершено', failed: 'Ошибка' };
+  $('#process-status').textContent = [labels[job.status], Number.isFinite(job.ms) ? Math.floor(job.ms / 1000) + ' с' : '',
+    job.exit == null ? '' : 'Код ' + job.exit, job.reason].filter(Boolean).join(' · ');
+  $('#process-stop').hidden = !['starting', 'running'].includes(job.status);
+  if (!processLog) $('#process-log').textContent = [job.stdout, job.stderr].filter(Boolean).join('\n').slice(-12000);
+}
+subscribe('process:changed', (job) => {
+  if (remote || job.convId !== conversation) return;
+  let card = processCards.get(job.id);
+  if (!card) {
+    if (processCards.size >= 20) {
+      const oldest = processCards.keys().next().value;
+      processCards.get(oldest).remove();
+      processCards.delete(oldest);
+    }
+    card = element('button', '', '');
+    card.type = 'button';
+    processCards.set(job.id, card);
+    $('#process-actions').append(card);
+  }
+  card.textContent = job.name + ' · ' + Math.floor(job.ms / 1000) + ' с' +
+    (job.exit == null ? '' : ' · код ' + job.exit);
+  card.onclick = () => {
+    displayedProcess = job.id;
+    processLog = null;
+    showProcess(job);
+    if (!$('#process-dialog').open) $('#process-dialog').showModal();
+  };
+  if (displayedProcess === job.id && $('#process-dialog').open) showProcess(job);
+});
+$('#process-stop').onclick = () => run(() => invoke('process:stop', { id: displayedProcess }));
+$('#process-load').onclick = () => run(async () => {
+  const id = displayedProcess;
+  processLog ||= { stream: 'stdout', offset: 0, decoder: new TextDecoder() };
+  const page = processLog;
+  const data = await invoke('process:output', { id, stream: page.stream, offset: page.offset });
+  if (!data || id !== displayedProcess || page !== processLog) return;
+  const bytes = Uint8Array.from(atob(data.data), (char) => char.charCodeAt(0));
+  const text = page.decoder.decode(bytes, { stream: bytes.length > 0 });
+  $('#process-log').textContent = text || (page.stream === 'stdout' ? 'Конец stdout. Нажмите ещё раз для stderr.' : 'Конец журнала.');
+  if (data.next === page.offset && page.stream === 'stdout') {
+    processLog = { stream: 'stderr', offset: 0, decoder: new TextDecoder() };
+  } else page.offset = data.next;
+});
 subscribe('workspace:event', ({ convId, entry }) => {
   if (!activeTurn || convId !== conversation) return;
   telemetry.ingest(entry);
@@ -224,6 +276,7 @@ subscribe('workspace:metrics', ({ convId, id, metrics }) => {
 });
 subscribe('monitor:tick', (snap) => {
   telemetry.engine(snap.engine);
+  renderEngineState(snap.engine);
   telemetry.host(snap);
 });
 
@@ -921,11 +974,19 @@ function drawProjectPlan({ run: plan, active, budget }) {
   const tasks = plan?.tasks || [];
   const completed = tasks.filter(({ status }) => status === 'done').length;
   $('#orchestration-goal').textContent = plan?.goal || 'Текущий план';
-  const lastError = plan?.integration?.error || plan?.errors?.at(-1);
+  const lastError = plan?.integration?.status === 'blocked' ? plan.integration.error : plan?.diagnostic?.message;
+  const plannerFallback = {
+    'autonomous-consent': 'Автономный режим не запрашивает согласие на передачу данных внешней модели',
+    'project-sharing': 'Передача данных проекта запрещена настройками проекта',
+    'delegation-disabled': 'Делегирование выключено в настройках моделей',
+    'provider-unavailable': 'Выбранный провайдер недоступен',
+    'invalid-external-plan': 'Внешняя модель вернула некорректный план',
+    'external-request-failed': 'Запрос к внешней модели завершился ошибкой',
+  }[plan?.plannerFallback];
   $('#orchestration-progress').textContent = plan
     ? projectStates[plan.status] + (tasks.length ? ' · ' + completed + ' из ' + tasks.length + ' этапов'
       : plan.status === 'planning' ? '' : ' · Этапы не запускались') + ' · Планировщик ' +
-      (plan.plannerUsed || plan.config.planner) + (plan.stopReason === 'time-limit' ? ' · Достигнут лимит времени' : '') + (typeof lastError === 'string' ? ' · ' + lastError : '')
+      (plan.plannerUsed || plan.config.planner) + (plannerFallback ? ' · Выбран ' + (plan.plannerRequested || plan.config.planner) + ' · ' + plannerFallback : '') + (plan.stopReason === 'time-limit' ? ' · Достигнут лимит времени' : '') + (typeof lastError === 'string' ? ' · ' + lastError : '')
     : 'В этом диалоге пока нет плана';
   const number = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
   const local = $('#orchestration-budget');
@@ -976,20 +1037,57 @@ function drawProjectPlan({ run: plan, active, budget }) {
     const blockedBy = task.dependencies.filter((id) => !tasks.some((dep) => dep.id === id && dep.status === 'done'));
     const status = task.status === 'pending' && blockedBy.length ? 'Ожидает зависимость' : projectStates[task.status];
     card.append(element('strong', '', task.title),
-      element('p', '', status + ' · ' + task.model + ' · Приоритет ' + task.priority + ' · Попыток ' + task.attempts +
+      element('p', '', status + ' · ' + (task.modelUsed || task.model) + ' · Приоритет ' + task.priority + ' · Попыток ' + task.attempts +
         ' · Токенов ' + task.tokens + ' · ' + (task.durationMs / 1000).toFixed(1) + ' с'));
     if (task.dependencies.length) card.append(element('p', 'muted', 'Зависимости · ' + task.dependencies.join(', ')));
+    for (const process of task.processes || []) {
+      const log = element('button', '', 'Журнал · ' + process.name);
+      log.type = 'button';
+      log.onclick = () => {
+        displayedProcess = process.id;
+        processLog = null;
+        showProcess({ ...process, status: process.state === 'starting' && !active ? 'interrupted' : process.state });
+        $('#process-dialog').showModal();
+      };
+      card.append(log);
+    }
     if (task.error) card.append(element('p', '', task.error));
+    if (task.blocker) card.append(element('p', 'muted', [task.blocker.tool, task.blocker.reason, task.blocker.action].filter(Boolean).join(' · ')));
+    const cancellation = {
+      'project-deadline': 'Лимит времени проекта', 'stage-pause': 'Ручная пауза этапа',
+      'project-control': 'Ручная остановка проекта', caller: 'Запрос отменён приложением',
+    }[task.cancelInitiator];
+    if (cancellation) card.append(element('p', 'muted', cancellation));
+    const confirmVerification = task.verificationPending && task.status === 'blocked' &&
+      task.diagnostic?.code?.startsWith('APPROVAL_') && /^lokalai-android-local (apk|unit)(?: (auto|online|offline))?$/.test(plan.config.testCommand);
+    if (confirmVerification) {
+      card.append(element('p', '', 'Повтор этапа запросит подтверждение команды «' + plan.config.testCommand + '».'));
+    }
     if (task.result?.checks?.length) card.append(element('p', '', 'Проверки · ' + task.result.checks.map((check) =>
       check.type + (check.path ? ' ' + check.path : '')).join(', ')));
-    if (task.result?.finding) card.append(element('p', '', task.result.finding + (task.result.nextStep ? ' · ' + task.result.nextStep : '')));
+    if (task.result?.finding) {
+      const report = element('div', 'markdown');
+      window.WorkspaceChat.renderReport(report, task.result.finding + (task.result.nextStep ? '\n\n' + task.result.nextStep : ''));
+      card.append(report);
+    }
+    if (task.progressDiagnostics?.length) {
+      const details = element('details', 'project-progress-diagnostics');
+      details.append(element('summary', '', 'Диагностика прогресса'), element('pre', '', task.progressDiagnostics.map((round) =>
+        'Запрос ' + round.query + ' · ' + round.response + ' · без прогресса ' + round.stagnant + '/' + round.limit +
+        ' · смен стратегии ' + round.recovery + '\n' +
+        [...round.fresh.map((type) => '+ ' + type), ...round.repeated.map((type) => '= ' + type),
+          ...round.tools.map(({ name, outcome }) => name + ': ' + outcome)].join(' · ')).join('\n')));
+      card.append(details);
+    }
     const action = !active && ['blocked', 'paused'].includes(task.status) ? 'retry' :
       (active && ['running', 'verifying'].includes(task.status)) || (!active && task.status === 'pending') ? 'pause' : null;
     if (action) {
-      const button = element('button', '', action === 'retry' ? 'Повторить этап' : 'Приостановить этап');
+      const button = element('button', '', confirmVerification ? 'Подтвердить проверку' : action === 'retry' ? 'Повторить этап' : 'Приостановить этап');
       button.type = 'button';
       button.dataset.taskAction = task.id + ':' + action;
-      button.onclick = () => run(() => projectControl(action, { id: task.id }));
+      button.onclick = () => run(async () => {
+        if (await projectControl(action, { id: task.id }) && confirmVerification) await projectControl('resume');
+      });
       card.append(button);
     }
     return card;
@@ -1888,97 +1986,270 @@ const engineTemplate = {
   host: '127.0.0.1', port: 8003, modelId: '', contextSize: null, readyTimeoutSec: 300, keyRef: '', autoStart: false,
 };
 const engineForm = $('#engine-profile-form');
+const engineJson = $('#engine-profile-json');
+const engineKey = $('#engine-profile-key');
 const engineFields = ['name', 'type', 'distro', 'executable', 'cwd', 'model', 'host', 'modelId', 'container', 'dockerContext'];
 const engineNumbers = ['port', 'contextSize', 'readyTimeoutSec'];
 let engineEntries = {};
+let appliedEngine = '';
+let appliedChanged = false;
+let engineRuntime;
 let editingEngine = '';
+let creatingEngine = null;
 let advancedEngine = engineTemplate;
+let savedEngineJson = '';
+let updatingEngineProfiles = false;
+let engineProfilesLoaded = false;
+
+function engineLabel(id) {
+  const name = engineEntries[id]?.name || id;
+  if (!id) return 'Прежняя конфигурация';
+  const comparable = (value) => value.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
+  return Object.values(engineEntries).filter((entry) => comparable(entry.name) === comparable(name)).length > 1
+    ? name + ' · ' + id.slice(0, 8) : name;
+}
+
+function renderEngineState(status) {
+  if (status) engineRuntime = status;
+  const e = engineRuntime;
+  const live = e?.owned || e?.running || e?.loading;
+  const runtime = live ? e.runningProfileId ? engineLabel(e.runningProfileId)
+    : (e.owned ? 'Запущен LokalAI, профиль неизвестен' : 'Внешний сервер') + ' · ' + e.host + ':' + e.port
+    : e ? 'Движок не запущен или API недоступен' : 'Проверка…';
+  $('#engine-profile-state').textContent =
+    'Выбран: ' + (creatingEngine ? 'новый профиль' : engineLabel(editingEngine)) +
+    ' · Применён: ' + engineLabel(appliedEngine) + (appliedChanged ? ' (есть сохранённые изменения для применения)' : '') +
+    ' · Движок: ' + runtime + (e?.model ? ' · ' + e.model : '');
+}
+
+function engineDirty() {
+  return !!engineKey.value || (editingEngine || creatingEngine) && engineJson.value !== savedEngineJson ||
+    !!(editingEngine && engineForm.elements.keyRef.value !== (engineEntries[editingEngine]?.keyRef || ''));
+}
 
 function refreshEngineForm() {
   const type = engineForm.elements.type.value;
   for (const label of engineForm.querySelectorAll('[data-engine-types]')) label.hidden = !label.dataset.engineTypes.split(' ').includes(type);
   $('#engine-profile-key-label').hidden = engineForm.elements.keyRef.value !== 'profile';
-  $('#engine-save-key').hidden = !editingEngine;
+  $('#engine-profile-dirty').textContent = engineDirty() ? 'Есть несохранённые изменения' : '';
+  const locked = !editingEngine && !creatingEngine;
+  for (const group of engineForm.querySelectorAll('fieldset')) group.disabled = locked;
+  engineJson.disabled = locked;
+  for (const action of ['rename', 'duplicate', 'delete', 'compare', 'export']) {
+    $('#engine-' + action + '-profile')?.toggleAttribute('disabled', !editingEngine || !!creatingEngine);
+  }
+  $('#engine-save-key').hidden = !editingEngine || !!creatingEngine;
+  $('#engine-save-profile').disabled = locked;
+  $('#engine-save-profile').textContent = creatingEngine ? 'Сохранить новый профиль' : 'Сохранить профиль';
+  $('#engine-select-profile').disabled = !!creatingEngine || !!engineDirty();
+  renderEngineState();
 }
 
-function editEngine(id) {
+function engineJsonText(profile) {
+  const { keyRef, ...data } = profile;
+  return JSON.stringify(data, null, 2);
+}
+
+function showEngineFields(profile) {
+  for (const name of [...engineFields, ...engineNumbers]) engineForm.elements[name].value = profile[name] ?? '';
+  engineForm.elements.autoStart.checked = profile.autoStart === true;
+}
+
+function editEngine(id, draft = null, creation = null) {
   editingEngine = id;
-  advancedEngine = { ...engineTemplate, ...engineEntries[id] };
-  for (const name of [...engineFields, ...engineNumbers, 'keyRef']) engineForm.elements[name].value = advancedEngine[name] ?? '';
-  engineForm.elements.autoStart.checked = advancedEngine.autoStart;
-  $('#engine-profile-key').value = '';
+  creatingEngine = creation;
+  advancedEngine = { ...engineTemplate, ...(draft || engineEntries[id]) };
+  showEngineFields(advancedEngine);
+  engineForm.elements.keyRef.value = advancedEngine.keyRef || '';
+  engineKey.value = '';
+  $('#engine-profile').value = id;
   $('#engine-profile-advanced').open = false;
-  const { keyRef, ...json } = advancedEngine;
-  $('#engine-profile-json').value = JSON.stringify(json, null, 2);
+  engineJson.value = engineJsonText(advancedEngine);
+  savedEngineJson = draft ? '' : engineJson.value;
+  $('#engine-json-error').textContent = '';
   refreshEngineForm();
 }
 
-function engineProfileDraft() {
-  const draft = { ...advancedEngine, keyRef: engineForm.elements.keyRef.value, autoStart: engineForm.elements.autoStart.checked };
-  for (const name of engineFields) draft[name] = engineForm.elements[name].value;
-  for (const name of engineNumbers) draft[name] = engineForm.elements[name].value === '' ? undefined : engineForm.elements[name].valueAsNumber;
-  return draft;
+function parseEngineJson() {
+  const source = engineJson.value;
+  let data;
+  try { data = JSON.parse(source); }
+  catch (error) {
+    const { line, column } = window.EngineProfileJson.describeJsonError(source, error.message);
+    throw new Error('JSON · строка ' + line + ', позиция ' + column + ' · ' + error.message);
+  }
+  if (!data || Array.isArray(data) || typeof data !== 'object') throw new Error('В JSON ожидается объект профиля');
+  if (['apiKey', 'keyRef', 'credentials'].some((key) => Object.hasOwn(data, key))) throw new Error('Для авторизации используйте отдельное поле');
+  return data;
+}
+
+function syncEngineJsonToForm() {
+  try {
+    advancedEngine = parseEngineJson();
+    showEngineFields(advancedEngine);
+    $('#engine-json-error').textContent = '';
+    refreshEngineForm();
+    return true;
+  } catch (error) {
+    $('#engine-json-error').textContent = error.message;
+    refreshEngineForm();
+    return false;
+  }
+}
+
+function syncEngineFormToJson() {
+  try { advancedEngine = parseEngineJson(); }
+  catch { syncEngineJsonToForm(); return; }
+  for (const name of engineFields) advancedEngine[name] = engineForm.elements[name].value;
+  for (const name of engineNumbers) advancedEngine[name] = engineForm.elements[name].value === '' ? null : engineForm.elements[name].valueAsNumber;
+  advancedEngine.autoStart = engineForm.elements.autoStart.checked;
+  engineJson.value = engineJsonText(advancedEngine);
+  refreshEngineForm();
+}
+
+function presentEngineProfiles(result, id) {
+  engineEntries = result.entries;
+  engineProfilesLoaded = true;
+  appliedEngine = result.active;
+  appliedChanged = result.appliedChanged;
+  $('#engine-profile').replaceChildren(new Option('Прежняя конфигурация', ''),
+    ...Object.keys(engineEntries).map((key) => new Option(engineLabel(key), key)));
+  if (id !== undefined) editEngine(id);
+  else {
+    $('#engine-profile').value = editingEngine;
+    refreshEngineForm();
+  }
 }
 
 async function loadEngineProfiles() {
   const result = await invoke('engine:profiles');
-  if (!result?.entries) return;
-  engineEntries = result.entries;
-  const select = $('#engine-profile');
-  select.replaceChildren(new Option('Прежняя конфигурация', ''),
-    ...Object.entries(engineEntries).map(([id, profile]) => new Option(profile.name, id)));
-  select.value = result.active;
-  editEngine(result.active);
+  if (result?.ok && !engineDirty()) presentEngineProfiles(result, engineProfilesLoaded ? editingEngine : result.active);
 }
-$('#engine-profile').onchange = () => editEngine($('#engine-profile').value);
-$('#engine-new-profile').onclick = () => editEngine('');
-engineForm.elements.type.onchange = () => {
-  const type = engineForm.elements.type.value;
-  const port = engineForm.elements.port;
-  if (!port.value || [8003, 11434].includes(port.valueAsNumber)) port.value = type.includes('ollama') ? 11434 : 8003;
-  refreshEngineForm();
+
+function discardEngineChanges() {
+  return !engineDirty() || window.confirm('Отбросить несохранённые изменения профиля?');
+}
+
+$('#engine-profile').onchange = () => {
+  const next = $('#engine-profile').value;
+  if (discardEngineChanges()) editEngine(next);
+  else $('#engine-profile').value = editingEngine;
 };
-engineForm.elements.keyRef.onchange = refreshEngineForm;
-$('#engine-profile-advanced').querySelector('summary').onclick = () => {
-  if ($('#engine-profile-advanced').open) return;
-  const { keyRef, ...draft } = engineProfileDraft();
-  $('#engine-profile-json').value = JSON.stringify(draft, null, 2);
+$('#engine-new-profile').onclick = () => {
+  if (discardEngineChanges()) { editEngine('', engineTemplate, 'create'); engineForm.elements.name.focus(); }
 };
-$('#engine-profile-json').onchange = () => {
+$('#engine-rename-profile').onclick = () => { engineForm.elements.name.focus(); engineForm.elements.name.select(); };
+$('#engine-duplicate-profile').onclick = () => {
+  if (!editingEngine || !discardEngineChanges()) return;
+  const source = engineEntries[editingEngine];
+  let copy = source.name.slice(0, 81) + ' (копия)';
+  for (let n = 2; Object.values(engineEntries).some(({ name }) => name.toLowerCase() === copy.toLowerCase()); n++) {
+    copy = source.name.slice(0, 81) + ' (копия ' + n + ')';
+  }
+  editEngine(editingEngine, { ...source, name: copy }, 'duplicate');
+  engineForm.elements.name.focus();
+};
+engineForm.oninput = (event) => {
+  if (event.target === engineJson) { syncEngineJsonToForm(); return; }
+  if ([engineKey, engineForm.elements.keyRef].includes(event.target)) { refreshEngineForm(); return; }
+  if (event.target === engineForm.elements.type) {
+    const port = engineForm.elements.port;
+    if (!port.value || [8003, 11434].includes(port.valueAsNumber)) port.value = event.target.value.includes('ollama') ? 11434 : 8003;
+  }
+  syncEngineFormToJson();
+};
+
+async function updateEngineProfiles(input) {
+  if (updatingEngineProfiles) return null;
+  updatingEngineProfiles = true;
   try {
-    const json = JSON.parse($('#engine-profile-json').value);
-    const { apiKey, keyRef, ...allowed } = json;
-    if (apiKey !== undefined || keyRef !== undefined) throw new Error('Для авторизации используйте отдельное поле');
-    advancedEngine = allowed;
-    for (const name of [...engineFields, ...engineNumbers]) engineForm.elements[name].value = allowed[name] ?? '';
-    engineForm.elements.autoStart.checked = allowed.autoStart === true;
-    refreshEngineForm();
-  } catch (error) { $('#engine-note').textContent = error.message; }
-};
+    const result = await invoke('engine:profiles', input);
+    if (!result.ok) { $('#engine-note').textContent = result.error; return null; }
+    return result;
+  } finally { updatingEngineProfiles = false; }
+}
+
 $('#engine-select-profile').onclick = () => run(async () => {
-  const result = await invoke('engine:profiles', { action: 'select', id: $('#engine-profile').value });
-  $('#engine-note').textContent = result.ok ? 'Профиль применён' : result.error;
-  if (result.ok) { await loadEngineProfiles(); await loadOllamaModels(); }
+  const result = await updateEngineProfiles({ action: 'select', id: editingEngine });
+  if (!result) return;
+  presentEngineProfiles(result, editingEngine);
+  $('#engine-note').textContent = 'Профиль применён';
+  renderEngineState((await invoke('engine:status')).engine);
+  await loadOllamaModels();
 });
 
 async function saveEngineProfile(action) {
-  const key = $('#engine-profile-key');
-  const profile = engineProfileDraft();
-  if (action === 'save' && $('#engine-profile-advanced').open) {
-    try { JSON.parse($('#engine-profile-json').value); }
-    catch { $('#engine-note').textContent = 'Проверьте JSON профиля'; return; }
+  let profile;
+  if (action === 'credentials' && (!editingEngine || creatingEngine)) return;
+  if (action !== 'credentials') {
+    if (!syncEngineJsonToForm()) { $('#engine-profile-advanced').open = true; engineJson.focus(); return; }
+    profile = { ...advancedEngine, keyRef: engineForm.elements.keyRef.value };
   }
-  const result = await invoke('engine:profiles', { action, id: editingEngine, profile,
-    keyRef: profile.keyRef, apiKey: profile.keyRef === 'profile' ? key.value : undefined });
-  key.value = '';
-  $('#engine-note').textContent = result.ok ? 'Настройки профиля сохранены' : result.error;
-  if (result.ok) await loadEngineProfiles();
+  const keyRef = engineForm.elements.keyRef.value;
+  const result = await updateEngineProfiles({ action: action === 'save' ? creatingEngine || 'save' : action,
+    id: editingEngine, profile, keyRef, apiKey: keyRef === 'profile' ? engineKey.value : undefined });
+  if (!result) return;
+  if (action === 'credentials') {
+    engineKey.value = '';
+    presentEngineProfiles(result);
+  } else presentEngineProfiles(result, result.id);
+  $('#engine-note').textContent = result.appliedChanged ? 'Профиль сохранён. Примените изменения перед следующим запуском.' : 'Настройки профиля сохранены';
 }
+
 engineForm.onsubmit = (event) => {
   event.preventDefault();
-  run(() => saveEngineProfile('save'));
+  if (editingEngine || creatingEngine) run(() => saveEngineProfile('save'));
 };
 $('#engine-save-key').onclick = () => run(() => saveEngineProfile('credentials'));
+$('#engine-import-profile').onclick = () => run(async () => {
+  if (!discardEngineChanges()) return;
+  const result = await updateEngineProfiles({ action: 'import' });
+  if (result?.imported) editEngine('', result.imported, 'import-profile');
+});
+$('#engine-export-profile').onclick = () => run(async () => {
+  if (editingEngine && window.confirm('Экспортируется сохранённая конфигурация, включая args и env. Проверьте, что они не содержат секретов. Защищённый ключ не включается.')) {
+    await updateEngineProfiles({ action: 'export', id: editingEngine });
+  }
+});
+
+const profileDialog = $('#engine-profile-dialog');
+function inspectProfiles(deleting) {
+  const id = editingEngine;
+  const choice = $('#engine-profile-dialog-choice');
+  const alternatives = Object.keys(engineEntries).filter((other) => other !== id);
+  $('#engine-profile-dialog-title').textContent = (deleting ? 'Удалить ' : 'Сравнить ') + engineLabel(id);
+  const replace = deleting && id === appliedEngine;
+  $('#engine-profile-dialog-text').textContent = replace ? 'Примените другой профиль вместо удаляемого.' :
+    deleting ? 'Удаление профиля требует подтверждения.' : 'Сравнение сохранённых параметров, включая args и env.';
+  choice.replaceChildren(new Option(replace ? 'Прежняя конфигурация' : 'Выберите профиль', ''),
+    ...alternatives.map((other) => new Option(engineLabel(other), other)));
+  if (!replace) choice.value = alternatives.find((other) => engineEntries[other].name === engineEntries[id].name) || '';
+  const label = $('#engine-profile-dialog-choice-label');
+  label.hidden = !alternatives.length && !replace;
+  label.querySelector('span').textContent = replace ? 'Применить после удаления' : 'Сравнить с';
+  $('#engine-delete-confirm').hidden = !deleting;
+  choice.onchange = () => {
+    const first = engineEntries[id];
+    const second = engineEntries[choice.value];
+    const fields = Object.keys(first).filter((key) => second && JSON.stringify(first[key]) !== JSON.stringify(second[key]));
+    $('#engine-profile-diff').textContent = second
+      ? fields.map((key) => key + '\n− ' + JSON.stringify(first[key]) + '\n+ ' + JSON.stringify(second[key])).join('\n\n') ||
+        'Параметры совпадают. Значения защищённых ключей не сравниваются.'
+      : JSON.stringify(first, null, 2);
+  };
+  choice.onchange();
+  profileDialog.returnValue = 'cancel';
+  profileDialog.onclose = () => {
+    if (profileDialog.returnValue !== 'confirm' || !deleting) return;
+    run(async () => {
+      const result = await updateEngineProfiles({ action: 'delete', id, replacement: replace ? choice.value : undefined });
+      if (result) presentEngineProfiles(result, result.active);
+    });
+  };
+  profileDialog.showModal();
+}
+$('#engine-delete-profile').onclick = () => { if (editingEngine && discardEngineChanges()) inspectProfiles(true); };
+$('#engine-compare-profiles').onclick = () => { if (editingEngine) inspectProfiles(false); };
 editEngine('');
 
 let engineActionFailed = false;
@@ -2004,7 +2275,7 @@ async function engineAction(action) {
   }
   const result = await invoke('engine:' + action);
   engineActionFailed = !result.ok;
-  if (result.status) telemetry.engine(result.status);
+  if (result.status) { telemetry.engine(result.status); renderEngineState(result.status); }
   const label = result.ok ? action === 'stop' ? 'Модель остановлена' :
     result.reused && !result.status?.owned ? 'Подключено к уже запущенному серверу' : 'API подтвердил готовность модели' :
     result.error || 'Действие недоступно';

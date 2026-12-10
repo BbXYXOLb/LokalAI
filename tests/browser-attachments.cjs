@@ -91,3 +91,43 @@ test('local Playwright fixture exercises hidden input, chooser, confirmations an
   assert.equal((await upload.send(() => assert.fail('Unexpected retry'))).status, 'uncertain');
   assert.equal(await page.locator('article').count(), 1);
 });
+
+test('изолированный браузер исследования читает новые данные и не выдаёт инструменты изменения страниц', async (t) => {
+  const { createBrowserTools, createPlaywrightAdapter } = require('../core/tools/browser');
+  const { createProgressGuard } = require('../core/project-progress-guard');
+  const profileDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalai-research-'));
+  const server = http.createServer((request, response) => {
+    const title = request.url === '/second' ? 'Second company' : 'First company';
+    response.setHeader('content-type', 'text/html');
+    response.end('<title>Public catalogue fixture</title><ul id="results"><li>' + title + '</li></ul>');
+  });
+  const browser = createBrowserTools({ readOnly: true, hasProjects: () => true,
+    createAdapter: () => createPlaywrightAdapter({ profileDir, executablePath: process.env.LOKALAI_TEST_CHROMIUM || undefined }),
+  });
+  t.after(async () => {
+    await browser.close();
+    server.close();
+    await fs.rm(profileDir, { recursive: true, force: true });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  assert.deepEqual(browser.tools.map(({ name }) => name), ['browser.goto', 'browser.read']);
+  const [navigate, read] = browser.tools;
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const task = {};
+  const guard = createProgressGuard(task, { limit: 1, recoveries: 1, save() {} });
+  assert.equal(guard.next(), false);
+  await navigate.run({ url });
+  const first = await read.run({ selector: '#results' });
+  assert.match(first.text, /First company/);
+  assert.equal(guard.record('browser.read', '.', first.text), true);
+  assert.equal(guard.next(), false);
+  assert.equal(guard.record('browser.read', '.', (await read.run({ selector: '#results' })).text), false);
+  assert.equal(guard.next(), true);
+  await navigate.run({ url: url + '/second' });
+  const after = await read.run({ selector: '#results' });
+  assert.match(after.text, /Second company/);
+  assert.equal(guard.record('browser.read', '.', after.text), true);
+  guard.flush();
+  assert.equal(task.progressDiagnostics.at(-1).stagnant, 0);
+});

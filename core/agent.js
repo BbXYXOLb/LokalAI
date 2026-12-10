@@ -52,6 +52,7 @@ const AGENT_SYSTEM_PROMPT = [
   '- Для поиска установленных программ используй system.which, для версии system.version, для диагностики ОС system.environment. Избегай shell и чтения переменных среды. Для тестов и сборки используй только заранее одобренную команду lokalai-project или lokalai-test.',
   '- Для точечного изменения существующего файла прочитай его и вызови fs.edit. Не используй python -c, PowerShell или CMD для изменения файлов.',
   '- Если команда терминала запрещена или требует ручного подтверждения в автономном режиме, выбери доступный файловый инструмент или проверку и продолжи. Не повторяй отказанную команду и не обходи ограничения.',
+  '- Если Gradle сообщает gradle-offline-cache или gradle-dependency-resolution, не меняй исходники и версии библиотек для обхода. Укажи недостающие зависимости и требуемый сетевой доступ.',
   '- Не повторяй действие без изменений: если результат не меняется, смените стратегию.',
   '- Когда задание выполнено, дай краткий финальный ответ БЕЗ вызова инструментов.',
   '- Если задание невозможно, объясни почему и заверши.',
@@ -202,6 +203,7 @@ function createAgent(opts = {}) {
         ...(error?.blocker ? { blocker: error.blocker } : {}),
         ...(error?.workspaceCode ? { workspaceCode: error.workspaceCode } : {}),
       };
+      if (error instanceof Error) Object.defineProperty(r, 'cause', { value: error });
       if (resumable) r.history = messages.slice(); // для «Продолжить выполнение»
       sendStep({ kind: 'final', reason, ok: r.ok, steps: steps.length, limit: maxAgentSteps });
       return r;
@@ -277,7 +279,7 @@ function createAgent(opts = {}) {
               sendStep({ kind: 'retry', step: llmCalls, attempt: retries, channel: 'reasoning', error: 'Достигнут лимит рассуждения' });
               continue;
             }
-            return finish(lastContent, 'llm-error', new Error('Достигнут лимит рассуждения без завершения генерации'));
+            return finish(lastContent, 'llm-error', Object.assign(new Error('Достигнут лимит рассуждения без завершения генерации'), { code: 'LLM_REASONING_LIMIT', cancelInitiator: 'reasoning-guard' }));
           }
           if (res.finishReason === 'repetition') {
             loopChannel = res.loopChannel;
@@ -313,7 +315,8 @@ function createAgent(opts = {}) {
         } catch (e) {
           const message = String(e.message || e);
           const invalidJson = /failed to parse tool call arguments as json/i.test(message);
-          if (attempt < maxRetries && llmCalls < maxAgentSteps && (invalidJson ? generation?.repairJson : /HTTP (408|429|5\d\d)|timeout|ETIMEDOUT|ECONNRESET|socket hang up|stream (error|closed)/i.test(message))) {
+          const transient = ['LLM_IDLE_TIMEOUT', 'LLM_CONNECT_TIMEOUT', 'LLM_STREAM_CLOSED'].includes(e.code);
+          if (attempt < maxRetries && llmCalls < maxAgentSteps && (invalidJson ? generation?.repairJson : transient || /HTTP (408|429|5\d\d)|timeout|ETIMEDOUT|ECONNRESET|socket hang up|stream (error|closed)/i.test(message))) {
             repair ||= invalidJson;
             retries++;
             sendStep({ kind: 'retry', step: llmCalls, attempt: retries, error: invalidJson ? 'Некорректный JSON вызова' : 'Временная ошибка API' });
@@ -346,6 +349,12 @@ function createAgent(opts = {}) {
           continue;
         }
         if (pendingApproval) return finish(res.content, 'approval-required', pendingApproval);
+        const nextAction = llmCalls < maxAgentSteps && opts.onIncomplete?.(res.content || '');
+        if (nextAction) {
+          if (res.content) messages.push({ role: 'assistant', content: res.content });
+          messages.push({ role: 'user', content: nextAction });
+          continue;
+        }
         return finish(res.content || '', 'done');
       }
 
@@ -397,17 +406,34 @@ function createAgent(opts = {}) {
         } catch (e) {
           call = { ok: false, error: String((e && e.message) || e) };
         }
-        if (name === 'android.readiness' && call.ok && call.result?.ready === false && call.result.blocker) {
+        if (call.ok && call.result?.blocker &&
+            ((name === 'android.readiness' && call.result.ready === false) || name === 'android.local_gradle')) {
           const blocker = call.result.blocker;
-          call = { ok: false, code: blocker.code, error: blocker.reason, blocker };
+          call = { ...call, ok: false, code: blocker.code, error: blocker.reason, blocker };
         }
-        let content = truncateForModel(JSON.stringify(call), maxToolResultChars);
+        if (call.ok && call.result?.jobId && call.result.reason === 'cancelled') {
+          const blocker = { code: 'PROCESS_CANCELLED', reason: 'Команда остановлена пользователем',
+            action: 'Проверьте журнал перед повторным запуском.', autoRecover: false };
+          call = { ...call, ok: false, code: blocker.code, error: blocker.reason, blocker };
+        }
+        let content = JSON.stringify(call);
+        if (content.length > maxToolResultChars) {
+          const result = call.result;
+          const preview = (value) => typeof value === 'string' ? truncateForModel(value, Math.floor(maxToolResultChars / 5)) : undefined;
+          content = JSON.stringify({ ok: call.ok, code: call.code, error: preview(call.error), truncated: true,
+            ...(result?.jobId ? { result: { jobId: result.jobId, exit: result.exit, category: result.category,
+              reason: result.reason, stdout: preview(result.stdout), stderr: preview(result.stderr) } } :
+              { preview: preview(content) }) });
+        }
 
         // loop-guard: проверяем действие СО ВСЕМ РЕЗУЛЬТАТОМ (жесткие лимиты +
         // мягкий сигнал «результат не меняется»).
-        const v = generation?.repeatedActions === false ? { ok: true, reason: 'ok' } : guard.check({ tool: name, args }, call);
+        const v = generation?.repeatedActions === false ? { ok: true, reason: 'ok' } : guard.check({ tool: name, args }, call.result?.jobId
+          ? { exit: call.result.exit, reason: call.result.reason, category: call.result.category,
+            ...(call.result.exit === 0 || !call.result.category ? { stdout: call.result.stdout, stderr: call.result.stderr } : {}) }
+          : call);
         if (v.reason === 'repeated-result') {
-          content += '\n[loop-guard: результат не меняется — смените стратегию или завершите]';
+          content = JSON.stringify({ ...JSON.parse(content), guard: '[loop-guard: результат не меняется. Смените стратегию или завершите.]' });
         }
         const info = {
           kind: 'tool',
@@ -428,7 +454,8 @@ function createAgent(opts = {}) {
         // что в tool_calls ассистента выше).
         const key = refusalKey(name, call);
         const failure = key ? Object.assign(new Error(call.error), { blocker: call.blocker }) : null;
-        const waiting = key && refusedApprovals.has(key) ? failure : null;
+        const waiting = key && (['PROCESS_CANCELLED', 'GRADLE_DEPENDENCIES'].includes(call.code) ||
+          refusedApprovals.has(key)) ? failure : null;
         if (key) refusedApprovals.add(key);
         return {
           v, waiting, approval: failure,
@@ -455,7 +482,10 @@ function createAgent(opts = {}) {
         const denied = verdicts.find((verdict) => verdict.denied);
         if (denied) return finish(lastContent, 'workspace-permission', denied.denied);
         const failed = verdicts.find(({ v }) => !v.ok);
-        if (failed) return finish(lastContent || null, failed.v.reason); // частичный
+        if (failed) {
+          if (!opts.onRepeatedAction?.()) return finish(lastContent || null, failed.v.reason);
+          guard.reset();
+        }
       } else {
         for (let ti = 0; ti < toolCalls.length; ti++) {
           if (signal && signal.aborted) return finish(null, 'aborted');
@@ -471,7 +501,9 @@ function createAgent(opts = {}) {
             if (opts.onCheckpoint && ti !== toolCalls.length - 1) opts.onCheckpoint(messages);
             if (waiting) return finish(lastContent, 'approval-required', waiting);
             if (denied) return finish(lastContent, 'workspace-permission', denied);
-            return finish(lastContent || null, v.reason); // частичный результат
+            if (!opts.onRepeatedAction?.()) return finish(lastContent || null, v.reason);
+            guard.reset();
+            break;
           }
         }
       }
