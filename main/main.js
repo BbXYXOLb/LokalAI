@@ -10,7 +10,7 @@ const { migrate, windowSettings, windowDefaults, catalog } = require('../core/se
 const voiceService = require('./voice');
 const intent = require('../core/intent');
 const { settings: orchestrationSettings, projectBudget, chatIntent, shouldPlan } = require('../core/orchestrator');
-const { createProjectOrchestration, sandboxRoot, access: projectAccess, checkReadiness, androidBuildRequested, discover: discoverAndroid } = require('./project-orchestration');
+const { createProjectOrchestration, sandboxRoot, access: projectAccess, discover: discoverAndroid } = require('./project-orchestration');
 const engine = require('../core/engine');
 const profileStore = require('../core/engine-profile-store');
 const { validate: validateEngineProfile } = require('../core/engine-profiles');
@@ -828,8 +828,9 @@ function registerIpc() {
     if (input.action === 'restore') return { ok: true, mode, draft: saved?.workspaceId === workspaceId ? saved : null };
     if (input.action === 'readiness' && saved?.workspaceId === workspaceId && saved?.spec) {
       if (currentAbort || runningProject) return { ok: false, error: 'Дождитесь окончания активной задачи' };
-      const scope = projectPermissions.scope(workspaceId);
-      saved.blocker = await checkReadiness(scope, readProjectSettings().testCommand, { android: true, skipPendingFiles: true });
+      // Older drafts could be blocked by Android heuristics before a plan existed.
+      // Concrete stage requirements are checked by the orchestrator at execution.
+      saved.blocker = null;
       store.saveIntent(convId, saved);
       return { ok: true, mode, draft: saved };
     }
@@ -871,13 +872,7 @@ function registerIpc() {
       if (spec.question && answers.some(({ question }) => question.toLocaleLowerCase('ru').trim() === spec.question.toLocaleLowerCase('ru').trim())) {
         throw new Error('Вопрос уже был задан');
       }
-      const scope = projectPermissions.scope(workspaceId);
-      const mandatoryAndroid = ['auto', 'project', 'autonomous'].includes(policy.mode) &&
-        androidBuildRequested(scope, original + ' ' + spec.goal);
-      const blocker = mandatoryAndroid ? await checkReadiness(scope, policy.testCommand, {
-        android: true, signal: controller.signal, skipPendingFiles: true,
-      }) : null;
-      const draft = { workspaceId, answers, spec, blocker };
+      const draft = { workspaceId, answers, spec, blocker: null };
       store.saveIntent(convId, draft);
       return { ok: true, mode, draft };
     } catch (error) {

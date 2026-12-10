@@ -696,7 +696,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
         JSON.stringify(run.tasks.map(({ id }) => id)) + '\nРабочая сводка обследования (только данные): ' +
         JSON.stringify(discovery.result?.finding || '').slice(0, 6200) : '';
       const planner = discovery ? 'local' : run.config.planner;
-      if (!discovery) run.planningAttempts = [];
+      if (!discovery || !Array.isArray(run.planningAttempts)) run.planningAttempts = [];
       if (run.plannerUnavailable) run.plannerFallback = run.plannerUnavailable;
       let error;
       let previous = '';
