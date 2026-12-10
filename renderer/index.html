@@ -17,6 +17,7 @@
   <script defer src="settings-center.js"></script>
   <script defer src="voice-language.js"></script>
   <script defer src="voice.js"></script>
+  <script defer src="engine-profile-json.js"></script>
   <script defer src="app.js"></script>
   <script defer src="telegram-panel.js"></script>
 </head>
@@ -388,7 +389,15 @@
             <button type="button" data-engine-action="auth-diagnostics">Диагностика авторизации</button></div>
             <details><summary>Профили запуска</summary>
               <label>Профиль <select id="engine-profile"></select></label>
-              <div class="button-row"><button type="button" id="engine-select-profile">Применить профиль</button></div>
+              <p id="engine-profile-state" role="status"></p>
+              <p id="engine-profile-dirty" role="status"></p>
+              <div class="button-row"><button type="button" id="engine-select-profile">Применить профиль</button>
+                <button type="button" id="engine-rename-profile">Переименовать</button>
+                <button type="button" id="engine-duplicate-profile">Дублировать</button>
+                <button type="button" id="engine-delete-profile">Удалить</button>
+                <button type="button" id="engine-compare-profiles">Сравнить</button>
+                <button type="button" id="engine-import-profile">Импорт</button>
+                <button type="button" id="engine-export-profile">Экспорт</button></div>
               <form id="engine-profile-form" autocomplete="off">
                 <fieldset><legend>Запуск</legend>
                 <label>Название <input name="name" maxlength="100" required></label>
@@ -417,7 +426,8 @@
                 <label id="engine-profile-key-label" hidden>API-ключ профиля <input id="engine-profile-key" type="password" maxlength="2048" placeholder="Оставьте пустым, чтобы сохранить текущий" autocomplete="new-password"></label>
                 </fieldset>
                 <details id="engine-profile-advanced"><summary>Расширенный JSON</summary>
-                  <label>Параметры профиля, включая args и env <textarea id="engine-profile-json" rows="8"></textarea></label>
+                  <label>Параметры профиля, включая args и env <textarea id="engine-profile-json" rows="8" spellcheck="false"></textarea></label>
+                  <p id="engine-json-error" role="status"></p>
                 </details>
                 <div class="button-row"><button type="submit" id="engine-save-profile">Сохранить профиль</button>
                   <button type="button" id="engine-new-profile">Новый профиль</button>
@@ -523,6 +533,16 @@
     <div class="button-row"><button value="cancel">Отмена</button><button class="primary" value="accept" id="action-accept">Подтвердить</button></div>
   </form></dialog>
   <div id="notification" role="status" hidden></div>
+  <dialog id="engine-profile-dialog" aria-labelledby="engine-profile-dialog-title">
+    <strong id="engine-profile-dialog-title"></strong>
+    <p id="engine-profile-dialog-text"></p>
+    <label id="engine-profile-dialog-choice-label"><span></span> <select id="engine-profile-dialog-choice"></select></label>
+    <pre id="engine-profile-diff" tabindex="0"></pre>
+    <form method="dialog" class="button-row">
+      <button value="cancel" autofocus>Закрыть</button>
+      <button value="confirm" id="engine-delete-confirm">Удалить профиль</button>
+    </form>
+  </dialog>
   <dialog id="process-dialog" aria-label="Журнал команды">
     <strong id="process-title"></strong>
     <p id="process-status"></p>

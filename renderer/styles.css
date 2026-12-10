@@ -283,3 +283,6 @@ progress::-webkit-progress-value { transition: width 180ms ease-out; }
 #process-dialog { width: min(840px, 94vw); }
 #process-log { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55vh; overflow: auto; }
 #process-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+
+#engine-profile-dialog { width: min(680px, 94vw); }
+#engine-profile-diff { max-height: 55vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
