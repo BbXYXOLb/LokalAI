@@ -124,8 +124,9 @@ async function main() {
   tr = await treg.call('terminal.run', { cmd: 'rm -rf /' });
   assert.ok(!tr.ok && /заблокирована/.test(tr.error), 'terminal.run: блок-лист');
 
-  tr = await treg.call('terminal.run', { cmd: process.platform === 'win32' ? 'timeout /t 5' : 'sleep 5' });
-  assert.ok(!tr.ok || tr.result.timeout === true || tr.result.ms >= 4500, 'terminal.run: таймаут');
+  const childWait = '"' + process.execPath + '" -e "setTimeout(() => {}, 400)"';
+  tr = await treg.call('terminal.run', { cmd: childWait });
+  assert.ok(tr.ok && tr.result.exit === 0 && tr.result.ms >= 350, 'terminal.run: ждёт дочерний процесс без интерактивного stdin');
 
   fs.mkdirSync(path.join(sandbox, 'cwdtest'), { recursive: true });
   tr = await treg.call('terminal.run', { cmd: 'mkdir sub && exit 0', cwd: path.join(sandbox, 'cwdtest') });

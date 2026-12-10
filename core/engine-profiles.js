@@ -59,7 +59,7 @@ function effective(profile, legacy) {
     readyTimeoutSec: profile.readyTimeoutSec, contextSize: profile.contextSize ?? legacy.contextSize, autoStart: profile.autoStart };
 }
 
-function wslLaunch(profile, legacy, token, pidFile) {
+function wslCommand(profile, legacy, token, pidFile) {
   const script = profile?.executable || legacy.launchScript;
   if (!script) throw new Error('Не задан пользовательский скрипт запуска WSL');
   const env = profile ? { ...profile.env } : Object.fromEntries(Object.entries({
@@ -69,18 +69,23 @@ function wslLaunch(profile, legacy, token, pidFile) {
   if (profile?.model && !Object.hasOwn(env, 'PI2_LLAMA_MODEL')) env.PI2_LLAMA_MODEL = profile.model;
   const runner = [
     'umask 077',
-    'mkdir -m 700 -- "${1%/*}" || exit 1',
-    'printf "%s\\n" "$$" > "$1" || exit 1',
+    'test -r "$2" || { echo "WSL launcher is not readable" >&2; exit 1; }',
+    'mkdir -m 700 -- "${1%/*}" || { echo "Cannot create WSL lease directory" >&2; exit 1; }',
+    'printf "%s\\n" "$$" > "$1" || { echo "Cannot write WSL lease PID" >&2; exit 1; }',
     'shift',
-    'exec bash -- "$@"',
+    'if test -x "$1"; then exec "$@"; else exec bash -- "$@"; fi',
   ].join('\n');
-  const args = ['env', ...Object.entries({ ...env, LOKALAI_ENGINE_LEASE: token }).map(([name, value]) => name + '=' + value),
-    'setsid', '--wait', 'bash', '-c', runner, 'lokalai-wsl', pidFile, script, ...(profile?.args || [])].map(quote).join(' ');
-  return [
-    profile?.cwd ? 'cd -- ' + quote(profile.cwd) + ' || exit 1' : '',
-    'test -r ' + quote(script) + ' || { echo "Launch script not found" >&2; exit 1; }',
-    'exec ' + args,
-  ].filter(Boolean).join('\n');
+  return ['env', ...Object.entries({ ...env, LOKALAI_ENGINE_LEASE: token }).map(([name, value]) => name + '=' + value),
+    'setsid', '--wait', 'bash', '-c', runner, 'lokalai-wsl', pidFile, script, ...(profile?.args || [])];
+}
+
+function wslLaunch(profile, legacy, token, pidFile) {
+  return [profile?.cwd ? 'cd -- ' + quote(profile.cwd) + ' || exit 1' : '',
+    'exec ' + wslCommand(profile, legacy, token, pidFile).map(quote).join(' ')].filter(Boolean).join('\n');
+}
+
+function wslLaunchArgs(profile, legacy, token, pidFile) {
+  return ['-d', profile.distro, '--cd', profile.cwd || '~', '--exec', ...wslCommand(profile, legacy, token, pidFile)];
 }
 
 function wslProbe(token, pidFile) {
@@ -96,4 +101,4 @@ function wslStop(token, pidFile) {
   return wslProbe(token, pidFile) + '\nkill -TERM -- "-$pid" || exit 1\nrm -f -- ' + quote(pidFile);
 }
 
-module.exports = { validate, effective, wslLaunch, wslProbe, wslStop, quote };
+module.exports = { validate, effective, wslLaunch, wslLaunchArgs, wslProbe, wslStop, quote };
