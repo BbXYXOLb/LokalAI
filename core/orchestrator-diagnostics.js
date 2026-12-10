@@ -31,7 +31,7 @@ const workspaceMessages = {
   SANDBOX_INVALID: 'Путь встроенной песочницы указывает на ссылку или на объект, который не является каталогом.',
 };
 const codes = new Set([...Object.keys(workspaceMessages), 'EACCES', 'EPERM', 'ENOENT', 'ACCESS_DENIED', 'ENOSPC', 'ERR_SQLITE_ERROR',
-  'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'INPUT_BUDGET', 'PROJECT_PLAN_EXISTS', 'PROJECT_FILE_INVALID', 'GRADLE_DEPENDENCIES', 'PROCESS_CANCELLED', 'PROJECT_NO_PROGRESS', 'LLM_HTTP_ERROR',
+  'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'INPUT_BUDGET', 'PROJECT_PLAN_EXISTS', 'PROJECT_FILE_INVALID', 'GRADLE_DEPENDENCIES', 'PROCESS_CANCELLED', 'PROJECT_NO_PROGRESS', 'SEMANTIC_LOOP', 'LLM_HTTP_ERROR',
   'LLM_CONNECT_TIMEOUT', 'LLM_IDLE_TIMEOUT', 'LLM_TOTAL_TIMEOUT', 'LLM_STREAM_CLOSED', 'LLM_SERVER_ERROR', 'LLM_REASONING_LIMIT']);
 
 function report(error, phase, { convId, taskId } = {}) {
@@ -48,7 +48,7 @@ function report(error, phase, { convId, taskId } = {}) {
     return frame ? ['    at ' + frame[1].replace(/\\/g, '/') + ':' + frame[2] + ':' + frame[3]] : [];
   }).slice(0, 24).join('\n');
   if (!Object.hasOwn(messages, phase)) phase = 'submission';
-  const reason = ['length', 'repetition', 'aborted', 'llm-error', 'generation-loop', 'max-steps', 'output-limit',
+  const reason = ['length', 'repetition', 'aborted', 'llm-error', 'generation-loop', 'semantic-loop', 'max-steps', 'output-limit',
     'workspace-permission', 'approval-required', 'same-action-repeated', 'action-cycle'].includes(err.stopReason) ? err.stopReason : null;
   const planField = phase === 'plan-validation' && /^(?:JSON|tasks(?:\[\d{1,2}\])?(?:\.(?:files|artifacts|criteria|dependencies)\[\d{1,2}\](?:\.(?:path|type))?)?)$/.test(err.field)
     ? err.field : null;
@@ -64,6 +64,7 @@ function report(error, phase, { convId, taskId } = {}) {
   const detail = {
     PROCESS_CANCELLED: 'Команда остановлена. Журнал и контрольная точка сохранены.',
     GRADLE_DEPENDENCIES: 'Gradle не смог получить зависимости. Проверьте кэш и доступ к репозиториям.',
+    SEMANTIC_LOOP: 'После перепланирования агент повторил исчерпанную стратегию. Сохранённые данные доступны через data.read.',
     PROJECT_NO_PROGRESS: 'Модель исчерпала лимит запросов без полезного действия. Этап остановлен, контрольные точки сохранены.',
     LLM_CONNECT_TIMEOUT: 'Истекло время подключения к модели.',
     LLM_IDLE_TIMEOUT: 'Модель перестала передавать данные.',

@@ -175,6 +175,25 @@ function createAgent(opts = {}) {
     const { refusalKey } = require('./task-blockers');
     const refusedApprovals = new Set();
     let pendingApproval;
+    const strategies = opts.strategies && require('./agent-strategies').createStrategies(opts.strategies);
+    const recoverStrategy = (origin, schemas) => {
+      if (!strategies.consumeRecovery()) return false;
+      const current = opts.strategies.context?.() || {};
+      const userInstructions = hist.filter(({ role }) => role === 'user').slice(-2).map(({ content }) => {
+        const text = String(content);
+        return text.length > 3600 ? text.slice(0, 1800) + '\n…\n' + text.slice(-1800) : text;
+      });
+      messages = [
+        { role: 'system', content: systemContent },
+        ...userInstructions.map((content) => ({ role: 'user', content })),
+        taskMessage,
+        { role: 'user', content: 'Восстановление после повтора. Не повторяй исчерпанные проверки без новых фактов. Проверь сохранённые данные через data.read, если инструмент доступен. Продолжи по оставшимся требованиям или выдай частичный результат и конкретное препятствие. Состояние: ' +
+          JSON.stringify({ ...current, failed: strategies.facts(), available: schemas.map(({ function: tool }) => tool.name) }) },
+      ];
+      guard.reset();
+      sendStep({ kind: 'strategy-recovery', origin, step: llmCalls });
+      return true;
+    };
     let lastContent = ''; // последний текст модели (передаётся при max-steps)
 
     const finish = (content, reason, error) => {
@@ -185,7 +204,7 @@ function createAgent(opts = {}) {
         reason === 'output-limit' ||
         reason === 'workspace-permission' ||
         reason === 'approval-required' ||
-        reason === 'generation-loop' ||
+        reason === 'generation-loop' || reason === 'semantic-loop' ||
         reason === 'same-action-repeated' ||
         reason === 'action-cycle' ||
         reason === 'max-loops';
@@ -220,7 +239,7 @@ function createAgent(opts = {}) {
     }
 
     try {
-    while (true) {
+    agentLoop: while (true) {
       if (signal && signal.aborted) return finish(null, 'aborted');
       if (llmCalls >= maxAgentSteps) return finish(lastContent || null, 'max-steps');
       // Автоматическое сжатие контекста ВНУТРИ цикла (ARCHITECTURE.md §4):
@@ -228,6 +247,11 @@ function createAgent(opts = {}) {
       // старые сообщения суммаризируются основной моделью.
       receiveUpdates();
       const schemas = tools.openai();
+      if (strategies?.needsRecovery() && !pendingApproval) {
+        if (!recoverStrategy('tool-strategy', schemas)) {
+          return finish(lastContent, 'semantic-loop', Object.assign(new Error('Безрезультатная стратегия повторилась после восстановления'), { code: 'SEMANTIC_LOOP' }));
+        }
+      }
       const schemaTokens = generation ? compress.estimateTokens([{ content: JSON.stringify(schemas) }]) : 0;
       const threshold = Math.max(1, (compressionCfg?.budgetTokens || 0) - schemaTokens);
       const estimated = compress.estimateTokens(messages);
@@ -279,6 +303,7 @@ function createAgent(opts = {}) {
               sendStep({ kind: 'retry', step: llmCalls, attempt: retries, channel: 'reasoning', error: 'Достигнут лимит рассуждения' });
               continue;
             }
+            if (strategies && recoverStrategy('model-stream', schemas)) continue agentLoop;
             return finish(lastContent, 'llm-error', Object.assign(new Error('Достигнут лимит рассуждения без завершения генерации'), { code: 'LLM_REASONING_LIMIT', cancelInitiator: 'reasoning-guard' }));
           }
           if (res.finishReason === 'repetition') {
@@ -291,6 +316,7 @@ function createAgent(opts = {}) {
               sendStep({ kind: 'retry', step: llmCalls, attempt: retries, channel: loopChannel, error: 'Зацикливание генерации' });
               continue;
             }
+            if (strategies && recoverStrategy('model-stream', schemas)) continue agentLoop;
             return finish(lastContent, 'generation-loop', new Error('Генерация остановлена: модель повторяет текст'));
           }
           if (badToolBatch(res)) {
@@ -338,6 +364,15 @@ function createAgent(opts = {}) {
       }
       if (res.content) lastContent = res.content;
       const toolCalls = Array.isArray(res.toolCalls) ? res.toolCalls : null;
+      const nextAction = !toolCalls?.length && res.finishReason !== 'length' && !pendingApproval && llmCalls < maxAgentSteps
+        ? opts.onIncomplete?.(res.content || '') : null;
+      if (strategies && !pendingApproval && (!toolCalls?.length && (!opts.onIncomplete || nextAction) || strategies.needsRecovery()) &&
+          (strategies.needsRecovery() || strategies.reasoning(res.reasoning || res.content))) {
+        const origin = strategies.needsRecovery() ? 'tool-strategy' : 'model-reasoning';
+        if (recoverStrategy(origin, schemas)) continue agentLoop;
+        const error = Object.assign(new Error('Стратегия повторяется без новых данных. Проверьте сохранённые результаты и ограничения инструментов.'), { code: 'SEMANTIC_LOOP' });
+        return finish(lastContent, 'semantic-loop', error);
+      }
 
       if (!toolCalls || toolCalls.length === 0) {
         if (generation && res.finishReason === 'length') {
@@ -349,7 +384,6 @@ function createAgent(opts = {}) {
           continue;
         }
         if (pendingApproval) return finish(res.content, 'approval-required', pendingApproval);
-        const nextAction = llmCalls < maxAgentSteps && opts.onIncomplete?.(res.content || '');
         if (nextAction) {
           if (res.content) messages.push({ role: 'assistant', content: res.content });
           messages.push({ role: 'user', content: nextAction });
@@ -402,7 +436,10 @@ function createAgent(opts = {}) {
         const started = Date.now();
         let call;
         try {
-          call = await tools.call(name, args);
+          const exhausted = strategies?.reject(name, args);
+          call = exhausted ? { ok: false, code: 'EXHAUSTED_STRATEGY', error: 'Действие уже проверено: ' + exhausted.reason + '. Используйте другую стратегию.' } :
+            await tools.call(name, args);
+          strategies?.report(name, args, call);
         } catch (e) {
           call = { ok: false, error: String((e && e.message) || e) };
         }

@@ -344,13 +344,35 @@ function stepSummary(s) {
 
 // Причины остановки, при которых задачу можно продолжить.
 function isResumableReason(reason) {
-  return reason === 'max-steps' || reason === 'output-limit' || reason === 'workspace-permission' || reason === 'approval-required' || reason === 'generation-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
+  return reason === 'max-steps' || reason === 'output-limit' || reason === 'workspace-permission' || reason === 'approval-required' || reason === 'generation-loop' || reason === 'semantic-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
+}
+
+function dialogueTaskData({ convId, scope } = {}) {
+  if (!store || !Number.isSafeInteger(convId) || !store.getConversation(convId)) return null;
+  const owner = scope?.id || 'sandbox';
+  const scoped = () => {
+    const active = projectPermissions.chat(convId).active;
+    if ((active || 'sandbox') !== owner) throw new Error('Рабочая директория хранилища изменилась');
+    if (active) {
+      const current = projectPermissions.scope(active);
+      if (!current) throw new Error('Рабочая директория недоступна');
+      return current;
+    }
+    return { check(file, operation) {
+      const root = sandboxRoot({ manager: projectPermissions });
+      const target = projectAccess({ convId, workspaceKind: 'sandbox', root }, projectPermissions).check(file, operation);
+      return target;
+    } };
+  };
+  scoped();
+  return require('../core/tools/task-data').createTaskData({ store, convId, owner,
+    check: (file, operation) => scoped().check(file, operation), authorize: scoped });
 }
 
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
 // задачи + стриминг финального ответа. Возвращает объект результата
 // (та же форма, что и chat:send для агентного пути).
-async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null, controller = new AbortController(), activity = workspace.turn(convId), profile, delegationCount = 0, projectFallback, modelLabel = provider?.model || config.getConfig().engine.modelId }) {
+async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null, controller = new AbortController(), activity = workspace.turn(convId), profile, delegationCount = 0, projectFallback, restoredStrategy, modelLabel = provider?.model || config.getConfig().engine.modelId }) {
   currentAbort = controller;
   const t0 = Date.now();
   try {
@@ -366,10 +388,14 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       localRegistry.addMany(toolRegistry.list().filter(({ name }) => name.startsWith('browser.')));
     }
     if (provider) {
-      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => !/^browser\.(?:upload_|handle_file_chooser$|telegram_)/.test(name)));
+      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => !/^browser\.(?:upload_|handle_file_chooser$|telegram_|persist$)/.test(name)));
     }
     if (projectFallback && !projectFallback.id) {
       localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => ['fs.read', 'fs.write', 'fs.edit', 'fs.list', 'system.which', 'system.version', 'system.environment'].includes(name)));
+    }
+    if (!remoteSafe && !provider) {
+      const taskData = dialogueTaskData({ convId, scope });
+      if (taskData) localRegistry = createRegistry().addMany([...localRegistry.list(), ...taskData.tools]);
     }
     const delegated = canShare && !provider ? delegationTools(convId, controller.signal, delegationCount) : { tools: [], count: () => 0 };
     const legacySettings = delegated.sendWorker && modelSettings.autoDelegate ? modelSettings :
@@ -432,6 +458,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         }
       }, opts, { agent: true });
     }
+    let strategyState = restoredStrategy;
     const ag = agentMod.createAgent({
       llm: { chatComplete: callAgentModel },
       tools: activity.tools(registry, controller.signal, scope, projectPermissions.hasProjects()),
@@ -449,6 +476,11 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       },
       autoRaiseBrowserLimit: false,
       redactErrors: remoteSafe,
+      strategies: !remoteSafe && !provider && registry.get('data.read') ? {
+        state: strategyState,
+        save(state) { strategyState = state; },
+        context: () => ({ datasets: store.listDatasets(convId, scope?.id || 'sandbox') }),
+      } : undefined,
       safety: cfg.safety || {},
       limits: { ...cfg.limits, maxAgentSteps: gen.steps, maxToolResultChars: gen.toolChars },
       generation: gen, checkBudgetInTransport: true,
@@ -459,7 +491,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         summarizer: makeSummarizer(controller.signal, activity, provider, gen),
       } : null,
       onCheckpoint: gen.checkpoints && convId ? (messages) => {
-        saveAgentResume(convId, { prompt, remoteSafe, profile, history: messages, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: 'checkpoint', limit: gen.steps, at: Date.now() });
+        saveAgentResume(convId, { prompt, remoteSafe, profile, history: messages, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: 'checkpoint', limit: gen.steps, at: Date.now() });
       } : undefined,
       onCompressed: (s) => {
         if (store && convId && s) {
@@ -472,6 +504,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       },
       onStep: (s) => {
         activity.legacyStep(s);
+        if (s.kind === 'strategy-recovery') diagnosticLog.write('INFO', { component: 'Agent', phase: 'strategy-recovery', convId, origin: s.origin, step: s.step });
         publish('chat:step', {
           ...s,
           args: s.args == null || s.name?.startsWith('delegate.') ? undefined : redactValue(s.args).data,
@@ -493,7 +526,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     }
     const resumable = r.reason === 'approval-required' || gen.checkpoints && (isResumableReason(r.reason) || (['llm-error', 'aborted'].includes(r.reason) && !!loadAgentResume(convId, remoteSafe)));
     if (resumable && Array.isArray(r.history) && r.history.length) {
-      saveAgentResume(convId, { prompt, remoteSafe, profile, history: r.history, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
+      saveAgentResume(convId, { prompt, remoteSafe, profile, history: r.history, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
     } else if (r.reason === 'done') {
       deleteAgentResume(convId);
     }
@@ -560,6 +593,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     } else {
       let stopText;
       if (r.reason === 'generation-loop') stopText = 'зацикливание генерации';
+      if (r.reason === 'semantic-loop') stopText = r.error || 'Повтор безрезультатной стратегии, данные сохранены';
       else if (r.reason === 'approval-required') stopText = r.error;
       else if (r.reason === 'workspace-permission') stopText = r.error || 'доступ к рабочей директории отклонён';
       else if (r.reason === 'output-limit') stopText = 'достигнут лимит выходных токенов';
@@ -1834,7 +1868,7 @@ function registerIpc() {
       'Продолжи выполнение задания с места остановки (причина: ' +
       (state.reason || 'max-steps') +
       '). Не повторяй уже выполненные шаги; доделай задание и дай краткий итог.';
-    return runAgentTurn({ convId, prompt, history: state.history, remoteSafe, controller, profile: state.profile, delegationCount: state.providerRequests || 0 });
+    return runAgentTurn({ convId, prompt, history: state.history, remoteSafe, controller, profile: state.profile, delegationCount: state.providerRequests || 0, restoredStrategy: state.strategyState });
   }
   handle('agent:continue', async () => {
     if (browserChanging || remoteChanging || ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь применения настроек' };
@@ -2331,6 +2365,7 @@ async function initTools() {
   try {
     const cfg = config.getConfig();
     const reg = toolsIndex.buildTools(cfg, {
+      taskData: dialogueTaskData,
       async approveUpload(action, details, signal) {
         const payload = JSON.stringify(details, null, 2);
         if (payload.length > 6000) return false;

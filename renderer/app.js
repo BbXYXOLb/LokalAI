@@ -1074,6 +1074,11 @@ function drawProjectPlan({ run: plan, active, budget }) {
       card.append(element('p', 'muted', file + ' · записей ' + count.total + ' · полных ' +
         count.complete + ' · до минимума ' + count.missing));
     }
+    if (task.strategyRecovery) {
+      const sources = { 'tool-strategy': 'Повтор проверенного действия', 'model-reasoning': 'Повтор рассуждения', 'model-stream': 'Повтор в потоке модели' };
+      card.append(element('p', 'muted', 'Перепланирование · ' + (sources[task.strategyRecovery.origin] || task.strategyRecovery.origin) +
+        ' · запрос ' + task.strategyRecovery.step));
+    }
     if (task.progressDiagnostics?.length) {
       const details = element('details', 'project-progress-diagnostics');
       details.append(element('summary', '', 'Диагностика прогресса'), element('pre', '', task.progressDiagnostics.map((round) =>

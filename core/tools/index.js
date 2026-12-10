@@ -30,7 +30,7 @@ function buildTools(cfg, opts = {}) {
 
   const browser = opts.scope ? { tools: [] } : browserTools.createBrowserTools({
     profileDir, protect, sandboxRoot, allowedReadPaths: (safety.allowedReadPaths || []).map(config.resolvePath),
-    approveUpload: opts.approveUpload, hasProjects: opts.hasProjects, createAdapter: opts.createBrowserAdapter, getSession: opts.getBrowserSession,
+    taskData: opts.taskData, approveUpload: opts.approveUpload, hasProjects: opts.hasProjects, createAdapter: opts.createBrowserAdapter, getSession: opts.getBrowserSession,
   });
 
   const fsList = fsTools.createFsTools({

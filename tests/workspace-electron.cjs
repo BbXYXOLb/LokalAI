@@ -51,7 +51,15 @@ async function main() {
     const remote = call.messages.some((message) => message.content === 'Продолжи общий диалог');
     const terminal = call.messages.some((message) => message.content === 'Проверь автозапуск терминала');
     const search = call.messages.some((message) => message.content === 'Проверь поиск исходников');
-    if (search && toolCalls) {
+    const last = call.messages.at(-1);
+    if (last.content === 'Сохрани тестовую партию в локальную задачу') {
+      frame({ tool_calls: [{ index: 0, id: 'dataset-save', function: { name: 'data.save',
+        arguments: JSON.stringify({ dataset: 'catalogue', key: 'id', columns: ['id', 'name'],
+          records: [{ id: 'only', name: 'Перед перезапуском' }] }) } }] });
+    } else if (last.content === 'Прочитай сохранённый набор локальной задачи') {
+      frame({ tool_calls: [{ index: 0, id: 'dataset-read', function: { name: 'data.read',
+        arguments: JSON.stringify({ dataset: 'catalogue' }) } }] });
+    } else if (search && toolCalls) {
       const cmd = process.platform === 'win32' ? 'findstr /c:needle workspace-fixture.txt' : 'grep -F needle workspace-fixture.txt';
       frame({ tool_calls: [{ index: 0, id: 'terminal-search', function: {
         name: 'terminal.run', arguments: JSON.stringify({ cmd }),
@@ -180,6 +188,11 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('[data-tool-policy="fs.delete"]').dataset.saved === 'allow');
     await automatic.click();
     await page.getByText('Включён. Разрешённые инструменты выполняются автоматически с учётом правил рабочей директории.').waitFor();
+    const savedDataset = await page.evaluate(() => window.api.invoke('chat:send', {
+      messages: [{ role: 'user', content: 'Сохрани тестовую партию в локальную задачу' }],
+    }));
+    assert.equal(savedDataset.ok, true);
+    assert.match(requests.at(-1).messages.at(-1).content, /"total":1/);
     await closeApplication();
     electron = await launch();
     page = await electron.firstWindow();
@@ -197,6 +210,11 @@ async function main() {
     await page.locator('.msg.assistant').last().locator('summary').click();
     await page.getByText('Файлы уже получены.').waitFor();
     await page.locator('#activity-list').getByText('fs.list', { exact: true }).waitFor();
+    const restoredDataset = await page.evaluate(() => window.api.invoke('chat:send', {
+      messages: [{ role: 'user', content: 'Прочитай сохранённый набор локальной задачи' }],
+    }));
+    assert.equal(restoredDataset.ok, true);
+    assert.match(requests.at(-1).messages.at(-1).content, /Перед перезапуском/);
     const shared = await page.evaluate(() => window.api.invoke('conversations:new'));
     const { createStore } = require(path.join(copy, 'core', 'db.js'));
     const externalStore = createStore(path.join(copy, cfg.paths.sqlite));
