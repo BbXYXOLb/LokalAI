@@ -344,7 +344,13 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             const call = () => {
               if (signal.aborted) return { ok: false, code: 'ABORTED', error: 'Действие остановлено' };
               observe?.('tool', { id, name, state: 'executing' });
-              return registry.call(name, args, { signal, scope, convId, manualApproved, ...(safe ? { safeOnly: safe.key } : {}) });
+              return registry.call(name, args, { signal, scope, convId, manualApproved, onProcess: (process) => {
+                if (process.status === 'starting' || process.status === 'done' || process.status === 'failed') {
+                  observe?.('process', { id: process.id, state: process.status, name, exit: process.exit, reason: process.reason });
+                }
+                emit('process:changed', { convId, name, ...process,
+                  stdout: redactSecrets(process.stdout), stderr: redactSecrets(process.stderr) });
+              }, ...(safe ? { safeOnly: safe.key } : {}) });
             };
             response = scope ? await scope.run(call, async (request) => {
               if (unattended) return { code: 'APPROVAL_REQUIRED', error: 'Действие требует предварительно согласованных прав проекта' };

@@ -17,6 +17,7 @@
   <script defer src="settings-center.js"></script>
   <script defer src="voice-language.js"></script>
   <script defer src="voice.js"></script>
+  <script defer src="engine-profile-json.js"></script>
   <script defer src="app.js"></script>
   <script defer src="telegram-panel.js"></script>
 </head>
@@ -114,6 +115,7 @@
           </div>
           <div class="composer-footer">
             <span id="chat-meta" role="status"></span>
+            <div id="process-actions" aria-label="Команды текущего диалога"></div>
             <button type="button" id="diagnostic-details" hidden>Подробнее</button><span class="key-tip">Enter — отправить · Shift+Enter — новая строка</span>
           </div>
         </div>
@@ -159,7 +161,7 @@
             <label for="orchestration-planner">Планировщик</label><select id="orchestration-planner" name="planner"></select>
             <label>Ограничения проекта <textarea name="constraints" rows="2" maxlength="4000"></textarea></label>
             <label>Команда для критерия «тест» <input name="testCommand" type="text" maxlength="98304"></label>
-            <small>Для локальной проверки Android укажите <code>lokalai-android-local apk</code> или <code>lokalai-android-local unit</code>. Gradle Wrapper запускается без Docker после подтверждения.</small>
+            <small>Для локальной проверки Android укажите <code>lokalai-android-local apk</code> или <code>lokalai-android-local unit</code>. Режим по умолчанию auto. Можно дописать online или offline. Gradle Wrapper запускается без Docker после подтверждения.</small>
             <details><summary>Бюджеты и запуск</summary>
               <label>Общий бюджет локальных токенов проекта <input name="tokenBudget" type="number" min="30000" max="10000000" step="1" required></label>
               <label>Лимит одного автономного запуска, минуты <input name="wallMinutes" type="number" min="1" max="1440" required></label>
@@ -341,6 +343,7 @@
             <label>До <input name="quietTo" type="time"></label>
             <p id="voice-shortcut"></p>
             <div class="button-row" id="voice-engine-controls">
+              <button type="button" data-voice-engine="install">Установить Whisper и речевую модель</button>
               <button type="button" data-voice-engine="configure">Выбрать whisper-server и модель</button>
               <button type="button" data-voice-engine="start">Запустить STT</button>
               <button type="button" data-voice-engine="stop">Остановить STT</button>
@@ -386,7 +389,15 @@
             <button type="button" data-engine-action="auth-diagnostics">Диагностика авторизации</button></div>
             <details><summary>Профили запуска</summary>
               <label>Профиль <select id="engine-profile"></select></label>
-              <div class="button-row"><button type="button" id="engine-select-profile">Применить профиль</button></div>
+              <p id="engine-profile-state" role="status"></p>
+              <p id="engine-profile-dirty" role="status"></p>
+              <div class="button-row"><button type="button" id="engine-select-profile">Применить профиль</button>
+                <button type="button" id="engine-rename-profile">Переименовать</button>
+                <button type="button" id="engine-duplicate-profile">Дублировать</button>
+                <button type="button" id="engine-delete-profile">Удалить</button>
+                <button type="button" id="engine-compare-profiles">Сравнить</button>
+                <button type="button" id="engine-import-profile">Импорт</button>
+                <button type="button" id="engine-export-profile">Экспорт</button></div>
               <form id="engine-profile-form" autocomplete="off">
                 <fieldset><legend>Запуск</legend>
                 <label>Название <input name="name" maxlength="100" required></label>
@@ -415,7 +426,8 @@
                 <label id="engine-profile-key-label" hidden>API-ключ профиля <input id="engine-profile-key" type="password" maxlength="2048" placeholder="Оставьте пустым, чтобы сохранить текущий" autocomplete="new-password"></label>
                 </fieldset>
                 <details id="engine-profile-advanced"><summary>Расширенный JSON</summary>
-                  <label>Параметры профиля, включая args и env <textarea id="engine-profile-json" rows="8"></textarea></label>
+                  <label>Параметры профиля, включая args и env <textarea id="engine-profile-json" rows="8" spellcheck="false"></textarea></label>
+                  <p id="engine-json-error" role="status"></p>
                 </details>
                 <div class="button-row"><button type="submit" id="engine-save-profile">Сохранить профиль</button>
                   <button type="button" id="engine-new-profile">Новый профиль</button>
@@ -521,6 +533,24 @@
     <div class="button-row"><button value="cancel">Отмена</button><button class="primary" value="accept" id="action-accept">Подтвердить</button></div>
   </form></dialog>
   <div id="notification" role="status" hidden></div>
+  <dialog id="engine-profile-dialog" aria-labelledby="engine-profile-dialog-title">
+    <strong id="engine-profile-dialog-title"></strong>
+    <p id="engine-profile-dialog-text"></p>
+    <label id="engine-profile-dialog-choice-label"><span></span> <select id="engine-profile-dialog-choice"></select></label>
+    <pre id="engine-profile-diff" tabindex="0"></pre>
+    <form method="dialog" class="button-row">
+      <button value="cancel" autofocus>Закрыть</button>
+      <button value="confirm" id="engine-delete-confirm">Удалить профиль</button>
+    </form>
+  </dialog>
+  <dialog id="process-dialog" aria-label="Журнал команды">
+    <strong id="process-title"></strong>
+    <p id="process-status"></p>
+    <pre id="process-log"></pre>
+    <button id="process-load">Читать журнал</button>
+    <button id="process-stop">Остановить команду</button>
+    <form method="dialog"><button>Закрыть</button></form>
+  </dialog>
   <dialog id="diagnostic-dialog" aria-labelledby="diagnostic-title">
     <h2 id="diagnostic-title">Диагностика запроса</h2>
     <pre id="diagnostic-report"></pre>

@@ -38,6 +38,9 @@ function setMode(mode) {
   return st;
 }
 let ggufChild;
+let nativeProfileId;
+let dockerProfileId;
+const selectedProfile = () => config.getConfig().engineProfiles?.active || null;
 function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return false; } }
 
 // ---------- WSL ----------
@@ -151,7 +154,8 @@ async function status({ retryAuth = false } = {}) {
   if (ollama.enabled(e)) {
     const models = await ollama.tags(e).catch(() => null);
     const model = models?.includes(e.modelId) ? e.modelId : null;
-    return { running: models !== null, owned: !!ggufChild, modelLoaded: !!model, ok: !!model, model, models: models || [],
+    if (models === null) dockerProfileId = null;
+    return { running: models !== null, owned: !!ggufChild || !!dockerProfileId, runningProfileId: ggufChild ? nativeProfileId : dockerProfileId, modelLoaded: !!model, ok: !!model, model, models: models || [],
       ctx: e.contextSize || null, host, port, pid: null, mode: 'ollama' };
   }
   if (retryAuth) engineHttp.retry(e);
@@ -164,8 +168,9 @@ async function status({ retryAuth = false } = {}) {
       running = health.status === 200 && health.data?.status === 'ok' || health.status === 503;
       if (health.status === 503) {
         const mode = currentMode();
-        const owned = Boolean(ggufChild || (mode === 'wsl' && await ownedWsl(readState(), e.distro)));
-        return { running, loading: true, owned, modelLoaded: false, ok: false, host, port, mode };
+        const state = readState();
+        const owned = Boolean(ggufChild || (mode === 'wsl' && await ownedWsl(state, e.distro)));
+        return { running, loading: true, owned, runningProfileId: owned ? (ggufChild ? nativeProfileId : state.profileId) : null, modelLoaded: false, ok: false, host, port, mode };
       }
     }
   }
@@ -173,10 +178,13 @@ async function status({ retryAuth = false } = {}) {
   let model = null;
   let ctx = null;
   let ok = running;
+  let models = [];
+  let available = false;
   if (running) {
     try {
       const r = await engineHttp.get(e, '/v1/models', 6000);
-      const models = r.status === 200 && Array.isArray(r.data?.data) ? r.data.data : [];
+      available = r.status === 200 && Array.isArray(r.data?.data);
+      models = available ? r.data.data.filter((model) => typeof model?.id === 'string') : [];
       const d = e.profile?.modelId ? models.find(({ id }) => id === e.profile.modelId) : models[0];
       if (d) {
         model = d.id || (r.data.models && r.data.models[0] && r.data.models[0].id) || null;
@@ -207,15 +215,17 @@ async function status({ retryAuth = false } = {}) {
   const mode = currentMode();
   const owned = Boolean(ggufChild || (mode === 'wsl' && await ownedWsl(st, e.distro)));
   return { ...(auth ? { code: auth.code, error: auth.message } : {}),
-    running: auth ? !e.authError : e.external ? !!model : running, modelLoaded: !!model, ok, model, ctx, host, port, pid,
-    owned, mode };
+    running: auth ? !e.authError : e.external ? available : running, modelLoaded: !!model, ok, model, ctx, host, port, pid,
+    models: models.slice(0, 20).map(({ id }) => id.slice(0, 240)),
+    modelMismatch: available && !model && !!e.profile?.modelId ? e.profile.modelId : null,
+    runningProfileId: owned ? (ggufChild ? nativeProfileId : st.profileId) : null, owned, mode };
 }
 
 async function waitForReady(timeoutMs) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const s = await status();
-    if (s.code || (s.running && s.modelLoaded)) return s;
+    if (s.code || s.modelMismatch || (s.running && s.modelLoaded)) return s;
     await sleep(2000);
   }
   return status();
@@ -314,6 +324,7 @@ async function startWsl() {
   if (cur.code || cur.modelLoaded) return { reused: true, status: cur };
   const timeout = (e.readyTimeoutSec || 300) * 1000;
   if (cur.loading) return { reused: true, status: await waitForReady(timeout) };
+  if (cur.modelMismatch) return { reused: true, status: cur };
   if (await portOpen(e.host, e.port)) throw new Error('Порт занят. API llama-server на нём не подтвердил готовность.');
   const saved = readState();
   if (saved.wslLease) {
@@ -328,11 +339,11 @@ async function startWsl() {
   const token = randomUUID();
   const pidFile = '/tmp/lokalai-engine-' + token + '/pid';
   const attempt = launchWsl(e, token, pidFile);
-  writeState({ mode: 'wsl', wslLease: token, pidFile, distro: e.distro, startedAt: Date.now() });
+  writeState({ mode: 'wsl', wslLease: token, pidFile, distro: e.distro, profileId: selectedProfile(), startedAt: Date.now() });
   const deadline = Date.now() + timeout;
   do {
     const result = await status();
-    if (result.modelLoaded || result.code) return { started: !attempt.exited, reused: attempt.exited, status: result };
+    if (result.modelLoaded || result.code || result.modelMismatch) return { started: !attempt.exited, reused: attempt.exited, status: result };
     if (attempt.exited && !result.loading) {
       if (readState().wslLease === token) writeState({ mode: 'wsl' });
       throw new Error(attempt.message + '. Проверьте журнал движка.');
@@ -359,7 +370,7 @@ async function stopWsl() {
 
 async function startNative(profile) {
   const current = await status();
-  if (current.code || current.modelLoaded || (profile.type === 'native-ollama' && current.running)) return { reused: true, status: current };
+  if (current.code || current.modelLoaded || current.modelMismatch || (profile.type === 'native-ollama' && current.running)) return { reused: true, status: current };
   if (ggufChild || await portOpen(profile.host, profile.port)) throw new Error('Порт уже занят или движок запускается');
   const log = path.join(root(), 'data', 'local-server.log');
   fs.mkdirSync(path.dirname(log), { recursive: true });
@@ -371,14 +382,15 @@ async function startNative(profile) {
       stdio: ['ignore', fd, fd], windowsHide: true });
   } finally { fs.closeSync(fd); }
   ggufChild = child;
-  const clear = () => { if (ggufChild === child) ggufChild = null; };
+  nativeProfileId = selectedProfile();
+  const clear = () => { if (ggufChild === child) { ggufChild = null; nativeProfileId = null; } };
   child.once('exit', clear);
   child.once('error', clear);
   await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
   const deadline = Date.now() + profile.readyTimeoutSec * 1000;
   while (ggufChild === child && Date.now() < deadline) {
     const result = await status();
-    if (result.code || result.modelLoaded || (profile.type === 'native-ollama' && result.running)) return { started: true, status: result };
+    if (result.code || result.modelLoaded || result.modelMismatch || (profile.type === 'native-ollama' && result.running)) return { started: true, status: result };
     await sleep(500);
   }
   stopOwnedGguf();
@@ -398,7 +410,10 @@ async function start(opts = {}) {
     const deadline = Date.now() + 45000;
     do {
       const result = await status();
-      if (result.running) return { started: true, status: result };
+      if (result.running) {
+        dockerProfileId = selectedProfile();
+        return { started: true, status: { ...result, owned: !!dockerProfileId, runningProfileId: dockerProfileId } };
+      }
       await sleep(1000);
     } while (Date.now() < deadline);
     throw new Error('Контейнер запущен, но Ollama не ответила');
@@ -419,6 +434,7 @@ async function stop() {
   if (ollama.enabled(eng())) {
     if (!eng().container && !eng().dockerContext) return { stopped: false };
     await ollama.docker(eng(), 'stop');
+    dockerProfileId = null;
     return { stopped: true, status: await status() };
   }
   if (currentMode() === 'local') return stopLocal();

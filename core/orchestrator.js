@@ -305,7 +305,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     return run;
   }
 
-  async function start({ convId, taskId, workspaceId, submissionId, goal, constraints = '', config, providers, signal, root, workspaceKind, thinking }) {
+  async function start({ convId, taskId, workspaceId, submissionId, goal, constraints = '', config, providers, signal, root, workspaceKind, thinking, plannerUnavailable, plannerRequested }) {
     if (active.has(convId)) throw new Error('Проект уже выполняется');
     const previous = get(convId);
     if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
@@ -317,7 +317,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     const run = { id: taskId || randomUUID(), convId, workspaceId, workspaceKind, root, goal,
       constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project,
       thinking: ['on', 'off'].includes(thinking) ? thinking : 'auto',
-      config, providers, startedAt: Date.now(), activeSince: Date.now(), status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
+      config, providers, plannerRequested: plannerRequested || config.planner, ...(plannerUnavailable ? { plannerUnavailable } : {}), startedAt: Date.now(), activeSince: Date.now(), status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
       localTokens: submissionId && previous?.submissionId === submissionId ? previous.localTokens || 0 : 0,
       providerRequests: submissionId && previous?.submissionId === submissionId ? previous.providerRequests || 0 : 0,
       providerTokens: submissionId && previous?.submissionId === submissionId ? previous.providerTokens || 0 : 0,
@@ -358,6 +358,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     if (task.verifiedChecks?.length) run.progressRevision = 'Этап повторяется. Результаты промежуточных проверок будут подтверждены заново.';
     delete task.verifiedChecks;
     task.status = 'running';
+    delete task.cancelInitiator;
     task.attempts++;
     delete task.recoverable;
     delete task.verificationPending;
@@ -399,10 +400,15 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         task.error = task.diagnostic.message;
         run.errors.push({ task: task.id, error: task.error, at: Date.now() });
         if (run.errors.length > 100) run.errors.shift();
-        task.status = !error.blocker && !awaitingApproval(error.code) && !['ACCESS_DENIED', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED'].includes(error.code) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
+        task.status = !error.blocker && !awaitingApproval(error.code) && !['ACCESS_DENIED', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'PROJECT_NO_PROGRESS'].includes(error.code) && !['llm-error', 'same-action-repeated', 'action-cycle', 'generation-loop'].includes(error.stopReason) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
       }
     } finally {
-      if (cancelled()) pause(task, projectSignal?.aborted);
+      if (cancelled()) {
+        task.cancelInitiator = signal.reason?.name === 'TimeoutError' ? 'project-deadline' :
+          signal.reason?.code === 'STAGE_PAUSE' ? 'stage-pause' :
+          signal.reason?.code === 'PROJECT_CONTROL' ? 'project-control' : 'caller';
+        pause(task, projectSignal?.aborted);
+      }
       delete task.activity;
       task.durationMs += Date.now() - task.startedAt;
       save(run);
@@ -420,6 +426,31 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     }
   }
 
+  function dependenciesDone(run, task) {
+    return task.dependencies.every((id) => run.tasks.find((candidate) => candidate.id === id)?.status === 'done');
+  }
+
+  function clearPreflight(task) {
+    task.status = 'pending';
+    task.error = null;
+    delete task.blocker;
+    delete task.preflightBlocked;
+    delete task.diagnostic;
+  }
+
+  async function preflight(run, task, signal, probes) {
+    const problem = await checkBlocked(run, task, signal, probes);
+    if (!problem) {
+      if (task.preflightBlocked) clearPreflight(task);
+      return true;
+    }
+    task.status = 'blocked';
+    task.error = problem.reason;
+    task.blocker = problem;
+    task.preflightBlocked = true;
+    return false;
+  }
+
   async function recheck(convId, signal) {
     if (active.has(convId)) throw new Error('Проверка уже выполняется или проект активен');
     const run = get(convId);
@@ -431,20 +462,13 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       for (const task of run.tasks) {
         signal?.throwIfAborted();
         if (task.status !== 'pending' && !(task.status === 'blocked' && task.blocker)) continue;
-        const problem = await checkBlocked(run, task, signal, probes);
-        if (problem) {
-          task.status = 'blocked';
-          task.error = problem.reason;
-          task.blocker = problem;
-          task.preflightBlocked = true;
-        } else if (task.preflightBlocked) {
-          resolved = true;
-          task.status = 'pending';
-          task.error = null;
-          delete task.blocker;
-          delete task.preflightBlocked;
-          delete task.diagnostic;
+        if (!dependenciesDone(run, task)) {
+          // Older releases persisted speculative denials before a producer could create its outputs.
+          if (task.preflightBlocked) clearPreflight(task);
+          continue;
         }
+        const wasBlocked = task.preflightBlocked;
+        if (await preflight(run, task, signal, probes) && wasBlocked) resolved = true;
       }
       if (prepare && run.config.mode === 'autonomous' && run.integration?.blocker) {
         const problem = await checkBlocked(run, null, signal, probes);
@@ -494,7 +518,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       for (const task of run.tasks.filter((item) => item.status === 'paused' && item.recoverable)) {
         if (signal?.aborted || task.dependencies.some((id) => !run.tasks.some((dep) => dep.id === id && dep.status === 'done'))) continue;
         try {
-          if (!task.verificationPending || !task.baseline || !task.checkpoint?.length) {
+          if (!task.verificationPending || !task.baseline) {
             task.status = canRetry(run, task) ? 'pending' : 'blocked';
             continue;
           }
@@ -502,6 +526,9 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           if (signal?.aborted) break;
           task.result = result;
           delete task.diagnostic;
+          delete task.blocker;
+          delete task.recoverable;
+          delete task.cancelInitiator;
           task.status = 'done';
           task.error = null;
           delete task.activity;
@@ -521,15 +548,21 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       run.activeSince = Date.now();
       run.startedAt ??= run.activeSince;
       save(run);
+      const probes = new Map();
       while (!signal?.aborted) {
         const ready = run.tasks.filter((task) => task.status === 'pending' &&
-          task.dependencies.every((id) => run.tasks.find((candidate) => candidate.id === id)?.status === 'done'))
+          dependenciesDone(run, task))
           .sort((a, b) => b.priority - a.priority);
         for (const task of ready) {
           const runningTasks = [...running.values()];
           const limit = task.model === 'local' ? 1 : run.config.parallel;
           const sameKind = runningTasks.filter((job) => (job.task.model === 'local') === (task.model === 'local')).length;
           if (sameKind >= limit) continue;
+          if (!await preflight(run, task, signal, probes)) {
+            save(run);
+            continue;
+          }
+          if (signal?.aborted) break;
           const controller = new AbortController();
           const job = { task, controller };
           running.set(task.id, job);
@@ -594,6 +627,10 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         { ...task, status: 'pending', attempts: 0, tokens: 0, durationMs: 0 };
     });
     run.decisions = plan.decisions;
+    if (run.diagnostic?.code === 'INVALID_PLAN') {
+      run.errors = run.errors.filter((error) => error !== run.diagnostic.message);
+      delete run.diagnostic;
+    }
     run.progressRevision = 'План изменён. Прогресс пересчитан с учётом этапов и их весов.';
     run.status = 'paused';
     save(run);
@@ -632,7 +669,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     const current = active.get(convId);
     if (current) {
       if (action !== 'pause' || !current.has(taskId)) throw new Error('Проект выполняется');
-      current.get(taskId).controller.abort();
+      current.get(taskId).controller.abort(Object.assign(new Error('Этап приостановлен'), { code: 'STAGE_PAUSE' }));
       return;
     }
     const run = get(convId);
@@ -646,7 +683,8 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       if (action === 'pause') pause(task, false);
       else {
         if (!['paused', 'blocked'].includes(task.status)) throw new Error('Этап не требует повторного запуска');
-        task.status = 'pending';
+        task.status = task.verificationPending && task.baseline ? 'paused' : 'pending';
+        if (task.status === 'paused') task.recoverable = true;
         task.retryFrom = task.attempts;
         if (task.blocker) run.readinessResolved = true;
         delete task.blocker;

@@ -36,7 +36,8 @@ async function main() {
     const route = new URL(req.url, 'http://localhost').pathname;
     if (route === '/health') return send({ status: 'ok' });
     if (route === '/v1/models') return send({ data: [{ id: 'local-test', meta: { n_ctx: 65536 } }] });
-    if (route === '/props') return send({ default_generation_settings: { n_ctx: 4096 } });
+    // Keep the mock slot large enough for the full agent tool schema.
+    if (route === '/props') return send({ default_generation_settings: { n_ctx: 8192 } });
     if (route !== '/v1/chat/completions') return res.writeHead(404).end();
     let raw = '';
     for await (const chunk of req) raw += chunk;
@@ -169,7 +170,7 @@ async function main() {
     await page.locator('#activity-list').getByText('fs.list', { exact: true }).click();
     await page.getByText('Параметры', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Модель', exact: true }).click();
-    await page.getByText('4 096', { exact: true }).waitFor();
+    await page.getByText('8 192', { exact: true }).waitFor();
     await page.locator('#task-metrics dd').filter({ hasText: /^80$/ }).waitFor();
     await page.getByRole('button', { name: 'Инструменты', exact: true }).click();
     const automatic = page.getByRole('button', { name: 'Полностью автоматический режим' });
