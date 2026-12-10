@@ -25,7 +25,10 @@ function change(config, input, { protect = credentials.protect, owned = false } 
     if (!active) legacy = engine;
     else {
       legacy = { ...legacy };
-      if (credentials.legacyAllowed(engine.profile || requireEntry(active)) && engine.apiKey) legacy.apiKey = engine.apiKey;
+      const movesToProtectedKey = next === active && entries[next].keyRef === 'profile';
+      if (!movesToProtectedKey && credentials.legacyAllowed(engine.profile || requireEntry(active)) && engine.apiKey) {
+        legacy.apiKey = engine.apiKey;
+      }
     }
     active = next;
     engine = next ? effective(entries[next], legacy) : legacy;

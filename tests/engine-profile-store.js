@@ -79,3 +79,15 @@ test('moving an active profile to DPAPI leaves the original legacy key and does 
   const restored = change(secured, { action: 'credentials', id: created.id, keyRef: 'legacy' });
   assert.equal(credentials.resolve(restored).apiKey, legacy.apiKey);
 });
+
+test('applying saved DPAPI settings also leaves the original legacy slot intact', () => {
+  const created = change({ engine: legacy }, { action: 'create', profile: first });
+  const selected = change(created, { action: 'select', id: created.id });
+  selected.engine.apiKey = 'rotated-key';
+  const saved = change(selected, { action: 'save', id: created.id,
+    profile: { ...first, keyRef: 'profile' }, apiKey: 'rotated-key' }, { protect: () => 'protected-value' });
+  assert.equal(credentials.resolve(saved).apiKey, 'rotated-key');
+  const applied = change(saved, { action: 'select', id: created.id }, { owned: true });
+  assert.equal(applied.engineProfiles.legacy.apiKey, legacy.apiKey);
+  assert.doesNotMatch(JSON.stringify(applied), /rotated-key/);
+});
