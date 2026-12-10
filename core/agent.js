@@ -52,6 +52,7 @@ const AGENT_SYSTEM_PROMPT = [
   '- Для поиска установленных программ используй system.which, для версии system.version, для диагностики ОС system.environment. Избегай shell и чтения переменных среды. Для тестов и сборки используй только заранее одобренную команду lokalai-project или lokalai-test.',
   '- Для точечного изменения существующего файла прочитай его и вызови fs.edit. Не используй python -c, PowerShell или CMD для изменения файлов.',
   '- Если команда терминала запрещена или требует ручного подтверждения в автономном режиме, выбери доступный файловый инструмент или проверку и продолжи. Не повторяй отказанную команду и не обходи ограничения.',
+  '- Если Gradle сообщает gradle-offline-cache или gradle-dependency-resolution, не меняй исходники и версии библиотек для обхода. Укажи недостающие зависимости и требуемый сетевой доступ.',
   '- Не повторяй действие без изменений: если результат не меняется, смените стратегию.',
   '- Когда задание выполнено, дай краткий финальный ответ БЕЗ вызова инструментов.',
   '- Если задание невозможно, объясни почему и заверши.',
@@ -174,6 +175,25 @@ function createAgent(opts = {}) {
     const { refusalKey } = require('./task-blockers');
     const refusedApprovals = new Set();
     let pendingApproval;
+    const strategies = opts.strategies && require('./agent-strategies').createStrategies(opts.strategies);
+    const recoverStrategy = (origin, schemas) => {
+      if (!strategies.consumeRecovery()) return false;
+      const current = opts.strategies.context?.() || {};
+      const userInstructions = hist.filter(({ role }) => role === 'user').slice(-2).map(({ content }) => {
+        const text = String(content);
+        return text.length > 3600 ? text.slice(0, 1800) + '\n…\n' + text.slice(-1800) : text;
+      });
+      messages = [
+        { role: 'system', content: systemContent },
+        ...userInstructions.map((content) => ({ role: 'user', content })),
+        taskMessage,
+        { role: 'user', content: 'Восстановление после повтора. Не повторяй исчерпанные проверки без новых фактов. Проверь сохранённые данные через data.read, если инструмент доступен. Продолжи по оставшимся требованиям или выдай частичный результат и конкретное препятствие. Состояние: ' +
+          JSON.stringify({ ...current, confirmed: strategies.confirmed(), failed: strategies.facts(), available: schemas.map(({ function: tool }) => tool.name) }) },
+      ];
+      guard.reset();
+      sendStep({ kind: 'strategy-recovery', origin, step: llmCalls });
+      return true;
+    };
     let lastContent = ''; // последний текст модели (передаётся при max-steps)
 
     const finish = (content, reason, error) => {
@@ -184,7 +204,7 @@ function createAgent(opts = {}) {
         reason === 'output-limit' ||
         reason === 'workspace-permission' ||
         reason === 'approval-required' ||
-        reason === 'generation-loop' ||
+        reason === 'generation-loop' || reason === 'semantic-loop' ||
         reason === 'same-action-repeated' ||
         reason === 'action-cycle' ||
         reason === 'max-loops';
@@ -202,6 +222,7 @@ function createAgent(opts = {}) {
         ...(error?.blocker ? { blocker: error.blocker } : {}),
         ...(error?.workspaceCode ? { workspaceCode: error.workspaceCode } : {}),
       };
+      if (error instanceof Error) Object.defineProperty(r, 'cause', { value: error });
       if (resumable) r.history = messages.slice(); // для «Продолжить выполнение»
       sendStep({ kind: 'final', reason, ok: r.ok, steps: steps.length, limit: maxAgentSteps });
       return r;
@@ -218,7 +239,7 @@ function createAgent(opts = {}) {
     }
 
     try {
-    while (true) {
+    agentLoop: while (true) {
       if (signal && signal.aborted) return finish(null, 'aborted');
       if (llmCalls >= maxAgentSteps) return finish(lastContent || null, 'max-steps');
       // Автоматическое сжатие контекста ВНУТРИ цикла (ARCHITECTURE.md §4):
@@ -226,6 +247,11 @@ function createAgent(opts = {}) {
       // старые сообщения суммаризируются основной моделью.
       receiveUpdates();
       const schemas = tools.openai();
+      if (strategies?.needsRecovery() && !pendingApproval) {
+        if (!recoverStrategy('tool-strategy', schemas)) {
+          return finish(lastContent, 'semantic-loop', Object.assign(new Error('Безрезультатная стратегия повторилась после восстановления'), { code: 'SEMANTIC_LOOP' }));
+        }
+      }
       const schemaTokens = generation ? compress.estimateTokens([{ content: JSON.stringify(schemas) }]) : 0;
       const threshold = Math.max(1, (compressionCfg?.budgetTokens || 0) - schemaTokens);
       const estimated = compress.estimateTokens(messages);
@@ -277,7 +303,8 @@ function createAgent(opts = {}) {
               sendStep({ kind: 'retry', step: llmCalls, attempt: retries, channel: 'reasoning', error: 'Достигнут лимит рассуждения' });
               continue;
             }
-            return finish(lastContent, 'llm-error', new Error('Достигнут лимит рассуждения без завершения генерации'));
+            if (strategies && recoverStrategy('model-stream', schemas)) continue agentLoop;
+            return finish(lastContent, 'llm-error', Object.assign(new Error('Достигнут лимит рассуждения без завершения генерации'), { code: 'LLM_REASONING_LIMIT', cancelInitiator: 'reasoning-guard' }));
           }
           if (res.finishReason === 'repetition') {
             loopChannel = res.loopChannel;
@@ -289,6 +316,7 @@ function createAgent(opts = {}) {
               sendStep({ kind: 'retry', step: llmCalls, attempt: retries, channel: loopChannel, error: 'Зацикливание генерации' });
               continue;
             }
+            if (strategies && recoverStrategy('model-stream', schemas)) continue agentLoop;
             return finish(lastContent, 'generation-loop', new Error('Генерация остановлена: модель повторяет текст'));
           }
           if (badToolBatch(res)) {
@@ -313,7 +341,8 @@ function createAgent(opts = {}) {
         } catch (e) {
           const message = String(e.message || e);
           const invalidJson = /failed to parse tool call arguments as json/i.test(message);
-          if (attempt < maxRetries && llmCalls < maxAgentSteps && (invalidJson ? generation?.repairJson : /HTTP (408|429|5\d\d)|timeout|ETIMEDOUT|ECONNRESET|socket hang up|stream (error|closed)/i.test(message))) {
+          const transient = ['LLM_IDLE_TIMEOUT', 'LLM_CONNECT_TIMEOUT', 'LLM_STREAM_CLOSED'].includes(e.code);
+          if (attempt < maxRetries && llmCalls < maxAgentSteps && (invalidJson ? generation?.repairJson : transient || /HTTP (408|429|5\d\d)|timeout|ETIMEDOUT|ECONNRESET|socket hang up|stream (error|closed)/i.test(message))) {
             repair ||= invalidJson;
             retries++;
             sendStep({ kind: 'retry', step: llmCalls, attempt: retries, error: invalidJson ? 'Некорректный JSON вызова' : 'Временная ошибка API' });
@@ -335,6 +364,15 @@ function createAgent(opts = {}) {
       }
       if (res.content) lastContent = res.content;
       const toolCalls = Array.isArray(res.toolCalls) ? res.toolCalls : null;
+      const nextAction = !toolCalls?.length && res.finishReason !== 'length' && !pendingApproval && llmCalls < maxAgentSteps
+        ? opts.onIncomplete?.(res.content || '') : null;
+      if (strategies && !pendingApproval && (!toolCalls?.length && (!opts.onIncomplete || nextAction) || strategies.needsRecovery()) &&
+          (strategies.needsRecovery() || strategies.reasoning(res.reasoning || res.content))) {
+        const origin = strategies.needsRecovery() ? 'tool-strategy' : 'model-reasoning';
+        if (recoverStrategy(origin, schemas)) continue agentLoop;
+        const error = Object.assign(new Error('Стратегия повторяется без новых данных. Проверьте сохранённые результаты и ограничения инструментов.'), { code: 'SEMANTIC_LOOP' });
+        return finish(lastContent, 'semantic-loop', error);
+      }
 
       if (!toolCalls || toolCalls.length === 0) {
         if (generation && res.finishReason === 'length') {
@@ -346,6 +384,11 @@ function createAgent(opts = {}) {
           continue;
         }
         if (pendingApproval) return finish(res.content, 'approval-required', pendingApproval);
+        if (nextAction) {
+          if (res.content) messages.push({ role: 'assistant', content: res.content });
+          messages.push({ role: 'user', content: nextAction });
+          continue;
+        }
         return finish(res.content || '', 'done');
       }
 
@@ -393,21 +436,41 @@ function createAgent(opts = {}) {
         const started = Date.now();
         let call;
         try {
-          call = await tools.call(name, args);
+          const exhausted = strategies?.reject(name, args);
+          call = exhausted ? { ok: false, code: 'EXHAUSTED_STRATEGY', error: 'Действие уже проверено: ' + exhausted.reason + '. Используйте другую стратегию.' } :
+            await tools.call(name, args);
+          strategies?.report(name, args, call);
         } catch (e) {
           call = { ok: false, error: String((e && e.message) || e) };
         }
-        if (name === 'android.readiness' && call.ok && call.result?.ready === false && call.result.blocker) {
+        if (call.ok && call.result?.blocker &&
+            ((name === 'android.readiness' && call.result.ready === false) || name === 'android.local_gradle')) {
           const blocker = call.result.blocker;
-          call = { ok: false, code: blocker.code, error: blocker.reason, blocker };
+          call = { ...call, ok: false, code: blocker.code, error: blocker.reason, blocker };
         }
-        let content = truncateForModel(JSON.stringify(call), maxToolResultChars);
+        if (call.ok && call.result?.jobId && call.result.reason === 'cancelled') {
+          const blocker = { code: 'PROCESS_CANCELLED', reason: 'Команда остановлена пользователем',
+            action: 'Проверьте журнал перед повторным запуском.', autoRecover: false };
+          call = { ...call, ok: false, code: blocker.code, error: blocker.reason, blocker };
+        }
+        let content = JSON.stringify(call);
+        if (content.length > maxToolResultChars) {
+          const result = call.result;
+          const preview = (value) => typeof value === 'string' ? truncateForModel(value, Math.floor(maxToolResultChars / 5)) : undefined;
+          content = JSON.stringify({ ok: call.ok, code: call.code, error: preview(call.error), truncated: true,
+            ...(result?.jobId ? { result: { jobId: result.jobId, exit: result.exit, category: result.category,
+              reason: result.reason, stdout: preview(result.stdout), stderr: preview(result.stderr) } } :
+              { preview: preview(content) }) });
+        }
 
         // loop-guard: проверяем действие СО ВСЕМ РЕЗУЛЬТАТОМ (жесткие лимиты +
         // мягкий сигнал «результат не меняется»).
-        const v = generation?.repeatedActions === false ? { ok: true, reason: 'ok' } : guard.check({ tool: name, args }, call);
+        const v = generation?.repeatedActions === false ? { ok: true, reason: 'ok' } : guard.check({ tool: name, args }, call.result?.jobId
+          ? { exit: call.result.exit, reason: call.result.reason, category: call.result.category,
+            ...(call.result.exit === 0 || !call.result.category ? { stdout: call.result.stdout, stderr: call.result.stderr } : {}) }
+          : call);
         if (v.reason === 'repeated-result') {
-          content += '\n[loop-guard: результат не меняется — смените стратегию или завершите]';
+          content = JSON.stringify({ ...JSON.parse(content), guard: '[loop-guard: результат не меняется. Смените стратегию или завершите.]' });
         }
         const info = {
           kind: 'tool',
@@ -428,7 +491,8 @@ function createAgent(opts = {}) {
         // что в tool_calls ассистента выше).
         const key = refusalKey(name, call);
         const failure = key ? Object.assign(new Error(call.error), { blocker: call.blocker }) : null;
-        const waiting = key && refusedApprovals.has(key) ? failure : null;
+        const waiting = key && (['PROCESS_CANCELLED', 'GRADLE_DEPENDENCIES'].includes(call.code) ||
+          refusedApprovals.has(key)) ? failure : null;
         if (key) refusedApprovals.add(key);
         return {
           v, waiting, approval: failure,
@@ -455,7 +519,10 @@ function createAgent(opts = {}) {
         const denied = verdicts.find((verdict) => verdict.denied);
         if (denied) return finish(lastContent, 'workspace-permission', denied.denied);
         const failed = verdicts.find(({ v }) => !v.ok);
-        if (failed) return finish(lastContent || null, failed.v.reason); // частичный
+        if (failed) {
+          if (!opts.onRepeatedAction?.()) return finish(lastContent || null, failed.v.reason);
+          guard.reset();
+        }
       } else {
         for (let ti = 0; ti < toolCalls.length; ti++) {
           if (signal && signal.aborted) return finish(null, 'aborted');
@@ -471,7 +538,9 @@ function createAgent(opts = {}) {
             if (opts.onCheckpoint && ti !== toolCalls.length - 1) opts.onCheckpoint(messages);
             if (waiting) return finish(lastContent, 'approval-required', waiting);
             if (denied) return finish(lastContent, 'workspace-permission', denied);
-            return finish(lastContent || null, v.reason); // частичный результат
+            if (!opts.onRepeatedAction?.()) return finish(lastContent || null, v.reason);
+            guard.reset();
+            break;
           }
         }
       }

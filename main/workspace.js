@@ -11,8 +11,8 @@ const { createApprovalQueue } = require('./approval');
 
 // read-only инструменты авто-одобряются (mode «allow»), если пользователь не
 // выбрал для них другой режим вручную (data/workspace-tool-policy.json).
-const READ_ONLY = new Set(['android.discover', 'android.project', 'system.which', 'system.environment', 'system.version', 'fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'document.read', 'document.ocr']);
-const DEFAULT_ALLOW = new Set([...READ_ONLY, 'delegate.list', 'delegate.list_tasks', 'delegate.status', 'delegate.result',
+const READ_ONLY = new Set(['android.discover', 'android.project', 'system.which', 'system.environment', 'system.version', 'fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'browser.read', 'browser.scroll', 'browser.tabs.list', 'browser.tabs.info', 'data.read', 'document.read', 'document.ocr']);
+const DEFAULT_ALLOW = new Set([...READ_ONLY, 'data.save', 'browser.persist', 'browser.tabs.create', 'browser.tabs.switch', 'browser.tabs.close', 'delegate.list', 'delegate.list_tasks', 'delegate.status', 'delegate.result',
   'delegate.cancel', 'delegate.ask', 'delegate.review', 'delegate.submit']);
 const AUTOMATION_KEY = '$automatic';
 const PRIVATE = /(?:token|secret|password|passwd|authorization|cookie|credential|api.?key|private.?key)/i;
@@ -261,7 +261,9 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           if (unattended) {
             const saved = await readPolicy();
             selected = individualMode(saved, name);
-            if (!saved[name] && (scope?.id || scopedSandbox) && ['fs.write', 'fs.edit'].includes(name)) selected = 'allow';
+            if (!saved[name] && (scope?.id || scopedSandbox) && ['fs.write', 'fs.edit', 'data.merge', 'data.export'].includes(name)) selected = 'allow';
+            if (!saved[name] && autonomousProject && tool?.projectResearch === true && ['browser.goto', 'browser.persist', 'browser.tabs.create', 'browser.tabs.switch', 'browser.tabs.close'].includes(name)) selected = 'allow';
+            if (!saved[name] && autonomousProject && scope?.permissions().includes('create') && name === 'document.create') selected = 'allow';
           }
           const restricted = (config.isManagedInstall() || hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
           const approvedOnly = restricted && scope?.terminalPolicy?.() === 'approved-only' &&
@@ -344,7 +346,13 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             const call = () => {
               if (signal.aborted) return { ok: false, code: 'ABORTED', error: 'Действие остановлено' };
               observe?.('tool', { id, name, state: 'executing' });
-              return registry.call(name, args, { signal, scope, convId, manualApproved, ...(safe ? { safeOnly: safe.key } : {}) });
+              return registry.call(name, args, { signal, scope, convId, manualApproved, onProcess: (process) => {
+                if (process.status === 'starting' || process.status === 'done' || process.status === 'failed') {
+                  observe?.('process', { id: process.id, state: process.status, name, exit: process.exit, reason: process.reason });
+                }
+                emit('process:changed', { convId, name, ...process,
+                  stdout: redactSecrets(process.stdout), stderr: redactSecrets(process.stderr) });
+              }, ...(safe ? { safeOnly: safe.key } : {}) });
             };
             response = scope ? await scope.run(call, async (request) => {
               if (unattended) return { code: 'APPROVAL_REQUIRED', error: 'Действие требует предварительно согласованных прав проекта' };

@@ -30,7 +30,7 @@ function buildTools(cfg, opts = {}) {
 
   const browser = opts.scope ? { tools: [] } : browserTools.createBrowserTools({
     profileDir, protect, sandboxRoot, allowedReadPaths: (safety.allowedReadPaths || []).map(config.resolvePath),
-    approveUpload: opts.approveUpload, hasProjects: opts.hasProjects, createAdapter: opts.createBrowserAdapter, getSession: opts.getBrowserSession,
+    taskData: opts.taskData, approveUpload: opts.approveUpload, hasProjects: opts.hasProjects, createAdapter: opts.createBrowserAdapter, getSession: opts.getBrowserSession,
   });
 
   const fsList = fsTools.createFsTools({
@@ -45,10 +45,11 @@ function buildTools(cfg, opts = {}) {
   });
   const termList = terminalTools.createTerminalTools({
     check, protect, sandboxRoot, scope: opts.scope,
-    timeoutMs: 60000,
     maxOutputChars: limits.maxToolResultChars || 20000,
     blockedPatterns: safety.blockedCommandPatterns || [],
   });
+
+  if (!opts.scope?.id) termList.pop(); // Log reads require a registered workspace.
 
   const projList = projectTools.createProjectTools({
     check, protect, projectsDir,

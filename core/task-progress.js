@@ -16,7 +16,7 @@ function progressSnapshot(run) {
     }));
     const passed = criteria.filter(({ confirmed }) => confirmed).length;
     return {
-      id: task.id, title: task.title, description: task.goal, weight: task.weight ?? 1,
+      id: task.id, discovery: task.discovery === true, title: task.title, description: task.goal, weight: task.weight ?? 1,
       dependencies: task.dependencies, status: stageState(task),
       percent: task.status === 'done' ? 100 : Math.min(99, Math.floor(100 * passed / (criteria.length || 1))),
       startedAt: task.firstStartedAt ?? task.startedAt, completedAt: task.status === 'done' ? task.completedAt : null,
@@ -25,11 +25,12 @@ function progressSnapshot(run) {
       result: task.status === 'done' ? { files: task.result?.changedFiles?.length ?? task.artifacts.length } : null,
     };
   });
-  const weight = stages.reduce((total, stage) => total + stage.weight, 0);
-  const completedWeight = stages.reduce((total, stage) => total + stage.weight * stage.percent / 100, 0);
+  const execution = stages.filter((stage) => !stage.discovery);
+  const weight = execution.reduce((total, stage) => total + stage.weight, 0);
+  const completedWeight = execution.reduce((total, stage) => total + stage.weight * stage.percent / 100, 0);
   const completed = stages.filter((stage) => stage.status === 'done').length;
   const percent = run.status === 'done' && completed === stages.length && weight ? 100 :
-    weight ? Math.min(99, Math.floor(100 * completedWeight / weight)) : null;
+    weight ? Math.min(stages.some((stage) => stage.status !== 'done') ? 98 : 99, Math.floor(100 * completedWeight / weight)) : null;
   const metrics = run.telemetry || {};
   const ended = !['running', 'planning'].includes(run.status);
   return {
