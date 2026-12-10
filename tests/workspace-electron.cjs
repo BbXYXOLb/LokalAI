@@ -59,6 +59,8 @@ async function main() {
     } else if (last.content === 'Прочитай сохранённый набор локальной задачи') {
       frame({ tool_calls: [{ index: 0, id: 'dataset-read', function: { name: 'data.read',
         arguments: JSON.stringify({ dataset: 'catalogue' }) } }] });
+    } else if (last.tool_call_id === 'dataset-save' || last.tool_call_id === 'dataset-read') {
+      frame({ content: 'Набор проверен.' });
     } else if (search && toolCalls) {
       const cmd = process.platform === 'win32' ? 'findstr /c:needle workspace-fixture.txt' : 'grep -F needle workspace-fixture.txt';
       frame({ tool_calls: [{ index: 0, id: 'terminal-search', function: {
@@ -207,7 +209,7 @@ async function main() {
     await page.getByText('Просматриваю песочницу.').waitFor();
     await page.locator('.msg.assistant').first().locator('summary').click();
     await page.getByText('Сначала проверю список файлов.').waitFor();
-    await page.locator('.msg.assistant').last().locator('summary').click();
+    await page.locator('.msg.assistant').filter({ has: page.getByRole('heading', { name: 'Готово', exact: true }) }).locator('summary').click();
     await page.getByText('Файлы уже получены.').waitFor();
     await page.locator('#activity-list').getByText('fs.list', { exact: true }).waitFor();
     const restoredDataset = await page.evaluate(() => window.api.invoke('chat:send', {
