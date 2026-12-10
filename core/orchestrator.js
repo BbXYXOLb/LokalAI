@@ -9,11 +9,11 @@ const { textError } = require('./input-budget');
 
 const defaults = Object.freeze({
   mode: 'agent', project: '', planner: 'local', maxTasks: 12, context: 12000,
-  tokenBudget: 1000000, output: 2048, steps: 12, noProgress: 3, attempts: 2, parallel: 2, wallMinutes: 480, autoContinue: true, constraints: '', testCommand: '',
+  tokenBudget: 1000000, output: 2048, steps: 12, noProgress: 3, progressRetries: 1, attempts: 2, parallel: 2, wallMinutes: 480, autoContinue: true, constraints: '', testCommand: '',
 });
 const settingsRanges = {
-  tokenBudget: [30000, 10000000], maxTasks: [1, 24], context: [2048, 32000], output: [256, 4096], steps: [1, 50],
-  noProgress: [1, 8], attempts: [1, 4], parallel: [1, 4], wallMinutes: [1, 1440],
+  tokenBudget: [30000, 10000000], maxTasks: [1, 24], context: [2048, 32000], output: [256, 4096], steps: [1, 500],
+  noProgress: [1, 30], progressRetries: [0, 4], attempts: [1, 4], parallel: [1, 4], wallMinutes: [1, 1440],
 };
 
 function settings(input = {}) {
@@ -134,20 +134,34 @@ function validatePlan(input, config, providers = [], root) {
       if (discovery) return { type: 'discovery' };
       if (!local && check?.type === 'advice') return { type: 'advice' };
       if (local && check?.type === 'test' && config.testCommand.trim()) return { type: 'test' };
-      if (!local || !check || !['exists', 'changed', 'contains', 'json', 'javascript'].includes(check.type)) {
+      if (!local || !check || !['exists', 'changed', 'contains', 'json', 'javascript', 'records', 'workbook'].includes(check.type)) {
         const reason = check?.type === 'test' ? 'команда тестирования не задана пользователем' : 'неподдерживаемый тип ' + JSON.stringify(check?.type);
         throw new PlanValidationError(label + '.type', 'Критерий этапа ' + entry.id + ': ' + reason, check?.type);
       }
       const file = byPath.get(key(normalizeField(check.path, root, label + '.path')));
       if (!file) throw new PlanValidationError(label + '.path', 'Критерий вне области этапа ' + entry.id +
         '. Путь ' + JSON.stringify(check.path) + ' отсутствует в files: ' + JSON.stringify(files), check.path);
+      if (check.type === 'workbook' && !/\.xlsx$/i.test(file)) {
+        throw new PlanValidationError(label + '.path', 'Проверка workbook требует файл .xlsx', check.path);
+      }
+      if (check.type === 'records') {
+        const { target, key: recordKey, required = [], quantity = 'minimum', tolerance = 0 } = check;
+        const fieldName = (name) => typeof name === 'string' && /^[\p{L}\p{N}_ -]{1,80}$/u.test(name);
+        if (!/\.json$/i.test(file) || !fieldName(recordKey) || !Array.isArray(required) || required.length > 32 ||
+            !required.every(fieldName) || !Number.isSafeInteger(target) || target < 1 ||
+            !['minimum', 'exact', 'approximate'].includes(quantity) || !Number.isSafeInteger(tolerance) || tolerance < 0 ||
+            (quantity === 'approximate' ? tolerance > Math.floor(target / 10) : tolerance !== 0)) {
+          throw new PlanValidationError(label, 'Некорректная цель records: укажите JSON, key, required, target, quantity и допустимый tolerance', check);
+        }
+        return { type: 'records', path: file, key: recordKey, required, target, quantity, tolerance };
+      }
       return { type: check.type, path: file,
         ...(check.type === 'contains' ? { text: requiredText(check.text, 500, 'фрагмент') } : {}) };
     });
     if (local && !discovery) {
       if (!files.length) throw new PlanValidationError(field + '.files', 'Нужен хотя бы один файл либо этап discovery', entry.files);
       const unchecked = artifacts.find((file) => !checks.some((check) =>
-        check.path === file && ['changed', 'contains', 'json', 'javascript'].includes(check.type)));
+        check.path === file && ['changed', 'contains', 'json', 'javascript', 'records', 'workbook'].includes(check.type)));
       if (unchecked) {
         const index = entry.artifacts.findIndex((value) => key(planPath(value, root)) === key(unchecked));
         throw new PlanValidationError(field + '.artifacts[' + index + ']', 'Для артефакта нужен критерий changed, contains, json или javascript', unchecked);
@@ -239,8 +253,9 @@ function plannerPrompt(project, providerIds, hasTestCommand) {
     'files и artifacts — массивы строк. Каждый путь artifacts и файлового criteria должен совпадать с элементом files того же этапа. Используй относительные пути с /, без .., абсолютных путей, шаблонов и каталогов. criteria — массив объектов type/path, а для contains добавь text.',
     'Для зависимых компонентов укажи contracts: [{kind:"signature"|"data"|"api",path:"файл из files",text:"точный фрагмент исходника"}]. Потребители должны соблюдать эти контракты. Перечисляй в artifacts все файлы, которые план создаёт или меняет.',
     'В files до 12 конкретных файлов, в artifacts до 8. Каждому artifacts нужен критерий changed, contains, json или javascript для того же пути. Пути пишутся строками и совпадают буквально; например app/src/main/AndroidManifest.xml. Запрещены app/src/** и корневые каталоги.',
+    'Для проверяемой количественной цели используй records для массива JSON-объектов: path, key (уникальный ID), required (обязательные поля), target, quantity:minimum/exact/approximate, tolerance. Допуск допустим только для явно приблизительной цели пользователя (до 10%). Записи сохраняются партиями через data.merge. Для итогового XLSX используй workbook.',
     'dependencies — массив существующих id, без ссылки на себя и без циклов. Не используй названия этапов вместо ID.',
-    'Если точные файлы ещё неизвестны, верни только локальный этап обследования: discovery:true, files:[], artifacts:[], criteria:[{"type":"discovery"}]. Исполнитель прочитает проект и предложит конкретные пути. Пользователь утвердит продолжение в редакторе плана.',
+    'Если точные файлы ещё неизвестны, верни только локальный этап обследования: discovery:true, files:[], artifacts:[], criteria:[{"type":"discovery"}]. Исполнитель прочитает проект и предложит конкретные пути. После обследования планировщик составит этапы и проверит область записи.',
     'Опиши проверку наблюдаемым состоянием файла. Не выдумывай файлы, особенно в существующем Android-проекте. Глубина декомпозиции — один уровень.',
     'Доступные внешние модели для текстовых консультаций: ' + (providerIds.join(', ') || 'нет') +
       '. У внешнего этапа files и artifacts пусты, единственный критерий {"type":"advice"}.',
@@ -305,7 +320,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     return run;
   }
 
-  async function start({ convId, taskId, workspaceId, submissionId, goal, constraints = '', config, providers, signal, root, workspaceKind, thinking }) {
+  async function start({ convId, taskId, workspaceId, submissionId, goal, constraints = '', config, providers, signal, root, workspaceKind, thinking, plannerUnavailable, plannerRequested }) {
     if (active.has(convId)) throw new Error('Проект уже выполняется');
     const previous = get(convId);
     if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
@@ -317,7 +332,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     const run = { id: taskId || randomUUID(), convId, workspaceId, workspaceKind, root, goal,
       constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project,
       thinking: ['on', 'off'].includes(thinking) ? thinking : 'auto',
-      config, providers, startedAt: Date.now(), activeSince: Date.now(), status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
+      config, providers, plannerRequested: plannerRequested || config.planner, ...(plannerUnavailable ? { plannerUnavailable } : {}), startedAt: Date.now(), activeSince: Date.now(), status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
       localTokens: submissionId && previous?.submissionId === submissionId ? previous.localTokens || 0 : 0,
       providerRequests: submissionId && previous?.submissionId === submissionId ? previous.providerRequests || 0 : 0,
       providerTokens: submissionId && previous?.submissionId === submissionId ? previous.providerTokens || 0 : 0,
@@ -358,6 +373,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     if (task.verifiedChecks?.length) run.progressRevision = 'Этап повторяется. Результаты промежуточных проверок будут подтверждены заново.';
     delete task.verifiedChecks;
     task.status = 'running';
+    delete task.cancelInitiator;
     task.attempts++;
     delete task.recoverable;
     delete task.verificationPending;
@@ -376,11 +392,13 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       task.tokens += response.tokens || 0;
       task.status = 'verifying';
       task.verificationPending = response.progress === true;
+      if (response.finding) task.pendingFinding = response.finding;
       save(run);
       phase = 'stage-verification';
       const result = await verify(run, task, response, signal, () => save(run));
       if (cancelled()) return;
       task.result = result;
+      delete task.pendingFinding;
       task.error = null;
       delete task.diagnostic;
       delete task.blocker;
@@ -399,10 +417,15 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         task.error = task.diagnostic.message;
         run.errors.push({ task: task.id, error: task.error, at: Date.now() });
         if (run.errors.length > 100) run.errors.shift();
-        task.status = !error.blocker && !awaitingApproval(error.code) && !['ACCESS_DENIED', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED'].includes(error.code) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
+        task.status = !error.blocker && !awaitingApproval(error.code) && !['ACCESS_DENIED', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'PROJECT_NO_PROGRESS'].includes(error.code) && !['llm-error', 'same-action-repeated', 'action-cycle', 'generation-loop'].includes(error.stopReason) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
       }
     } finally {
-      if (cancelled()) pause(task, projectSignal?.aborted);
+      if (cancelled()) {
+        task.cancelInitiator = signal.reason?.name === 'TimeoutError' ? 'project-deadline' :
+          signal.reason?.code === 'STAGE_PAUSE' ? 'stage-pause' :
+          signal.reason?.code === 'PROJECT_CONTROL' ? 'project-control' : 'caller';
+        pause(task, projectSignal?.aborted);
+      }
       delete task.activity;
       task.durationMs += Date.now() - task.startedAt;
       save(run);
@@ -420,6 +443,31 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     }
   }
 
+  function dependenciesDone(run, task) {
+    return task.dependencies.every((id) => run.tasks.find((candidate) => candidate.id === id)?.status === 'done');
+  }
+
+  function clearPreflight(task) {
+    task.status = 'pending';
+    task.error = null;
+    delete task.blocker;
+    delete task.preflightBlocked;
+    delete task.diagnostic;
+  }
+
+  async function preflight(run, task, signal, probes) {
+    const problem = await checkBlocked(run, task, signal, probes);
+    if (!problem) {
+      if (task.preflightBlocked) clearPreflight(task);
+      return true;
+    }
+    task.status = 'blocked';
+    task.error = problem.reason;
+    task.blocker = problem;
+    task.preflightBlocked = true;
+    return false;
+  }
+
   async function recheck(convId, signal) {
     if (active.has(convId)) throw new Error('Проверка уже выполняется или проект активен');
     const run = get(convId);
@@ -431,20 +479,13 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       for (const task of run.tasks) {
         signal?.throwIfAborted();
         if (task.status !== 'pending' && !(task.status === 'blocked' && task.blocker)) continue;
-        const problem = await checkBlocked(run, task, signal, probes);
-        if (problem) {
-          task.status = 'blocked';
-          task.error = problem.reason;
-          task.blocker = problem;
-          task.preflightBlocked = true;
-        } else if (task.preflightBlocked) {
-          resolved = true;
-          task.status = 'pending';
-          task.error = null;
-          delete task.blocker;
-          delete task.preflightBlocked;
-          delete task.diagnostic;
+        if (!dependenciesDone(run, task)) {
+          // Older releases persisted speculative denials before a producer could create its outputs.
+          if (task.preflightBlocked) clearPreflight(task);
+          continue;
         }
+        const wasBlocked = task.preflightBlocked;
+        if (await preflight(run, task, signal, probes) && wasBlocked) resolved = true;
       }
       if (prepare && run.config.mode === 'autonomous' && run.integration?.blocker) {
         const problem = await checkBlocked(run, null, signal, probes);
@@ -494,14 +535,18 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       for (const task of run.tasks.filter((item) => item.status === 'paused' && item.recoverable)) {
         if (signal?.aborted || task.dependencies.some((id) => !run.tasks.some((dep) => dep.id === id && dep.status === 'done'))) continue;
         try {
-          if (!task.verificationPending || !task.baseline || !task.checkpoint?.length) {
+          if (!task.verificationPending || !task.baseline) {
             task.status = canRetry(run, task) ? 'pending' : 'blocked';
             continue;
           }
-          const result = await verify(run, task, { progress: true }, signal, () => save(run));
+          const result = await verify(run, task, { progress: true, finding: task.pendingFinding }, signal, () => save(run));
           if (signal?.aborted) break;
           task.result = result;
+          delete task.pendingFinding;
           delete task.diagnostic;
+          delete task.blocker;
+          delete task.recoverable;
+          delete task.cancelInitiator;
           task.status = 'done';
           task.error = null;
           delete task.activity;
@@ -521,25 +566,59 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       run.activeSince = Date.now();
       run.startedAt ??= run.activeSince;
       save(run);
+      const probes = new Map();
+      let continuationTried = false;
       while (!signal?.aborted) {
         const ready = run.tasks.filter((task) => task.status === 'pending' &&
-          task.dependencies.every((id) => run.tasks.find((candidate) => candidate.id === id)?.status === 'done'))
+          dependenciesDone(run, task))
           .sort((a, b) => b.priority - a.priority);
         for (const task of ready) {
           const runningTasks = [...running.values()];
           const limit = task.model === 'local' ? 1 : run.config.parallel;
           const sameKind = runningTasks.filter((job) => (job.task.model === 'local') === (task.model === 'local')).length;
           if (sameKind >= limit) continue;
+          if (!await preflight(run, task, signal, probes)) {
+            save(run);
+            continue;
+          }
+          if (signal?.aborted) break;
           const controller = new AbortController();
           const job = { task, controller };
           running.set(task.id, job);
           const cancellation = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
           job.promise = work(run, task, cancellation, signal).finally(() => running.delete(task.id));
         }
-        if (!running.size) break;
+        if (!running.size) {
+          const discovery = run.tasks.find((task) => task.discovery && task.status === 'done');
+          if (continuationTried || !discovery || run.tasks.some((task) => !task.discovery && task.model === 'local') || !run.tasks.every(({ status }) => status === 'done')) break;
+          continuationTried = true;
+          try {
+            if (run.tasks.length >= run.config.maxTasks) throw new Error('В бюджете плана нет места для этапа выполнения.');
+            const response = await plan(run, signal, () => save(run), { discovery });
+            signal?.throwIfAborted();
+            const extension = validatePlan(response, { ...run.config, maxTasks: run.config.maxTasks - run.tasks.length }, run.providers, run.root);
+            if (extension.tasks.some((task) => task.discovery || run.tasks.some(({ id }) => id === task.id)) ||
+                !extension.tasks.some(({ model }) => model === 'local')) throw new Error('Продолжение должно содержать новые этапы выполнения с уникальными ID.');
+            run.tasks.push(...extension.tasks.map((task) => ({ ...task, dependencies: [...task.dependencies, discovery.id],
+              status: 'pending', attempts: 0, tokens: 0, durationMs: 0 })));
+            run.decisions = [...run.decisions, ...extension.decisions].slice(-20);
+            run.progressRevision = 'Обследование завершено. Добавлены этапы выполнения.';
+            delete run.integration;
+            save(run);
+            continue;
+          } catch (error) {
+            if (!signal?.aborted) {
+              const diagnostic = failure(error, error.phase || 'local-planner', run);
+              run.integration = { status: 'blocked', code: 'PLAN_CONTINUATION_FAILED', error: diagnostic.message || error.message, diagnostic,
+                blocker: { code: 'PLAN_CONTINUATION_FAILED', reason: 'Не удалось построить продолжение после обследования.',
+                  action: 'Повторите выполнение или уточните план в редакторе.', settings: 'project-plan' } };
+            }
+            break;
+          }
+        }
         await Promise.race([...running.values()].map(({ promise }) => promise));
       }
-      if (!signal?.aborted && integrate && run.tasks.every((task) => task.status === 'done')) {
+      if (!signal?.aborted && run.integration?.code !== 'PLAN_CONTINUATION_FAILED' && integrate && run.tasks.every((task) => task.status === 'done')) {
         try {
           const previousIntegration = run.integration;
           run.integration = { ...previousIntegration, status: 'verifying' };
@@ -594,6 +673,11 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         { ...task, status: 'pending', attempts: 0, tokens: 0, durationMs: 0 };
     });
     run.decisions = plan.decisions;
+    if (['PLAN_CONTINUATION_FAILED', 'PLAN_REVIEW_REQUIRED'].includes(run.integration?.code)) delete run.integration;
+    if (run.diagnostic?.code === 'INVALID_PLAN') {
+      run.errors = run.errors.filter((error) => error !== run.diagnostic.message);
+      delete run.diagnostic;
+    }
     run.progressRevision = 'План изменён. Прогресс пересчитан с учётом этапов и их весов.';
     run.status = 'paused';
     save(run);
@@ -606,6 +690,23 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     if (!run || !['blocked', 'paused'].includes(run.status) ||
         !(run.integration?.status === 'blocked' || run.tasks.some(({ blocker }) => blocker))) return;
     run.config.testCommand = settings({ ...run.config, testCommand: command }).testCommand;
+    save(run);
+  }
+
+  function setProgressLimits(convId, input) {
+    if (active.has(convId)) return;
+    const run = get(convId);
+    if (!run?.tasks.length || !['blocked', 'paused'].includes(run.status)) return;
+    const keys = ['steps', 'noProgress', 'progressRetries'];
+    const limits = settings({ ...run.config, ...Object.fromEntries(keys.filter((key) => Object.hasOwn(input, key))
+      .map((key) => [key, input[key]])) });
+    if (keys.every((key) => run.config[key] === limits[key])) return;
+    if (limits.steps !== run.config.steps) {
+      for (const task of run.tasks) {
+        if (task.status !== 'done' && task.model === 'local') task.steps = limits.steps;
+      }
+    }
+    for (const key of keys) run.config[key] = limits[key];
     save(run);
   }
 
@@ -632,7 +733,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     const current = active.get(convId);
     if (current) {
       if (action !== 'pause' || !current.has(taskId)) throw new Error('Проект выполняется');
-      current.get(taskId).controller.abort();
+      current.get(taskId).controller.abort(Object.assign(new Error('Этап приостановлен'), { code: 'STAGE_PAUSE' }));
       return;
     }
     const run = get(convId);
@@ -646,7 +747,8 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       if (action === 'pause') pause(task, false);
       else {
         if (!['paused', 'blocked'].includes(task.status)) throw new Error('Этап не требует повторного запуска');
-        task.status = 'pending';
+        task.status = task.verificationPending && task.baseline ? 'paused' : 'pending';
+        if (task.status === 'paused') task.recoverable = true;
         task.retryFrom = task.attempts;
         if (task.blocker) run.readinessResolved = true;
         delete task.blocker;
@@ -657,7 +759,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     save(run);
   }
 
-  return { get, start, resume, edit, modify, increaseBudget, setIntegrationCommand, recheck };
+  return { get, start, resume, edit, modify, increaseBudget, setIntegrationCommand, setProgressLimits, recheck };
 }
 
 module.exports = { settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };

@@ -324,5 +324,18 @@ window.WorkspaceChat = (() => {
       },
     };
   }
-  return { element, icon, image, virtualChat };
+  const reportMarkdown = window.markdownit({ html: false, linkify: true });
+  reportMarkdown.validateLink = (value) => !!safeHttp(value);
+  reportMarkdown.renderer.rules.image = (tokens, index) => escape(tokens[index].content);
+  function renderReport(node, content) {
+    node.innerHTML = reportMarkdown.render(content);
+    node.addEventListener('click', (event) => {
+      const link = event.target.closest('a');
+      if (!link) return;
+      event.preventDefault();
+      const url = safeHttp(link.getAttribute('href'));
+      if (url) window.api.invoke('workspace:link', url).catch(() => {});
+    });
+  }
+  return { element, icon, image, virtualChat, renderReport };
 })();

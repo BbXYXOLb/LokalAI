@@ -18,6 +18,9 @@ for (const f of files) {
   if (r.status !== 0) {
     failed++;
     console.error('FAIL: ' + f + ' (exit ' + r.status + ')');
+    if (process.env.GITHUB_ACTIONS === 'true') {
+      console.log('::error title=Regression failed::' + f + ' (exit ' + r.status + ')');
+    }
   } else {
     console.log('PASS: ' + f);
   }

@@ -52,7 +52,7 @@ async function main() {
         criteria: [{ type: 'changed', path: broken ? 'исходники/другой.txt' : 'исходники\\ocr.txt' }] };
       delta = { content: rejectPlan ? '{"token":"DO_NOT_COPY_THIS_SECRET",' : JSON.stringify({ tasks: [user.content.includes('Проект: LectureNotes\n') ? tasks[0] : first, tasks[1]], decisions: ['Один формат файла'] }) };
       if (user.content.includes(androidGoal)) delta = { content: JSON.stringify({ tasks: [
-        { ...tasks[0], title: 'Собери APK Android', goal: 'Запусти Android Gradle', },
+        { ...tasks[0], title: 'Собери APK Android', goal: 'Запусти Android Gradle', criteria: [...tasks[0].criteria, { type: 'test' }] },
         { ...tasks[1], dependencies: [] },
       ] }) };
       finish = 'stop';
@@ -82,7 +82,8 @@ async function main() {
         finish = 'tool_calls';
       } else {
         if (input?.task?.id === 'ocr' && writes.length === 1) totalTokens = 29549;
-        delta = { content: 'Готово' };
+        delta = { content: input?.task?.id === 'export' ?
+          '## Отчёт экспорта\n\n- Итоговая строка\n\n| Колонка |\n| --- |\n| Значение |\n\n<iframe src="https://invalid.example"></iframe>' : 'Готово' };
         finish = 'stop';
       }
     }
@@ -146,6 +147,11 @@ async function main() {
     await page.getByText(/Приостановлен · 1 из 2 этапов/).waitFor();
     await page.getByRole('button', { name: 'Продолжить план' }).click();
     await page.getByText(/Завершён · 2 из 2 этапов/).waitFor();
+    const stageReport = page.locator('.project-stage .markdown').filter({ hasText: 'Отчёт экспорта' });
+    await stageReport.getByRole('heading', { name: 'Отчёт экспорта' }).waitFor();
+    assert.equal(await stageReport.locator('li').textContent(), 'Итоговая строка');
+    assert.equal(await stageReport.locator('td').textContent(), 'Значение');
+    assert.equal(await stageReport.locator('iframe').count(), 0);
     assert.deepEqual(writes, ['ocr', 'export']);
     await page.locator('#task-progress-panel .task-progress-number').filter({ hasText: /^100%$/ }).waitFor();
     assert.equal(await page.locator('#chat-task-progress progress').getAttribute('value'), '100');
@@ -309,7 +315,7 @@ async function main() {
       const permissions = await window.api.invoke('project:permissions', {
         action: 'save', id: project.active, permissions: { read: true, list: true, terminal: true, create: true, edit: true },
       });
-      const preferences = await window.api.invoke('project:settings', { mode: 'autonomous', testCommand: '' });
+      const preferences = await window.api.invoke('project:settings', { mode: 'autonomous', testCommand: 'lokalai-android-local apk' });
       return permissions.ok && preferences.ok;
     }, vpn));
     const offset = sent.length;
@@ -318,7 +324,7 @@ async function main() {
     }), androidGoal);
     const planState = await page.evaluate(() => window.api.invoke('project:plan'));
     assert.equal(planState.run.tasks[0].attempts, 0);
-    assert.equal(planState.run.tasks[0].blocker.code, 'INTEGRATION_TEST_REQUIRED');
+    assert.equal(planState.run.tasks[0].blocker.code, 'ANDROID_LOCAL_WRAPPER');
     assert.equal(planState.run.tasks[1].status, 'done');
     assert.equal(sent.slice(offset).some(({ messages }) => messages.some(({ content }) => content.startsWith('{') &&
       content.includes('"task":{"id":"ocr"'))), false);
