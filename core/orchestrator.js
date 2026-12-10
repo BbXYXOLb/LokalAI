@@ -240,7 +240,7 @@ function plannerPrompt(project, providerIds, hasTestCommand) {
     'Для зависимых компонентов укажи contracts: [{kind:"signature"|"data"|"api",path:"файл из files",text:"точный фрагмент исходника"}]. Потребители должны соблюдать эти контракты. Перечисляй в artifacts все файлы, которые план создаёт или меняет.',
     'В files до 12 конкретных файлов, в artifacts до 8. Каждому artifacts нужен критерий changed, contains, json или javascript для того же пути. Пути пишутся строками и совпадают буквально; например app/src/main/AndroidManifest.xml. Запрещены app/src/** и корневые каталоги.',
     'dependencies — массив существующих id, без ссылки на себя и без циклов. Не используй названия этапов вместо ID.',
-    'Если точные файлы ещё неизвестны, верни только локальный этап обследования: discovery:true, files:[], artifacts:[], criteria:[{"type":"discovery"}]. Исполнитель прочитает проект и предложит конкретные пути. Пользователь утвердит продолжение в редакторе плана.',
+    'Если точные файлы ещё неизвестны, верни только локальный этап обследования: discovery:true, files:[], artifacts:[], criteria:[{"type":"discovery"}]. Исполнитель прочитает проект и предложит конкретные пути. После обследования планировщик составит этапы и проверит область записи.',
     'Опиши проверку наблюдаемым состоянием файла. Не выдумывай файлы, особенно в существующем Android-проекте. Глубина декомпозиции — один уровень.',
     'Доступные внешние модели для текстовых консультаций: ' + (providerIds.join(', ') || 'нет') +
       '. У внешнего этапа files и artifacts пусты, единственный критерий {"type":"advice"}.',
@@ -549,6 +549,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       run.startedAt ??= run.activeSince;
       save(run);
       const probes = new Map();
+      let continuationTried = false;
       while (!signal?.aborted) {
         const ready = run.tasks.filter((task) => task.status === 'pending' &&
           dependenciesDone(run, task))
@@ -569,10 +570,37 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           const cancellation = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
           job.promise = work(run, task, cancellation, signal).finally(() => running.delete(task.id));
         }
-        if (!running.size) break;
+        if (!running.size) {
+          const discovery = run.tasks.find((task) => task.discovery && task.status === 'done');
+          if (continuationTried || !discovery || run.tasks.some((task) => !task.discovery && task.model === 'local') || !run.tasks.every(({ status }) => status === 'done')) break;
+          continuationTried = true;
+          try {
+            if (run.tasks.length >= run.config.maxTasks) throw new Error('В бюджете плана нет места для этапа выполнения.');
+            const response = await plan(run, signal, () => save(run), { discovery });
+            signal?.throwIfAborted();
+            const extension = validatePlan(response, { ...run.config, maxTasks: run.config.maxTasks - run.tasks.length }, run.providers, run.root);
+            if (extension.tasks.some((task) => task.discovery || run.tasks.some(({ id }) => id === task.id)) ||
+                !extension.tasks.some(({ model }) => model === 'local')) throw new Error('Продолжение должно содержать новые этапы выполнения с уникальными ID.');
+            run.tasks.push(...extension.tasks.map((task) => ({ ...task, dependencies: [...task.dependencies, discovery.id],
+              status: 'pending', attempts: 0, tokens: 0, durationMs: 0 })));
+            run.decisions = [...run.decisions, ...extension.decisions].slice(-20);
+            run.progressRevision = 'Обследование завершено. Добавлены этапы выполнения.';
+            delete run.integration;
+            save(run);
+            continue;
+          } catch (error) {
+            if (!signal?.aborted) {
+              const diagnostic = failure(error, error.phase || 'local-planner', run);
+              run.integration = { status: 'blocked', code: 'PLAN_CONTINUATION_FAILED', error: diagnostic.message || error.message, diagnostic,
+                blocker: { code: 'PLAN_CONTINUATION_FAILED', reason: 'Не удалось построить продолжение после обследования.',
+                  action: 'Повторите выполнение или уточните план в редакторе.', settings: 'project-plan' } };
+            }
+            break;
+          }
+        }
         await Promise.race([...running.values()].map(({ promise }) => promise));
       }
-      if (!signal?.aborted && integrate && run.tasks.every((task) => task.status === 'done')) {
+      if (!signal?.aborted && run.integration?.code !== 'PLAN_CONTINUATION_FAILED' && integrate && run.tasks.every((task) => task.status === 'done')) {
         try {
           const previousIntegration = run.integration;
           run.integration = { ...previousIntegration, status: 'verifying' };
@@ -627,6 +655,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         { ...task, status: 'pending', attempts: 0, tokens: 0, durationMs: 0 };
     });
     run.decisions = plan.decisions;
+    if (['PLAN_CONTINUATION_FAILED', 'PLAN_REVIEW_REQUIRED'].includes(run.integration?.code)) delete run.integration;
     if (run.diagnostic?.code === 'INVALID_PLAN') {
       run.errors = run.errors.filter((error) => error !== run.diagnostic.message);
       delete run.diagnostic;

@@ -262,6 +262,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             const saved = await readPolicy();
             selected = individualMode(saved, name);
             if (!saved[name] && (scope?.id || scopedSandbox) && ['fs.write', 'fs.edit'].includes(name)) selected = 'allow';
+            if (!saved[name] && autonomousProject && scope?.permissions().includes('create') && name === 'document.create') selected = 'allow';
           }
           const restricted = (config.isManagedInstall() || hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
           const approvedOnly = restricted && scope?.terminalPolicy?.() === 'approved-only' &&

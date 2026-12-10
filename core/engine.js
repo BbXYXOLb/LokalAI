@@ -102,14 +102,17 @@ async function ownedWsl(state, distro) {
 }
 
 function launchWsl(e, token, pidFile) {
-  const command = profiles.wslLaunch(e.profile, e, token, pidFile);
+  const args = e.profile ? profiles.wslLaunchArgs(e.profile, e, token, pidFile) :
+    wslArgs(e.distro, profiles.wslLaunch(null, e, token, pidFile));
   const log = wslLog();
   fs.mkdirSync(path.dirname(log), { recursive: true });
   const fd = fs.openSync(log, 'a');
   let child;
   try {
     fs.writeSync(fd, '\n[' + new Date().toISOString() + '] Запуск WSL ' + e.distro + '\n');
-    child = spawn('wsl', wslArgs(e.distro, command), { windowsHide: true, stdio: ['ignore', fd, fd] });
+    if (e.profile) fs.writeSync(fd, 'Рабочая директория WSL: ' + (e.profile.cwd || '~') +
+      '; исполняемый файл: ' + e.profile.executable + '; argv: ' + e.profile.args.length + '; env: ' + Object.keys(e.profile.env).join(', ') + '\n');
+    child = spawn('wsl.exe', args, { windowsHide: true, stdio: ['ignore', fd, fd] });
   } finally { fs.closeSync(fd); }
   const attempt = { token, exited: false };
   wslChild = attempt;
