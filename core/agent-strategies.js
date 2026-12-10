@@ -41,6 +41,7 @@ function classify(name, call) {
 function createStrategies({ state = {}, save = () => {} } = {}) {
   const entries = Array.isArray(state.entries) ? state.entries.slice(-60) : [];
   const evidence = new Set(state.evidence || []);
+  const completed = Array.isArray(state.completed) ? state.completed.slice(-20) : [];
   let revision = state.revision || 0;
   let browserRevision = state.browserRevision || 0;
   const isBrowserFailure = (reason) => ['browser-data-unavailable', 'tab-unavailable'].includes(reason);
@@ -48,7 +49,7 @@ function createStrategies({ state = {}, save = () => {} } = {}) {
   let thoughts = [];
   let recoveredAt = -1;
   let rejected = false;
-  function persist() { save({ entries: entries.slice(), evidence: [...evidence].slice(-256), revision, browserRevision }); }
+  function persist() { save({ entries: entries.slice(), completed: completed.slice(), evidence: [...evidence].slice(-256), revision, browserRevision }); }
   function report(name, args, call) {
     const reason = classify(name, call);
     if (reason) {
@@ -67,6 +68,10 @@ function createStrategies({ state = {}, save = () => {} } = {}) {
       const hash = digest(name + '\0' + normalizeArgs(stable));
       if (!evidence.has(hash)) {
         evidence.add(hash);
+        completed.push({ tool: name, attempt: actionHash(name, args), outcome: 'confirmed',
+          ...(Number.isSafeInteger(result?.total) ? { total: result.total } : {}),
+          ...(Number.isSafeInteger(result?.count) ? { count: result.count } : {}) });
+        if (completed.length > 20) completed.shift();
         revision++;
         if (/^browser\.(?:goto|eval|click|type|tabs\.(?:create|switch|close))$/.test(name)) browserRevision++;
         thoughts = [];
@@ -98,6 +103,7 @@ function createStrategies({ state = {}, save = () => {} } = {}) {
       thoughts = [];
       return true;
     },
+    confirmed() { return completed.slice(-8).map(({ tool, outcome, total, count }) => ({ tool, outcome, total, count })); },
     facts() { return entries.filter(stillApplies).map(({ tool, reason }) => ({ tool, reason })).slice(-8); },
   };
 }

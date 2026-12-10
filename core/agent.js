@@ -188,7 +188,7 @@ function createAgent(opts = {}) {
         ...userInstructions.map((content) => ({ role: 'user', content })),
         taskMessage,
         { role: 'user', content: 'Восстановление после повтора. Не повторяй исчерпанные проверки без новых фактов. Проверь сохранённые данные через data.read, если инструмент доступен. Продолжи по оставшимся требованиям или выдай частичный результат и конкретное препятствие. Состояние: ' +
-          JSON.stringify({ ...current, failed: strategies.facts(), available: schemas.map(({ function: tool }) => tool.name) }) },
+          JSON.stringify({ ...current, confirmed: strategies.confirmed(), failed: strategies.facts(), available: schemas.map(({ function: tool }) => tool.name) }) },
       ];
       guard.reset();
       sendStep({ kind: 'strategy-recovery', origin, step: llmCalls });

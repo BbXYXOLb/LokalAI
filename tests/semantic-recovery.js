@@ -42,6 +42,8 @@ test('потеря браузерного контекста не приводи
   assert.equal(evalCalls, 1);
   assert.equal(events.find(({ kind }) => kind === 'strategy-recovery').origin, 'tool-strategy');
   assert.equal(checkpoint.entries[0].reason, 'browser-data-unavailable');
+  assert.deepEqual(checkpoint.completed.map(({ tool, outcome, total }) => ({ tool, outcome, total })),
+    [{ tool: 'data.read', outcome: 'confirmed', total: 87 }]);
   assert.doesNotMatch(JSON.stringify(checkpoint), /__yaResults/);
 });
 
