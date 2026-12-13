@@ -1810,9 +1810,7 @@ function registerIpc() {
         return await telegramGate.gate(() => chatSendHandler({ ...payload, projectQuestion: true },
           controller, convId, remoteSafe, routed), { signal: controller.signal });
       }
-      if ((localText || routed?.id === 'local') && savedRun?.tasks.length && !['done', 'cancelled'].includes(savedRun.status)) {
-        return { ok: false, projectPlan: true, error: 'В этом чате уже есть план. Продолжите его или откройте новый чат.', convId };
-      }
+      if (localText || routed?.id === 'local') checkProjectSubmission(savedRun);
       if (localText && !payload.attachments?.length && chatIntent(last.content) === 'resume' && loadAgentResume(convId, remoteSafe)) {
         return await telegramGate.gate(() => continueAgent(convId, controller, last.content, payload.requestId),
           { signal: controller.signal });
@@ -2384,14 +2382,17 @@ async function restoreBackgroundProject() {
   }
 }
 
-async function projectFromChat(convId, last, controller, preferences, payload, taskId) {
-  if (!store || !convId || !projectOrchestration) throw Object.assign(new Error('SQLite unavailable'), { phase: 'database' });
-  const previous = projectOrchestration.get(convId);
+function checkProjectSubmission(previous) {
   if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
     throw Object.assign(new Error('Предыдущий план уже сохранён'), {
       code: 'PROJECT_PLAN_EXISTS', operation: 'project.submit',
     });
   }
+}
+
+async function projectFromChat(convId, last, controller, preferences, payload, taskId) {
+  if (!store || !convId || !projectOrchestration) throw Object.assign(new Error('SQLite unavailable'), { phase: 'database' });
+  checkProjectSubmission(projectOrchestration.get(convId));
   try { saveSubmission(convId, last.content, payload.requestId, attachmentPreviews(payload.attachments)); }
   catch (error) { throw Object.assign(error, { phase: 'database' }); }
   let workspaceId = projectPermissions.chat(convId).active;
