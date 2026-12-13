@@ -154,7 +154,11 @@ async function main() {
             const state = await page.evaluate(() => window.api.invoke('app:ready'));
             assert.ok(state.diagnostics.some(({ code }) => code === 'WORKSPACE_MISSING'), tag);
           } else if (mode !== 'agent') {
-            assert.match(await fs.readFile(path.join(location === 'sandbox' ? sandbox : external, 'report.txt'), 'utf8'), /^Отчёт /);
+            const { run } = await page.evaluate(() => window.api.invoke('project:plan'));
+            assert.ok(run.workspaceId);
+            if (location === 'sandbox') assert.equal(path.dirname(run.root), sandbox);
+            else assert.equal(run.root, external);
+            assert.match(await fs.readFile(path.join(run.root, 'report.txt'), 'utf8'), /^Отчёт /);
             await chat();
           }
         }

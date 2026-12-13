@@ -5,7 +5,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 
-const flags = { 'g++': ['--version'], gcc: ['--version'], clang: ['--version'], 'clang++': ['--version'],
+const { jdks } = require('./jdk');
+const flags = { java: ['-version'], javac: ['-version'], 'g++': ['--version'], gcc: ['--version'], clang: ['--version'], 'clang++': ['--version'],
   cl: ['/?'], node: ['--version'], python: ['--version'], python3: ['--version'], git: ['--version'],
   cmake: ['--version'], ninja: ['--version'], make: ['--version'], rustc: ['--version'], go: ['version'],
   npm: ['--version'], dotnet: ['--version'] };
@@ -38,10 +39,13 @@ function which(input) {
     } catch { /* Missing or inaccessible. */ }
     if (matches.length >= 10) return matches;
   }
+  const name = programName(input);
+  if (['java', 'javac'].includes(name)) return [...new Set([...jdks().map(jdk => jdk[name]), ...matches])].slice(0, 10);
   return matches;
 }
 
 function trustedExecutable(name) {
+  if (['java', 'javac'].includes(name)) return jdks().find(j => j.trusted)?.[name] || null;
   if (!Object.hasOwn(flags, name)) return null;
   const windows = process.platform === 'win32';
   const base = process.env.ProgramW6432 || process.env.ProgramFiles || 'C:/Program Files';
@@ -91,7 +95,11 @@ function runVersion(input, signal) {
 }
 
 function environment() {
+  const { sdk, studio, adb, gradle } = require('./android').discover();
   return {
+    jdks: jdks().slice(0, 5), androidSdk: sdk, studio, adb,
+    gradle: gradle || !!(process.env.GRADLE_HOME && path.isAbsolute(process.env.GRADLE_HOME) &&
+      fs.existsSync(path.join(process.env.GRADLE_HOME, 'bin', process.platform === 'win32' ? 'gradle.bat' : 'gradle'))),
     platform: process.platform, architecture: process.arch, osRelease: os.release(),
     runtime: process.versions.node, pathDirectories: pathDirs().length,
     wsl: process.platform === 'linux' && /microsoft/i.test(os.release()),
@@ -106,7 +114,7 @@ function createSystemTools() {
       inputSchema, parallel: true, run: ({ program }) => ({ program, locations: which(program) }) },
     { name: 'system.version', description: 'Проверить версию инструмента из доверенного системного каталога. Параметры фиксированы.',
       inputSchema, parallel: true, run: ({ program }, { signal } = {}) => runVersion(program, signal) },
-    { name: 'system.environment', description: 'Диагностика ОС, архитектуры, Node.js и наличия компиляторов без значений переменных среды.',
+    { name: 'system.environment', description: 'Диагностика ОС, архитектуры, Node.js и установленных JDK, Android SDK, Gradle и компиляторов. Для поиска Java используй этот инструмент вместо fs.list в Program Files.',
       inputSchema: { type: 'object', properties: {} }, parallel: true, run: environment },
   ];
 }
