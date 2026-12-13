@@ -24,8 +24,7 @@ function launch(scope, task) {
   if (scope.androidPolicy?.().localGradle === false && require('./android').detect(scope).android) {
     throw blocked(blocker('approval', 'Локальная сборка Android запрещена политикой проекта', { permission: 'localGradle' }));
   }
-  const home = process.env.JAVA_HOME;
-  const java = home && path.join(home, 'bin', process.platform === 'win32' ? 'java.exe' : 'java');
+  const java = require('./jdk').jdks()[0]?.java;
   if (!java || !path.isAbsolute(java) || !fs.existsSync(java)) throw blocked(blocker('test', 'Укажите JAVA_HOME установленного JDK'));
   let entry;
   if (task !== 'wrapper' && hasWrapper(scope)) {

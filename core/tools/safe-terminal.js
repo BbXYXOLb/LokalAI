@@ -129,7 +129,7 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
     let diagnostic = false;
     let probe;
     const verb = name.toLowerCase().replace(/\.exe$/, '');
-    const versionProbe = (args.length === 1 && (args[0] === '--version' ||
+    const versionProbe = (args.length === 1 && (args[0] === '--version' || (['java','javac'].includes(verb) && args[0] === '-version') ||
       (verb === 'go' && args[0] === 'version') || (verb === 'cl' && args[0] === '/?'))) && trustedExecutable(verb);
     if (['where', 'which'].includes(verb) && args.length === 1) {
       programName(args[0]);

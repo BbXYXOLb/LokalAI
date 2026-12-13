@@ -290,7 +290,9 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             }
             selected = tool.manualOnly ? 'confirm' : 'allow';
           }
-          if (!signal.aborted && unattended && selected === 'confirm') {
+          // Only a parsed, revalidated operation may ask in an interactive project.
+          const askSafe = autonomousProject && tool?.restrictedToSafe && safe && !approvedOnly && scope?.terminalPolicy?.() === 'confirm';
+          if (!signal.aborted && unattended && selected === 'confirm' && !askSafe) {
             const alternatives = restricted ? ['system.which', 'system.version', 'system.environment', 'fs.edit', 'lokalai-project'] : [];
             const details = blocker('approval', 'Действие требует предварительно согласованных прав проекта',
               { tool: name, permission: restricted ? 'terminal' : name, alternatives });
@@ -381,6 +383,14 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             if (image) previews++;
           }
           event('tool', { id, state, name, provider: provider || response.result?.provider, step: calls, limit, ms, result: redactSecrets(inspect(response.ok ? response.result : response.error).text), image });
+          if (response.code === 'ACCESS_DENIED' && !response.workspaceCode && scope?.id &&
+              ['fs.list','fs.read','fs.search'].includes(name) && scope.diagnosticsAllowed?.() !== false &&
+              registry.get('system.environment') && await mode('system.environment') !== 'deny') {
+            const error = 'Путь вне разрешённой области. Для диагностики JDK и SDK вызови system.environment. Не повторяй запрос этого пути.';
+            const alternatives = ['system.environment'];
+            return { ok: false, code: 'PROJECT_SCOPE', error, alternatives,
+              blocker: { ...blocker('approval', error, { tool: name, permission: response.operation, alternatives }), code: 'PROJECT_SCOPE' } };
+          }
           return response;
         },
       };

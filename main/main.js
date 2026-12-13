@@ -466,7 +466,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       tools: activity.tools(registry, controller.signal, scope, projectPermissions.hasProjects()),
       system: scope ? agentMod.AGENT_SYSTEM_PROMPT + '\nРабочая директория: ' + JSON.stringify(scope.root) +
         '\nРазрешения проекта: ' + (scope.permissions?.().join(', ') || 'локальные файловые инструменты с подтверждением записи') +
-        '. Используй относительные пути. При ACCESS_DENIED сообщи о блокировке, без повторных попыток или обхода.' : undefined,
+        '. Используй относительные пути. При отказе используй указанную разрешённую альтернативу либо сообщи о блокировке. Не повторяй отказанный запрос. Ищи JDK и SDK через system.environment.' : undefined,
       takeUpdates: delegated.takeUpdates,
       ackUpdates: delegated.ackUpdates,
       onUpdateIteration: () => {
@@ -2370,7 +2370,7 @@ function initDb() {
     const file = config.resolvePath(cfg.paths && cfg.paths.sqlite);
     store = db.createStore(file);
     projectOrchestration = createProjectOrchestration({
-      store, workspacePermissions: projectPermissions, toolMode: workspace.mode, providers: () => modelSettings, context: () => currentSlotContext, reasoningSupport: () => nativeReasoningBudget,
+      store, confirmProject: workspace.confirm, workspacePermissions: projectPermissions, toolMode: workspace.mode, providers: () => modelSettings, context: () => currentSlotContext, reasoningSupport: () => nativeReasoningBudget,
       changed: (convId) => publish('project:changed', { convId }),
       failure: (error, phase, run) => diagnose(error, phase, { convId: run.convId, taskId: run.id }),
       redact: (value) => delegation?.redact(value) ?? value,

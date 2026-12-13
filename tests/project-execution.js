@@ -93,9 +93,12 @@ test('реальные Git, Maven Central, Gradle и javac с исправлен
   const workspaceId = newProject(permissions, convId, sandbox);
   const scope = permissions.scope(workspaceId);
   const { root } = scope;
-  permissions.set(workspaceId, { read: true, list: true, create: true, edit: true, terminal: true, git: true });
+  const java = require('../core/tools/jdk').jdks()[0]?.java;
+  assert.ok(java, 'Не обнаружен JDK');
+  assert.equal(fs.readdirSync(root).length, 0);
+  assert.ok(!scope.permissions().includes('terminal'));
   assert.equal(safeCommand('git init --template=/tmp', root, scope), null);
-  scope.rememberCommand(safeCommand('git init', root, scope).key, 'always');
+  const permissionsRequested = [];
   const source = 'src/main/java/Main.java';
   const jar = 'build/libs/sample.jar';
   const files = {
@@ -104,20 +107,29 @@ test('реальные Git, Maven Central, Gradle и javac с исправлен
     [source]: 'import org.apache.commons.io.FileUtils; public class Main { static FileUtils lib; public static void main(String[] args) { System.out.println(BROKEN); } }',
   };
   const first = stage('foundation', Object.keys(files));
-  first.criteria.push({ type: 'build' }, { type: 'compile' });
+  first.criteria.push({ type: 'wrapper' }, { type: 'build' }, { type: 'compile' });
   const second = stage('report', ['report.txt'], { dependencies: [first.id] });
   const owner = { isDestroyed: () => false, isVisible: () => true };
   const confirmations = [];
   const workspace = createWorkspace({ emit() {}, getWindow: () => owner, policyPath: path.join(parent, 'policy.json'),
     dialog: { async showMessageBox(_, options) {
+      if (options.title === 'План проекта ожидает разрешения') {
+        assert.ok(options.message.includes(root));
+        permissionsRequested.push(options.message.split(' · ')[0]);
+        return { response: 1 };
+      }
+      if (options.message === 'terminal.run') {
+        assert.ok(options.detail.includes('git init') && options.detail.includes(root));
+        return { response: 2 };
+      }
       assert.equal(options.message, 'build.gradle');
-      assert.ok(options.detail.includes(root) && options.detail.includes('lokalai-gradle build'));
+      assert.ok(options.detail.includes(root) && /lokalai-gradle (build|wrapper)/.test(options.detail));
       confirmations.push(options.message);
       return { response: 1 };
     } } });
-  const script = [['terminal.run', { cmd: 'git init' }], ...Object.entries(files).map(([path, content]) => ['fs.write', { path, content }])];
+  const script = [['system.environment', {}], ['terminal.run', { cmd: 'git init' }], ...Object.entries(files).map(([path, content]) => ['fs.write', { path, content }])];
   let corrected = false;
-  const service = createProjectOrchestration({ store, workspacePermissions: permissions, toolMode: workspace.mode,
+  const service = createProjectOrchestration({ store, workspacePermissions: permissions, toolMode: workspace.mode, confirmProject: workspace.confirm,
     tools: (id, registry, signal, scope, unattended) => workspace.turn(id).tools(registry, signal, scope, true, true, unattended),
     context: () => 131072, providers: () => ({}), model: { async local(messages, opts) {
       if (!opts.tools) return { content: JSON.stringify({ tasks: [first, second] }) };
@@ -125,6 +137,7 @@ test('реальные Git, Maven Central, Gradle и javac с исправлен
       const input = JSON.parse(messages.find(m => m.role === 'user').content);
       const results = messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
       for (const result of results) assert.equal(result.ok, true, JSON.stringify(result));
+      if (results.length && results[0].result.jdks) assert.ok(results[0].result.jdks.some(j => fs.existsSync(j.javac)));
       let action;
       if (input.task.id === 'report') {
         assert.ok(fs.statSync(path.join(root, jar)).size > 0);
@@ -144,10 +157,12 @@ test('реальные Git, Maven Central, Gradle и javac с исправлен
   assert.equal(run.status, 'done', JSON.stringify([run.integration, run.tasks.map(t => [t.error, t.verificationError, t.blocker])]));
   assert.equal(corrected, true);
   assert.equal(run.tasks[0].attempts, 2);
-  assert.equal(confirmations.length, 3);
+  assert.deepEqual(permissionsRequested, ['Терминал','Git']);
+  assert.equal(confirmations.length, 4);
+  assert.ok(require('../core/tools/gradle').hasWrapper(scope));
   assert.ok(fs.existsSync(path.join(root, '.git', 'HEAD')));
   assert.equal(fs.readFileSync(path.join(root, 'report.txt'), 'utf8'), 'verified');
-  assert.equal(execFileSync(path.join(process.env.JAVA_HOME, 'bin', 'java'), ['-cp', path.join(root, jar), 'Main'], { encoding: 'utf8' }).trim(), '42');
+  assert.equal(execFileSync(java, ['-cp', path.join(root, jar), 'Main'], { encoding: 'utf8' }).trim(), '42');
 });
 
 test('Gradle без компиляции и тестов не подтверждает их выполнение', () => {
@@ -188,4 +203,60 @@ test('этап читает большой Unicode-файл страницами
   assert.equal(run.status, 'done', JSON.stringify(run.tasks[0]?.diagnostic));
   assert.ok(pages.length > 1);
   assert.equal(pages.join('') === text, true);
+});
+
+test('отказ терминала и недоступный каталог JDK позволяют перейти к system.environment без повторного запуска этапа', async t => {
+  const { parent, sandbox, permissions, store, convId } = fixture(t);
+  const workspaceId = newProject(permissions, convId, sandbox);
+  const scope = permissions.scope(workspaceId);
+  const root = scope.root;
+  const task = stage('inspect', ['tools.txt']);
+  const owner = { isDestroyed: () => false, isVisible: () => true };
+  const prompts = [];
+  const workspace = createWorkspace({ emit() {}, getWindow: () => owner, policyPath: path.join(parent, 'policy.json'),
+    dialog: { async showMessageBox(_, options) { prompts.push(options.message); return { response: 0 }; } } });
+  const calls = [
+    ['terminal.run', { cmd: 'where java' }],
+    ['fs.list', { path: 'C:\\Program Files\\Eclipse Adoptium' }],
+    ['system.environment', {}],
+    ['fs.write', { path: 'tools.txt', content: 'Checked via system.environment' }],
+  ];
+  const responses = [];
+  const service = createProjectOrchestration({ store, workspacePermissions: permissions, toolMode: workspace.mode,
+    confirmProject: workspace.confirm, context: () => 32768, providers: () => ({}),
+    tools: (id, registry, signal, scope, unattended) => workspace.turn(id).tools(registry, signal, scope, true, true, unattended),
+    model: { local(messages, opts) {
+      if (!opts.tools) return { content: JSON.stringify({ tasks: [task] }) };
+      if (messages.at(-1).role === 'tool') responses.push(JSON.parse(messages.at(-1).content));
+      const next = calls.shift();
+      return next ? { toolCalls: [{ id: 'tool-' + calls.length, name: next[0], arguments: next[1] }] } : { content: 'Готово' };
+    } } });
+  await service.start({ convId, workspaceId, root, goal: 'Подготовь отчёт', config: settings({ mode: 'autonomous' }), providers: [] });
+  const run = await service.resume(convId);
+  assert.equal(run.status, 'done', JSON.stringify([run.tasks[0].error, responses.map(r => r.code)]));
+  assert.equal(run.tasks[0].attempts, 1);
+  assert.equal(prompts.length, 1);
+  assert.equal(responses[0].code, 'APPROVAL_DENIED');
+  assert.equal(responses[1].code, 'PROJECT_SCOPE');
+  assert.ok(responses[1].alternatives.includes('system.environment'));
+  assert.ok(Array.isArray(responses[2].result.jdks));
+  assert.throws(() => scope.check('.', 'terminal'));
+  assert.throws(() => scope.check(parent, 'list'));
+});
+
+test('смена привязки и строгая политика не позволяют выдать право терминала', async t => {
+  const { requestAccess } = require('../main/project-permissions');
+  const { sandbox, permissions, convId } = fixture(t);
+  const workspaceId = newProject(permissions, convId, sandbox);
+  const scope = permissions.scope(workspaceId);
+  const run = { workspaceId, root: scope.root, convId };
+  permissions.setTerminalPolicy(workspaceId, 'approved-only');
+  const denied = await requestAccess(permissions, run, '.', 'terminal', 'where java', null, () => assert.fail('Unexpected prompt'));
+  assert.equal(denied.code, 'APPROVAL_REQUIRED');
+  permissions.setTerminalPolicy(workspaceId, 'confirm');
+  await assert.rejects(requestAccess(permissions, run, '.', 'terminal', 'where java', null, async () => {
+    permissions.bind(convId, null);
+    return { response: 2 };
+  }), /Привязка/);
+  assert.throws(() => scope.check('.', 'terminal'));
 });
