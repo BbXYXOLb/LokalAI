@@ -1281,6 +1281,7 @@ test('автономный этап создаёт проект и собира�
       if (action) return { toolCalls: [{ id: 'tool-' + actions.length, name: action[0], arguments: action[1] }] };
       const result = JSON.parse(messages.at(-1).content);
       assert.equal(result.result?.exit, 0, JSON.stringify(result));
+      assert.equal(result.result.phase, 'run');
       assert.match(result.result.stdout, /bundle verified/);
       builds++;
       return { content: 'Сборка проверена' };
@@ -1292,4 +1293,23 @@ test('автономный этап создаёт проект и собира�
   assert.equal(builds, 1);
   assert.equal(run.integration.commandChecked, true);
   assert.equal(fs.existsSync(path.join(root, 'bundle.cjs')), false);
+});
+
+test('сбой создания контейнера отличим от ошибки проекта и зацикливания', async () => {
+  const { runIsolatedTest } = require('../core/tools/isolated-test');
+  // Node rejects Docker CLI flags without running any user script.
+  const result = await runIsolatedTest(process.execPath, 'fixture', Buffer.from(''));
+  assert.notEqual(result.exit, 0);
+  assert.equal(result.phase, 'create');
+  const task = {};
+  const guard = require('../core/project-progress-guard').createProgressGuard(task, { limit: 1, recoveries: 0, save() {} });
+  guard.next();
+  guard.response('tool-calls');
+  guard.tool('terminal.run', 'docker-create');
+  assert.throws(() => guard.next(), error => {
+    assert.equal(error.code, 'PROJECT_NO_PROGRESS');
+    assert.match(report(error, 'execution').message, /Docker не создал контейнер/);
+    return true;
+  });
+  assert.equal(task.progressStop.cause, 'docker-create');
 });

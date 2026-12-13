@@ -16,7 +16,9 @@ function createProgressGuard(task, { limit, recoveries, save }) {
     const interrupted = ['model-error', 'reasoning-limit', 'repetition', 'aborted', 'invalid-call', 'length', 'empty'].includes(round.response);
     round.cause = round.fresh.length ? 'progress' : interrupted ? round.response :
       round.tools.some(t => t.outcome === 'unavailable') ? 'unavailable' :
-      round.tools.some(t => t.outcome === 'error') ? 'tool-error' :
+      round.tools.some(t => t.outcome === 'docker-create') ? 'docker-create' :
+      round.tools.some(t => t.outcome === 'timeout') ? 'timeout' :
+      round.tools.some(t => t.outcome === 'error' || t.outcome === 'failed-exit') ? 'tool-error' :
       round.repeated.length ? 'repeated' : round.tools.length ? 'no-new-data' : 'no-action';
     const recovery = retries;
     if (round.fresh.length) {

@@ -1014,6 +1014,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
           }
           if (info.kind === 'retry') tracker.retry();
           if (info.kind === 'tool') guard.tool(info.name, info.code === 'TOOL_UNAVAILABLE' || !names.includes(info.name) ? 'unavailable' : !info.ok ? 'error' :
+            info.result?.phase === 'create' ? 'docker-create' : info.result?.timeout ? 'timeout' :
             info.result?.reason === 'challenge' ? 'challenge' : info.result?.cached ? 'cached' :
             info.result?.exit != null && info.result.exit !== 0 ? 'failed-exit' :
             info.result?.unchanged ? 'unchanged' : info.name === 'web.search' && info.result?.count === 0 ? 'empty' : 'success', info.code);

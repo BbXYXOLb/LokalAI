@@ -1085,6 +1085,7 @@ function drawProjectPlan({ run: plan, active, budget, progress }) {
       const details = element('details', 'project-progress-diagnostics');
       const caps = task.stageCapabilities;
       const reasons = { progress: 'новые данные', repeated: 'данные уже получены', unavailable: 'инструмент недоступен',
+        'docker-create': 'Docker не создал контейнер', timeout: 'истекло время выполнения инструмента',
         'tool-error': 'ошибка инструмента', 'no-action': 'нет действия', 'no-new-data': 'нет новых данных',
         'reasoning-limit': 'исчерпан бюджет рассуждений', repetition: 'повтор внутри генерации', length: 'исчерпан лимит ответа',
         'model-error': 'ошибка запроса', 'invalid-call': 'повреждённый вызов', aborted: 'отмена', empty: 'пустой ответ' };
