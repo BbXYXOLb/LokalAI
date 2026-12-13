@@ -93,7 +93,9 @@ window.TaskProgress = (() => {
           stage.title + ' · ' + action(stage.activity)));
       }
     } else if (progress.activity) base.append(node('p', action(progress.activity)));
-    if (progress.stages.length) base.append(node('p', 'Завершено ' + progress.completed + ' · Осталось ' + (progress.stages.length - progress.completed)));
+    const total = progress.total ?? progress.stages.length;
+    if (total) base.append(node('p', 'Завершено ' + progress.completed + ' · Осталось ' + (total - progress.completed)));
+    else if (progress.stages.length) base.append(node('p', 'Обследование · основные этапы ещё не определены'));
     if (progress.startedAt) {
       const elapsed = node('p', 'В работе ' + clock(progress.elapsedMs));
       if (['running', 'planning'].includes(progress.status)) {

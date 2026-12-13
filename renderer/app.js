@@ -968,11 +968,13 @@ function showProjectSettings(result) {
     else input.value = value;
   }
 }
-function drawProjectPlan({ run: plan, active, budget }) {
+function drawProjectPlan({ run: plan, active, budget, progress }) {
   const previous = shownPlan;
   shownPlan = plan;
   const tasks = plan?.tasks || [];
-  const completed = tasks.filter(({ status }) => status === 'done').length;
+  const execution = tasks.filter(task => !task.preliminary && !task.discovery);
+  const completed = progress?.completed ?? execution.filter(({ status }) => status === 'done').length;
+  const total = progress?.total ?? execution.length;
   $('#orchestration-goal').textContent = plan?.goal || 'Текущий план';
   const lastError = plan?.integration?.status === 'blocked' ? plan.integration.error : plan?.diagnostic?.message;
   const plannerFallback = {
@@ -984,7 +986,7 @@ function drawProjectPlan({ run: plan, active, budget }) {
     'external-request-failed': 'Запрос к внешней модели завершился ошибкой',
   }[plan?.plannerFallback];
   $('#orchestration-progress').textContent = plan
-    ? projectStates[plan.status] + (tasks.length ? ' · ' + completed + ' из ' + tasks.length + ' этапов'
+    ? projectStates[plan.status] + (total ? ' · ' + completed + ' из ' + total + ' этапов' : tasks.length ? ' · Обследование'
       : plan.status === 'planning' ? '' : ' · Этапы не запускались') + ' · Планировщик ' +
       (plan.plannerUsed || plan.config.planner) + (plannerFallback ? ' · Выбран ' + (plan.plannerRequested || plan.config.planner) + ' · ' + plannerFallback : '') + (plan.stopReason === 'time-limit' ? ' · Достигнут лимит времени' : '') + (typeof lastError === 'string' ? ' · ' + lastError : '')
     : 'В этом диалоге пока нет плана';

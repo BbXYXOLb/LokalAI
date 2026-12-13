@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { createHash } = require('node:crypto');
-const { createOrchestrator, projectBudget, validId, relative, plannerPrompt, validatePlan, parseModelJson, planPath } = require('../core/orchestrator');
+const { checkCoverage, createOrchestrator, projectBudget, validId, relative, plannerPrompt, validatePlan, parseModelJson, planPath } = require('../core/orchestrator');
 const { readCheckedFile } = require('../core/workspace-permissions');
 const { createAndroidTools, discover, localGradleTask, localBuildProblem } = require('../core/tools/android');
 const { createTerminalTools } = require('../core/tools/terminal');
@@ -744,6 +744,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       tracker.update('verification');
       signal?.throwIfAborted();
       const scope = access(run, workspacePermissions);
+      checkCoverage(run, run.tasks, run.tasks.some(task => task.preliminary));
       const artifacts = [...new Set(run.tasks.flatMap((task) => task.artifacts))];
       const fingerprints = [];
       for (const file of artifacts) {
@@ -768,6 +769,11 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
           });
           throw Object.assign(new Error('Итоговая проверка завершилась ошибкой: ' + (response.error || 'код ' + response.result?.exit)), { code: response.code });
         }
+      }
+      for (const task of run.tasks) revalidate(run, task, workspacePermissions);
+      for (const file of run.specification.artifacts) {
+        const stat = fs.lstatSync(scope.check(file, 'read'), { throwIfNoEntry: false });
+        if (!stat?.isFile() || !stat.size || stat.nlink !== 1) throw new Error('Отсутствует или недоступен конечный артефакт: ' + file);
       }
       return { fingerprint, files: artifacts.length, commandChecked: !!cmd && artifacts.length > 0 };
     },
@@ -869,12 +875,13 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
           try {
             const limits = discovery ? { ...run.config, maxTasks: run.config.maxTasks - run.tasks.length } : run.config;
             const candidate = validatePlan(previous, limits, run.providers, scope.root);
+            checkCoverage(run, candidate.tasks, !!discovery);
             if (discovery && (candidate.tasks.some((task) => task.discovery || run.tasks.some(({ id }) => id === task.id)) ||
                 !candidate.tasks.some(({ model }) => model === 'local'))) {
               throw Object.assign(new Error('Нужны новые локальные этапы выполнения с уникальными ID.'), { field: 'tasks' });
             }
             if (candidate.tasks.some(({ discovery }) => discovery) && candidate.tasks.length !== 1) {
-              throw Object.assign(new Error('Верните только этап обследования. Продолжение согласует пользователь.'), { field: 'tasks' });
+              throw Object.assign(new Error('Верните только этап обследования для автоматического продолжения.'), { field: 'tasks' });
             }
           }
           catch (error) { throw Object.assign(error, { code: 'INVALID_PLAN', phase: 'plan-validation' }); }

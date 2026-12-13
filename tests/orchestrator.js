@@ -973,3 +973,108 @@ test('партии сохраняются перед сбоем второго �
   const { evaluateRecords } = require('../core/project-records');
   assert.equal(evaluateRecords(records, { ...criterion, quantity: 'exact' }).ok, false);
 });
+
+test('отчёт Discovery в пустом проекте ведёт к созданию и компиляции программы, включая восстановление nightly.110', async t => {
+  const parent = fs.mkdtempSync(path.join(tempRoot, 'lokalai-discovery-code-'));
+  const root = path.join(parent, 'project');
+  fs.mkdirSync(root);
+  const permissions = require('../core/workspace-permissions').createWorkspacePermissions(path.join(parent, 'permissions.json'));
+  const workspaceId = permissions.add(root);
+  const database = path.join(parent, 'history.sqlite');
+  let store = createStore(database);
+  t.after(() => { store.close(); fs.rmSync(parent, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, workspaceId);
+  permissions.set(workspaceId, { read: true, list: true, create: true });
+  const goal = ['Исходная команда\nРазработай приложение', 'Цель\nСоздай программу вычисления ответа',
+    'Артефакты\nanswer.js', 'Критерии\nПрограмма возвращает 42', 'Этапы\n1. Создать проект\n2. Задать имя\n3. Сохранить метаданные\n4. Создать модуль\n5. Вычислить ответ\n6. Вернуть число\n7. Прочитать исходник\n8. Скомпилировать\n9. Проверить программу (после 8)'].join('\n\n');
+  const output = (id, file, dependencies, type) => step(id, dependencies, {
+    files: [file], artifacts: [file], criteria: [{ type, path: file }],
+  });
+  const report = output('inspect', 'project-discovery.md', [], 'changed');
+  const implementation = [
+    output('init', 'package.json', [], 'json'),
+    output('code', 'answer.js', ['init'], 'javascript'),
+    step('compile', ['code'], { files: ['answer.js'], artifacts: [], criteria: [{ type: 'javascript', path: 'answer.js' }] }),
+  ];
+  implementation[0].covers = [1, 2, 3];
+  implementation[1].covers = [4, 5, 6];
+  implementation[2].covers = [7, 8, 9];
+  const contents = { inspect: 'Папка пуста. Создать проект.', init: '{"name":"example"}', code: '6 * 7' };
+  let plans = 0;
+  let checkpoint;
+  let rejectContinuation = false;
+  const open = () => createProjectOrchestration({
+    store, workspacePermissions: permissions, tools: (_, registry) => registry,
+    context: () => 131072, providers: () => ({ providers: [] }),
+    model: { async local(messages, opts) {
+      if (!opts.tools) {
+        assert.ok(messages[0].content.includes(JSON.stringify(goal)));
+        if (++plans === 1) return { content: JSON.stringify({ tasks: [report] }) };
+        checkpoint = store.getOrchestration(convId);
+        assert.equal(require('../core/task-progress').progressSnapshot(checkpoint).percent, 0);
+        assert.equal(checkpoint.tasks[0].status, 'done');
+        return { content: JSON.stringify({ tasks: rejectContinuation ? [report] : implementation }) };
+      }
+      const input = JSON.parse(messages.find(m => m.role === 'user').content);
+      assert.equal(input.goal, goal);
+      const { id, files } = input.task;
+      const calls = messages.filter(m => m.role === 'tool').length;
+      if (id === 'inspect' && !calls) return { toolCalls: [{ id: 'list', name: 'fs.list', arguments: { path: '.' } }] };
+      if (calls === Number(id === 'inspect')) return { toolCalls: [{ id: 'file', name: id === 'compile' ? 'fs.read' : 'fs.write',
+        arguments: { path: files[0], ...(contents[id] ? { content: contents[id] } : {}) } }] };
+      return { content: 'Проверено ' + id };
+    } },
+  });
+  const service = open();
+  await service.start({ convId, workspaceId, root, goal, config: settings({ mode: 'autonomous' }), providers: [] });
+  const result = await service.resume(convId);
+  assert.equal(result.tasks.length, 4, JSON.stringify(result.integration));
+  assert.equal(result.status, 'done', JSON.stringify(result.tasks.map(task => task.error)));
+  assert.equal(result.tasks.at(-1).result.checks[0].type, 'javascript');
+  const script = new (require('node:vm').Script)(fs.readFileSync(path.join(root, 'answer.js'), 'utf8'));
+  assert.equal(script.runInNewContext(), 42);
+  assert.equal(require('../core/task-progress').progressSnapshot(result).percent, 100);
+
+  // Reopen the persisted single-stage plan as written by nightly.110.
+  delete checkpoint.specification;
+  delete checkpoint.tasks[0].preliminary;
+  checkpoint.status = 'done';
+  checkpoint.integration = { status: 'done' };
+  delete checkpoint.backgroundActive;
+  store.saveOrchestration(checkpoint);
+  store.close();
+  store = createStore(database);
+  const restored = open();
+  const saved = restored.get(convId);
+  assert.equal(saved.status, 'paused');
+  assert.equal(saved.localTokens, checkpoint.localTokens);
+  assert.equal(saved.specification.stages.length, 9);
+  assert.deepEqual(saved.specification.criteria, ['Программа возвращает 42']);
+  assert.equal(require('../core/task-progress').progressSnapshot(saved).total, 9);
+  assert.throws(() => require('../core/orchestrator').checkCoverage(saved, implementation.slice(0, 2), true), /План не охватывает/);
+  assert.equal(saved.goal, goal);
+  rejectContinuation = true;
+  const blocked = await restored.resume(convId);
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.integration.code, 'PLAN_CONTINUATION_FAILED');
+  assert.equal(blocked.tasks[0].attempts, 1);
+  rejectContinuation = false;
+  // Simulate the original environment where only the discovery report existed.
+  fs.unlinkSync(path.join(root, 'answer.js'));
+  fs.unlinkSync(path.join(root, 'package.json'));
+  const repaired = await restored.resume(convId);
+  assert.equal(repaired.status, 'done', JSON.stringify(repaired.integration));
+  assert.equal(repaired.tasks[0].attempts, 1);
+  assert.equal(fs.readFileSync(path.join(root, 'answer.js'), 'utf8'), contents.code);
+
+  // The text sources alone cannot satisfy a specification requiring a build output.
+  repaired.status = 'paused';
+  repaired.specification.artifacts.push('build/answer.jar');
+  repaired.specification.buildOutputs.push('build/answer.jar');
+  store.saveOrchestration(repaired);
+  const incomplete = await restored.resume(convId);
+  assert.equal(incomplete.status, 'blocked');
+  assert.match(incomplete.integration.error, /answer\.jar/);
+  assert.ok(require('../core/task-progress').progressSnapshot(incomplete).percent < 100);
+});

@@ -189,6 +189,7 @@ function validatePlan(input, config, providers = [], root) {
     }
     return {
       id: entry.id, title: requiredText(entry.title, 120, 'название'), goal: requiredText(entry.goal, 800, 'цель этапа'),
+      ...(entry.covers !== undefined ? { covers: list(entry.covers, 12, n => Number.isInteger(n) && n >= 1 && n <= 12, 'номера этапов ТЗ') } : {}),
       model: entry.model, weight, priority: entry.priority, ...(discovery ? { discovery: true } : {}),
       dependencies: (() => {
         if (!Array.isArray(entry.dependencies) || entry.dependencies.length > config.maxTasks) {
@@ -243,10 +244,69 @@ function shouldPlan(mode, goal, compiledKind) {
     /(?:проект|приложени|систем|сервис|модул|apk|application|project|service|pipeline)/iu.test(goal);
 }
 
+// Parse the approved (possibly edited) text produced by describeSpec. Keep run.goal verbatim.
+function specification(goal = '', kind) {
+  const sections = new Map();
+  for (const block of goal.replace(/\r\n/g, '\n').split(/\n\n+/)) {
+    const [label, ...lines] = block.split('\n');
+    if (['Этапы', 'Артефакты', 'Цель', 'Критерии'].includes(label)) sections.set(label, lines);
+  }
+  const stages = (sections.get('Этапы') || []).filter(line => /^\d+\.\s/.test(line));
+  const artifacts = (sections.get('Артефакты') || []).map(line => line.trim().replace(/\\/g, '/'))
+    .filter(file => relative(file) && /\.[a-z0-9]{1,12}$/i.test(file) && !/\s/.test(file));
+  const objective = sections.get('Цель')?.join(' ') || goal;
+  const buildOutputs = artifacts.filter(file => /\.(?:jar|war|apk|aab|exe|dll|so|class|wasm|zip)$/i.test(file));
+  const development = kind === 'development' ||
+    /(?:разработай|реализуй|запрограммируй|implement|develop)\s/iu.test(objective) ||
+    /(?:создай|собери|напиши|build|create|разработка)\s.{0,60}(?:проект|приложени|мод(?:уль|а?\s|$)|код|программ|сервис|project|app|plugin|software)/iu.test(objective);
+  return { stages, artifacts, buildOutputs, criteria: sections.get('Критерии') || [], development };
+}
+
+function preliminary(task, spec) {
+  if (task.discovery) return true;
+  if (task.model !== 'local' || (!spec.development && spec.stages.length < 2)) return false;
+  const description = [task.id, task.title, task.goal, ...task.artifacts].join(' ');
+  const survey = /discovery|обследован|инвентаризац|разведк|исследовани[ея] (?:папки|проекта)|inspect|survey/iu.test(description);
+  const documentation = task.artifacts.length > 0 && task.artifacts.every(file => /\.(?:md|rst)$/i.test(file));
+  return (survey || spec.development && documentation) &&
+    task.artifacts.every(file => /\.(?:md|txt|json|ya?ml|html?)$/i.test(file) &&
+      (spec.development && spec.stages.length > 1 || !spec.artifacts.includes(file)));
+}
+
+function checkCoverage(run, tasks, continuation = false) {
+  const spec = run.specification;
+  const execution = tasks.filter(task => !preliminary(task, spec));
+  if (!continuation && !execution.length) return;
+  const fail = message => { throw Object.assign(new Error(message), { field: 'tasks', code: 'INVALID_PLAN' }); };
+  if ((continuation || spec.development) && !execution.some(task => task.model === 'local')) fail('После обследования нужны этапы выполнения.');
+  if (spec.stages.length) {
+    const covered = new Set(execution.flatMap((task, index) => task.covers ?? [index + 1]));
+    if (execution.some(task => task.covers?.some(number => number > spec.stages.length))) {
+      fail('В covers указаны несуществующие номера этапов ТЗ.');
+    }
+    const missing = spec.stages.filter((stage, index) => !covered.has(index + 1));
+    if (missing.length) fail('План не охватывает этапы ТЗ: ' + missing.join('; '));
+  }
+  const outputs = execution.flatMap(task => task.artifacts);
+  const declared = tasks.flatMap(task => task.artifacts);
+  if (continuation) declared.push(...run.tasks.flatMap(task => task.artifacts));
+  const missing = spec.artifacts.filter(file => !declared.includes(file) && !spec.buildOutputs.includes(file));
+  if (missing.length) fail('В плане отсутствуют конечные артефакты ТЗ: ' + missing.join(', '));
+  if (outputs.some(file => spec.buildOutputs.includes(file))) {
+    fail('Бинарный результат должна создать сборка. Укажите в artifacts исходники, а не скомпилированный файл.');
+  }
+  const complex = spec.stages.length || continuation || execution.length < tasks.length;
+  if (spec.development && complex && !outputs.some(file => !/\.(?:md|txt|rst)$/i.test(file))) {
+    fail('Для разработки нужны проверяемые файлы реализации. Одного отчёта недостаточно.');
+  }
+}
+
 function plannerPrompt(project, providerIds, hasTestCommand) {
   return [
     'Разбей исходную цель на небольшие действия с независимыми проверками. Верни только JSON.',
     'Форма: {"decisions":[],"tasks":[{"id":"id","title":"...","goal":"...","priority":3,"weight":1,"model":"local","dependencies":[],"inputs":[],"files":["file.txt"],"artifacts":["file.txt"],"criteria":[{"type":"changed","path":"file.txt"}]}]}',
+    'Сохрани все этапы, зависимости, критерии и конечные артефакты исходного ТЗ. Если объединяешь этапы, укажи для каждого действия covers:[1,2] с реальными номерами этапов ТЗ. Отчёт об обследовании является промежуточным результатом разработки.',
+    'Сборочные файлы (JAR, APK, EXE и другие бинарные результаты) должна создавать разрешённая команда проверки. Не записывай их как текст. В artifacts указывай исходники.',
     'weight — относительный вес результата от 1 до 100. Используй больший вес для этапов с более существенным результатом.',
     'Локальные инструменты читают рабочую папку проекта и записывают только перечисленные артефакты. Поддерживаемые проверки: exists, changed, contains (text), json, javascript (синтаксис скрипта). Для создания или изменения используй changed. ',
     hasTestCommand ? 'Используй {"type":"test"} для проверки командой, заданной пользователем. Перечисляй в files входы тестирования.' : '',
@@ -299,6 +359,14 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   function get(convId) {
     const run = store.getOrchestration(convId);
     if (!run || active.has(convId)) return run;
+    run.specification ??= specification(run.goal);
+    for (const task of run.tasks) task.preliminary = preliminary(task, run.specification);
+    if (run.status === 'done' && run.tasks.length && run.tasks.every(task => task.preliminary)) {
+      run.status = 'paused';
+      run.progressRevision = 'Завершено только обследование. Продолжите план для выполнения исходного задания.';
+      delete run.integration;
+      save(run);
+    }
     let interrupted = run.status === 'running' || run.status === 'planning';
     for (const task of run.tasks) {
       if (task.status === 'blocked' && !task.blocker && awaitingApproval(task.diagnostic?.code)) {
@@ -320,7 +388,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     return run;
   }
 
-  async function start({ convId, taskId, workspaceId, submissionId, goal, constraints = '', config, providers, signal, root, workspaceKind, thinking, plannerUnavailable, plannerRequested }) {
+  async function start({ convId, taskId, workspaceId, submissionId, goal, intentKind, constraints = '', config, providers, signal, root, workspaceKind, thinking, plannerUnavailable, plannerRequested }) {
     if (active.has(convId)) throw new Error('Проект уже выполняется');
     const previous = get(convId);
     if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
@@ -329,7 +397,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     config = settings(config);
     const invalidGoal = textError(goal);
     if (invalidGoal) throw new Error(invalidGoal);
-    const run = { id: taskId || randomUUID(), convId, workspaceId, workspaceKind, root, goal,
+    const run = { id: taskId || randomUUID(), convId, workspaceId, workspaceKind, root, goal, specification: specification(goal, intentKind),
       constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project,
       thinking: ['on', 'off'].includes(thinking) ? thinking : 'auto',
       config, providers, plannerRequested: plannerRequested || config.planner, ...(plannerUnavailable ? { plannerUnavailable } : {}), startedAt: Date.now(), activeSince: Date.now(), status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
@@ -348,6 +416,8 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       const response = await plan(run, signal, () => save(run));
       signal?.throwIfAborted();
       const validated = validatePlan(response, config, providers, root);
+      checkCoverage(run, validated.tasks);
+      for (const task of validated.tasks) task.preliminary = preliminary(task, run.specification);
       run.decisions = validated.decisions;
       run.tasks = validated.tasks.map((task) => ({ ...task, status: 'pending', attempts: 0, tokens: 0, durationMs: 0 }));
       run.status = 'paused';
@@ -589,8 +659,8 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           job.promise = work(run, task, cancellation, signal).finally(() => running.delete(task.id));
         }
         if (!running.size) {
-          const discovery = run.tasks.find((task) => task.discovery && task.status === 'done');
-          if (continuationTried || !discovery || run.tasks.some((task) => !task.discovery && task.model === 'local') || !run.tasks.every(({ status }) => status === 'done')) break;
+          const discovery = run.tasks.findLast((task) => task.preliminary && task.status === 'done');
+          if (continuationTried || !discovery || run.tasks.some((task) => !task.preliminary && task.model === 'local') || !run.tasks.every(({ status }) => status === 'done')) break;
           continuationTried = true;
           try {
             if (run.tasks.length >= run.config.maxTasks) throw new Error('В бюджете плана нет места для этапа выполнения.');
@@ -599,7 +669,8 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
             const extension = validatePlan(response, { ...run.config, maxTasks: run.config.maxTasks - run.tasks.length }, run.providers, run.root);
             if (extension.tasks.some((task) => task.discovery || run.tasks.some(({ id }) => id === task.id)) ||
                 !extension.tasks.some(({ model }) => model === 'local')) throw new Error('Продолжение должно содержать новые этапы выполнения с уникальными ID.');
-            run.tasks.push(...extension.tasks.map((task) => ({ ...task, dependencies: [...task.dependencies, discovery.id],
+            checkCoverage(run, extension.tasks, true);
+            run.tasks.push(...extension.tasks.map((task) => ({ ...task, preliminary: preliminary(task, run.specification), dependencies: [...task.dependencies, discovery.id],
               status: 'pending', attempts: 0, tokens: 0, durationMs: 0 })));
             run.decisions = [...run.decisions, ...extension.decisions].slice(-20);
             run.progressRevision = 'Обследование завершено. Добавлены этапы выполнения.';
@@ -638,7 +709,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       delete run.backgroundActive;
       delete run.backgroundDeadlineAt;
       if (deadline?.aborted) run.stopReason = 'time-limit';
-      run.status = !signal?.aborted && run.tasks.every((task) => task.status === 'done') &&
+      run.status = !signal?.aborted && run.tasks.some(task => !task.preliminary) && run.tasks.every((task) => task.status === 'done') &&
         (!integrate || run.integration?.status === 'done') ? 'done' :
         signal?.aborted || run.tasks.some((task) => task.status === 'paused') ? 'paused' : 'blocked';
       save(run);
@@ -651,6 +722,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     const run = get(convId);
     if (!run || run.status === 'cancelled') throw new Error('Нет плана для редактирования');
     const plan = validatePlan(input, run.config, run.providers, run.root);
+    checkCoverage(run, plan.tasks);
     const appended = new Set();
     for (const previous of run.tasks.filter(({ attempts }) => attempts > 0)) {
       const task = plan.tasks.find(({ id }) => id === previous.id);
@@ -672,6 +744,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       return previous?.attempts ? { ...previous, priority: task.priority, weight: task.weight } :
         { ...task, status: 'pending', attempts: 0, tokens: 0, durationMs: 0 };
     });
+    for (const task of run.tasks) task.preliminary = preliminary(task, run.specification);
     run.decisions = plan.decisions;
     if (['PLAN_CONTINUATION_FAILED', 'PLAN_REVIEW_REQUIRED'].includes(run.integration?.code)) delete run.integration;
     if (run.diagnostic?.code === 'INVALID_PLAN') {
@@ -762,4 +835,4 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   return { get, start, resume, edit, modify, increaseBudget, setIntegrationCommand, setProgressLimits, recheck };
 }
 
-module.exports = { settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };
+module.exports = { checkCoverage, settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };

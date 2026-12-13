@@ -1684,7 +1684,7 @@ function registerIpc() {
   handle('project:plan', (evt) => {
     if (!fromMainFrame(evt) || remoteConversation(currentConvId)) return { ok: false };
     const run = projectOrchestration?.get(currentConvId);
-    return { ok: true, run, budget: run ? projectBudget(run) : null, active: runningProject?.convId === currentConvId };
+    return { ok: true, run, progress: progressSnapshot(run), budget: run ? projectBudget(run) : null, active: runningProject?.convId === currentConvId };
   });
   handle('project:control', async (evt, input) => {
     const convId = currentConvId;
@@ -2204,7 +2204,9 @@ function projectReport(run) {
     'Состояние сохранено в панели «План проекта».';
   const lines = done.map((task) => '- ' + task.title + (task.result?.changedFiles?.length ? ' · ' + task.result.changedFiles.join(', ') : ''));
   const detail = run.integration?.error || (issue?.error ? issue.title + ' · ' + issue.error : run.diagnostic?.message);
-  return [heading, 'Завершено ' + done.length + ' из ' + run.tasks.length + ' этапов.', ...lines,
+  const { completed, total } = progressSnapshot(run);
+  const summary = total ? 'Завершено ' + completed + ' из ' + total + ' этапов.' : 'Основные этапы ещё не выполнены.';
+  return [heading, summary, ...lines,
     typeof detail === 'string' ? detail : detail?.error].filter(Boolean).join('\n');
 }
 
@@ -2311,7 +2313,7 @@ async function projectFromChat(convId, last, controller, preferences, payload, t
   autoTitleConversation(convId, last.content);
   deleteAgentResume(convId);
   return projectRun(convId, controller, async () => {
-    const run = await projectOrchestration.start({ convId, taskId, submissionId: payload.requestId, goal: last.content, constraints: preferences.constraints,
+    const run = await projectOrchestration.start({ convId, taskId, submissionId: payload.requestId, goal: last.content, intentKind: payload.intentKind, constraints: preferences.constraints,
       config: options, plannerUnavailable, plannerRequested: preferences.planner, providers: external.map(({ id }) => id), signal: controller.signal, workspaceId, workspaceKind, root: scope.root,
       thinking: generation.resolve(config.getConfig(), payload.profile, currentSlotContext).thinking });
     return run.tasks.length && (options.autoContinue || options.mode === 'autonomous') && !controller.signal.aborted
