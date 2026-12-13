@@ -9,7 +9,7 @@ const config = require('../core/config');
 const { migrate, windowSettings, windowDefaults, catalog } = require('../core/settings-center');
 const voiceService = require('./voice');
 const intent = require('../core/intent');
-const { settings: orchestrationSettings, projectBudget, chatIntent, shouldPlan } = require('../core/orchestrator');
+const { settings: orchestrationSettings, projectBudget, chatIntent, projectIntent, shouldPlan } = require('../core/orchestrator');
 const { createProjectOrchestration, sandboxRoot, access: projectAccess, discover: discoverAndroid } = require('./project-orchestration');
 const engine = require('../core/engine');
 const profileStore = require('../core/engine-profile-store');
@@ -876,7 +876,7 @@ function registerIpc() {
     const invalid = textError(command) || ipcError(input);
     if (invalid) return { ok: false, error: invalid };
 
-    if (['conversation', 'question', 'resume'].includes(chatIntent(command))) return { ok: true, mode, passthrough: true };
+    if (projectIntent(projectOrchestration?.get(convId), command) || ['conversation', 'question', 'resume'].includes(chatIntent(command))) return { ok: true, mode, passthrough: true };
     const previous = saved?.workspaceId === workspaceId && input.action === 'reply' ? saved : null;
     const original = previous?.spec.original || command;
     const answers = [...(previous?.answers || []), ...(previous ? [{ question: previous.spec.question, answer: command }] : [])];
@@ -1451,7 +1451,7 @@ function registerIpc() {
         reqMsgs = reqMsgs.map((message, index) => index === last ? { ...message, content: routed.text } : message);
         userText = routed.text;
       }
-      const conversationOnly = !routed && chatIntent(userText) === 'conversation';
+      const conversationOnly = payload.projectQuestion || !routed && chatIntent(userText) === 'conversation';
       if (store && convId && userText && !conversationOnly) deleteAgentResume(convId);
       const cfg = config.getConfig();
       const profile = payload.profile;
@@ -1728,6 +1728,17 @@ function registerIpc() {
     const invalid = textError(list.at(-1).content) || ipcError(payload);
     if (invalid) return { ok: false, error: invalid };
     if (browserChanging || remoteChanging || ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь применения настроек' };
+    if (payload.projectId) {
+      const convId = currentConvId;
+      if (!convId || payload.convId !== convId || runningProject?.convId !== convId ||
+          remoteConversation(convId) || useRemoteChat(false) || payload.attachments?.length) {
+        return { ok: false, error: 'Этап уже остановлен. Отправьте сообщение в чат проекта.' };
+      }
+      try {
+        const update = projectOrchestration.projectMessage(convId, list.at(-1).content, payload.requestId, payload.projectId);
+        return { ok: true, content: update.receipt, recovered: update.duplicate };
+      } catch (error) { return { ok: false, error: error.message }; }
+    }
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется' };
     const controller = new AbortController();
     const convId = currentConvId;
@@ -1742,7 +1753,7 @@ function registerIpc() {
         return { ok: false, error: providerTest ? 'Дождитесь проверки провайдера' : 'Прямой запрос поддерживает только текст' };
       }
       const savedRun = !remoteSafe && projectOrchestration?.get(convId);
-      if (payload?.requestId && savedRun?.submissionId === payload.requestId && savedRun.tasks.length) {
+      if (payload?.requestId && (savedRun?.submissionId === payload.requestId || savedRun?.lastProjectRequest === payload.requestId) && savedRun.tasks.length) {
         return { ok: savedRun.status === 'done', projectPlan: true, recovered: true, convId, content: projectReport(savedRun) };
       }
       const preferences = readProjectSettings();
@@ -1750,18 +1761,25 @@ function registerIpc() {
       const canPlan = async () => !selectedEngine.localGguf && (!ollama.enabled(selectedEngine) || selectedEngine.structuredTools === true ||
         (await ollama.capabilities(selectedEngine))?.tools === true);
       const localText = !remoteSafe && !routed && !useRemoteChat(remoteSafe) && typeof last?.content === 'string';
-      if (localText && !payload.attachments?.length && chatIntent(last.content) === 'resume') {
-        if (savedRun?.tasks.length && savedRun.status === 'paused') {
-          projectAccess(savedRun, projectPermissions).check('.', 'list');
-          if (await canPlan()) {
-            saveSubmission(convId, last.content, payload.requestId);
-            return await telegramGate.gate(() => projectRun(convId, controller,
-              () => projectOrchestration.resume(convId, controller.signal)), { signal: controller.signal });
-          }
-        } else if (loadAgentResume(convId, remoteSafe)) {
-          return await telegramGate.gate(() => continueAgent(convId, controller, last.content, payload.requestId),
-            { signal: controller.signal });
-        }
+      const projectText = routed?.id === 'local' ? routed.text : last.content;
+      const followup = (localText || routed?.id === 'local') && projectIntent(savedRun, projectText);
+      if (followup && followup !== 'chat') {
+        if (payload.attachments?.length) return { ok: false, error: 'Для уточнения проекта укажите путь к файлу в рабочей папке.' };
+        projectAccess(savedRun, projectPermissions).check('.', 'list');
+        if (followup === 'resume' && !await canPlan()) return { ok: false, error: 'Для продолжения выберите модель с поддержкой инструментов.' };
+        const update = projectOrchestration.projectMessage(convId, projectText, payload.requestId, savedRun.id);
+        if (update.duplicate) return { ok: true, recovered: true, convId, content: projectReport(update.run) };
+        if (update.receipt) return { ok: true, convId, content: update.receipt };
+        return await telegramGate.gate(() => projectRun(convId, controller,
+          () => projectOrchestration.resume(convId, controller.signal)), { signal: controller.signal });
+      }
+      if (followup === 'chat') {
+        return await telegramGate.gate(() => chatSendHandler({ ...payload, projectQuestion: true },
+          controller, convId, remoteSafe, routed), { signal: controller.signal });
+      }
+      if (localText && !payload.attachments?.length && chatIntent(last.content) === 'resume' && loadAgentResume(convId, remoteSafe)) {
+        return await telegramGate.gate(() => continueAgent(convId, controller, last.content, payload.requestId),
+          { signal: controller.signal });
       }
       if (!payload?.projectFallback && localText &&
           shouldPlan(preferences.mode, last.content, payload?.intentKind) && await canPlan()) {
@@ -1885,6 +1903,9 @@ function registerIpc() {
   handle('agent:continue', async () => {
     if (browserChanging || remoteChanging || ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь применения настроек' };
     const convId = currentConvId;
+    if (!remoteConversation(convId) && projectIntent(projectOrchestration?.get(convId), 'Продолжи')) {
+      return { ok: false, error: 'Продолжите выполнение через план проекта', convId };
+    }
     if (useRemoteChat(remoteConversation(convId))) return { ok: false, error: 'Remote control поддерживает текстовый чат', convId };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется', convId };
     const controller = new AbortController();
@@ -2203,6 +2224,9 @@ function projectReport(run) {
     run.stopReason === 'time-limit' ? 'Достигнут лимит времени. Состояние сохранено в панели «План проекта».' :
     'Состояние сохранено в панели «План проекта».';
   const lines = done.map((task) => '- ' + task.title + (task.result?.changedFiles?.length ? ' · ' + task.result.changedFiles.join(', ') : ''));
+  for (const task of run.tasks.filter(task => task.status === 'skipped')) {
+    lines.push('- ' + task.title + ' · исследование пропущено. Альтернатива: ' + task.optionalResearch);
+  }
   const detail = run.integration?.error || (issue?.error ? issue.title + ' · ' + issue.error : run.diagnostic?.message);
   const { completed, total } = progressSnapshot(run);
   const summary = total ? 'Завершено ' + completed + ' из ' + total + ' этапов.' : 'Основные этапы ещё не выполнены.';

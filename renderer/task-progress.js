@@ -3,7 +3,7 @@
 window.TaskProgress = (() => {
   const statuses = {
     planning: 'Составляется план', pending: 'Ожидает', running: 'Выполняется',
-    done: 'Завершён', verifying: 'Проверяется', error: 'Ошибка', retrying: 'Повторная попытка',
+    skipped: 'Пропущен · выбран запасной способ', done: 'Завершён', verifying: 'Проверяется', error: 'Ошибка', retrying: 'Повторная попытка',
     blocked: 'Заблокирован', paused: 'Приостановлен', skipped: 'Пропущен',
     cancelled: 'Отменён', approval: 'Требуется подтверждение',
   };
@@ -105,7 +105,7 @@ window.TaskProgress = (() => {
       base.append(elapsed);
     }
     const times = progress.stages.filter((stage) => stage.startedAt && stage.completedAt);
-    const remaining = progress.stages.filter((stage) => stage.status !== 'done');
+    const remaining = progress.stages.filter((stage) => !['done', 'skipped'].includes(stage.status));
     if (progress.status === 'running' && times.length >= 3 && remaining.length &&
         progress.stages.slice(1).every((stage, index) => stage.dependencies.includes(progress.stages[index].id))) {
       const rate = times.reduce((sum, stage) => sum + stage.completedAt - stage.startedAt, 0) /

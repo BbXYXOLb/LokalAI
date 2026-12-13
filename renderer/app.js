@@ -951,7 +951,7 @@ $('#provider-test-abort').onclick = () => run(() => invoke('models:abort-test'))
 
 const projectStates = {
   planning: 'Планирование', pending: 'Ожидает', running: 'Выполняется', verifying: 'Проверяется',
-  paused: 'Приостановлен', done: 'Завершён', error: 'Ошибка', blocked: 'Заблокирован', cancelled: 'Отменён',
+  skipped: 'Пропущен · выбран запасной способ', paused: 'Приостановлен', done: 'Завершён', error: 'Ошибка', blocked: 'Заблокирован', cancelled: 'Отменён',
 };
 let shownPlan;
 let planRefreshPending = false;
@@ -975,7 +975,7 @@ function drawProjectPlan({ run: plan, active, budget, progress }) {
   const execution = tasks.filter(task => !task.preliminary && !task.discovery);
   const completed = progress?.completed ?? execution.filter(({ status }) => status === 'done').length;
   const total = progress?.total ?? execution.length;
-  $('#orchestration-goal').textContent = plan?.goal || 'Текущий план';
+  $('#orchestration-goal').textContent = plan ? [plan.goal, ...(plan.updates || []).map(update => 'Уточнение · ' + update.text)].join('\n') : 'Текущий план';
   const lastError = plan?.integration?.status === 'blocked' ? plan.integration.error : plan?.diagnostic?.message;
   const plannerFallback = {
     'autonomous-consent': 'Автономный режим не запрашивает согласие на передачу данных внешней модели',
@@ -1036,7 +1036,7 @@ function drawProjectPlan({ run: plan, active, budget, progress }) {
   const open = document.activeElement?.dataset?.taskAction;
   $('#orchestration-tasks').replaceChildren(...tasks.map((task) => {
     const card = element('div', 'project-stage');
-    const blockedBy = task.dependencies.filter((id) => !tasks.some((dep) => dep.id === id && dep.status === 'done'));
+    const blockedBy = task.dependencies.filter((id) => !tasks.some((dep) => dep.id === id && ['done', 'skipped'].includes(dep.status)));
     const status = task.status === 'pending' && blockedBy.length ? 'Ожидает зависимость' : projectStates[task.status];
     card.append(element('strong', '', task.title),
       element('p', '', status + ' · ' + (task.modelUsed || task.model) + ' · Приоритет ' + task.priority + ' · Попыток ' + task.attempts +
@@ -1182,6 +1182,10 @@ function scheduleTaskProgress() {
         const view = remote ? {} : await invoke('project:progress', { background });
         if (requested !== conversation || remote) return;
         const project = view.current;
+        const clarify = $('#btn-clarify');
+        clarify.hidden = project?.status !== 'running' || !project.stages.some(stage => ['running', 'retrying'].includes(stage.status));
+        clarify.dataset.project = project?.id || '';
+        clarify.dataset.chat = requested;
         speakProjectProgress(project);
         const live = activeTurn?.progress;
         const current = live && (!project || ['done', 'cancelled'].includes(project.status))
@@ -1681,6 +1685,31 @@ $('#conv-remove').onclick = () => run(removeConversation);
 $('#btn-conv-new').onclick = () => run(() => switchConversation('conversations:new'));
 $('#jump-start').onclick = () => chat.jump(false);
 $('#jump-end').onclick = () => chat.jump(true);
+$('#btn-clarify').onclick = () => run(async () => {
+  const button = $('#btn-clarify');
+  const field = $('#input');
+  const text = field.value;
+  const convId = conversation;
+  if (!text.trim() || button.disabled || button.dataset.chat !== String(convId)) return;
+  button.disabled = true;
+  try {
+    const result = await invoke('chat:send', { convId, projectId: button.dataset.project,
+      requestId: globalThis.crypto.randomUUID(), messages: [{ role: 'user', content: text }] });
+    if (conversation !== convId) return;
+    if (!result.ok) return notify(result.error || 'Уточнение не принято');
+    if (field.value === text) {
+      field.value = '';
+      try { localStorage.removeItem(draftKey(convId)); } catch { /* Optional draft storage. */ }
+    }
+    updateMessageSize();
+    if (result.recovered) return;
+    for (const [role, content] of [['user', text], ['assistant', result.content]]) {
+      messages.push({ role, content });
+      appendMessage(row(role, content));
+    }
+    chat.jump(true);
+  } finally { button.disabled = false; }
+});
 $('#btn-send').onclick = () => send();
 $('#btn-continue').onclick = () => send(true);
 $('#btn-abort').onclick = stop;
@@ -1694,7 +1723,8 @@ $('#input').addEventListener('input', updateMessageSize);
 $('#input').onkeydown = (e) => {
   if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
   e.preventDefault();
-  void send();
+  if (!$('#btn-clarify').hidden) $('#btn-clarify').click();
+  else void send();
 };
 $('#attach').onclick = () => $('#file-input').click();
 $('#file-input').onchange = (e) => {

@@ -25,7 +25,7 @@ function progressSnapshot(run) {
       result: task.status === 'done' ? { files: task.result?.changedFiles?.length ?? task.artifacts.length } : null,
     };
   });
-  const execution = stages.filter((stage) => !stage.discovery);
+  const execution = stages.filter((stage) => !stage.discovery && stage.status !== 'skipped');
   const weight = execution.reduce((total, stage) => total + stage.weight, 0);
   const completedWeight = execution.reduce((total, stage) => total + stage.weight * stage.percent / 100, 0);
   const finished = execution.filter((stage) => stage.status === 'done').length;
@@ -35,7 +35,7 @@ function progressSnapshot(run) {
   let completed = finished;
   let fraction = weight ? completedWeight / weight : null;
   if (objectives.length) {
-    const tasks = run.tasks.filter(task => !task.discovery && !task.preliminary);
+    const tasks = run.tasks.filter(task => !task.discovery && !task.preliminary && task.status !== 'skipped');
     const scores = objectives.map((_, index) => {
       const owners = execution.filter((stage, i) => (tasks[i].covers ?? [i + 1]).includes(index + 1));
       return owners.length ? Math.min(...owners.map(stage => stage.percent)) : 0;

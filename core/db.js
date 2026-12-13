@@ -140,6 +140,18 @@ function createStore(file) {
       writeOrchestration.run(run.convId, JSON.stringify(run));
     },
 
+    saveProjectMessage(run, message, receipt) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        api.addMessage(run.convId, message);
+        if (receipt) api.addMessage(run.convId, { role: 'assistant', content: receipt });
+        api.saveOrchestration(run);
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
     mergeDataset(convId, owner, dataset, rows) {
       db.exec('BEGIN IMMEDIATE');
       try {

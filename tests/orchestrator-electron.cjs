@@ -142,11 +142,30 @@ async function main() {
     await page.locator('#task-progress-panel summary').filter({ hasText: 'Проверяемый этап ocr' }).click();
     await page.locator('#task-progress-panel').getByText(/✓ Файл изменён/).waitFor();
     assert.match(await page.locator('#orchestration-budget').innerText(), /остаток 1/);
+    const originalPlan = (await page.evaluate(() => window.api.invoke('project:plan'))).run;
+    const chat = content => page.evaluate(content => window.api.invoke('chat:send', {
+      requestId: crypto.randomUUID(), messages: [{ role: 'user', content }],
+    }), content);
+    assert.equal((await chat('Что такое OCR?')).ok, true);
+    assert.equal(sent.at(-1).tools, undefined);
+    assert.deepEqual((await page.evaluate(() => window.api.invoke('project:plan'))).run, originalPlan);
+    const clarification = 'Добавь уточнение к отчёту экспорта';
+    assert.equal((await chat(clarification)).ok, true);
+    const retryBlocked = await chat('Продолжи');
+    assert.equal(retryBlocked.projectPlan, true);
+    assert.deepEqual(writes, ['ocr']);
+    assert.equal((await page.evaluate(() => window.api.invoke('project:plan'))).run.status, 'blocked');
     await page.getByLabel('Новый бюджет текущего плана').fill('40000');
     await page.getByRole('button', { name: 'Увеличить бюджет' }).click();
     await page.getByText(/Приостановлен · 1 из 2 этапов/).waitFor();
     await page.getByRole('button', { name: 'Продолжить план' }).click();
     await page.getByText(/Завершён · 2 из 2 этапов/).waitFor();
+    const resumedPlan = (await page.evaluate(() => window.api.invoke('project:plan'))).run;
+    assert.equal(resumedPlan.id, originalPlan.id);
+    assert.equal(resumedPlan.updates[0].text, clarification);
+    assert.equal(resumedPlan.tasks[0].attempts, 1);
+    assert.ok(resumedPlan.tasks[1].checkpoint.some(check => check.type === 'write'));
+
     const stageReport = page.locator('.project-stage .markdown').filter({ hasText: 'Отчёт экспорта' });
     await stageReport.getByRole('heading', { name: 'Отчёт экспорта' }).waitFor();
     assert.equal(await stageReport.locator('li').textContent(), 'Итоговая строка');
@@ -167,6 +186,7 @@ async function main() {
       content.startsWith('{') && content.includes('Сохраняй данные локально.')));
     const input = JSON.parse(exportRequest.messages.find(({ role }) => role === 'user').content);
     assert.deepEqual(input.dependencies.map(({ id }) => id), ['ocr']);
+    assert.equal(input.updates[0].text, clarification);
     assert.equal(exportRequest.messages.some(({ role }) => role === 'tool'), false);
     assert.deepEqual(exportRequest.chat_template_kwargs, { enable_thinking: false });
     assert.equal(planning.length, 2);

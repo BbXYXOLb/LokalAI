@@ -1078,3 +1078,105 @@ test('отчёт Discovery в пустом проекте ведёт к созд
   assert.match(incomplete.integration.error, /answer\.jar/);
   assert.ok(require('../core/task-progress').progressSnapshot(incomplete).percent < 100);
 });
+
+test('Продолжи после блокировки и повторного открытия SQLite использует тот же этап и актуальные указания', async t => {
+  const parent = fs.mkdtempSync(path.join(tempRoot, 'lokalai-project-dialog-'));
+  const root = path.join(parent, 'project');
+  fs.mkdirSync(root);
+  const permissions = require('../core/workspace-permissions').createWorkspacePermissions(path.join(parent, 'permissions.json'));
+  const workspaceId = permissions.add(root);
+  const file = path.join(parent, 'history.sqlite');
+  let store = createStore(file);
+  t.after(() => { store.close(); fs.rmSync(parent, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, workspaceId);
+  permissions.set(workspaceId, { read: true, list: true, create: true });
+  const { projectIntent } = require('../core/orchestrator');
+  const { progressSnapshot } = require('../core/task-progress');
+  const writes = [];
+  const observed = [];
+  let plans = 0;
+  let service;
+  let first = true;
+  let live = false;
+  const open = () => createProjectOrchestration({
+    store, workspacePermissions: permissions, tools: (_, registry) => registry,
+    changed() { observed.push(progressSnapshot(store.getOrchestration(convId))); },
+    context: () => 131072, providers: () => ({ providers: [] }),
+    model: { async local(messages, opts) {
+      if (!opts.tools) {
+        plans++;
+        return { content: JSON.stringify({ tasks: [step('init'), step('research', ['init'])] }) };
+      }
+      const input = JSON.parse(messages.find(m => m.role === 'user').content);
+      const id = input.task.id;
+      if (messages.at(-1).role === 'tool') return { content: 'Проверено' };
+      if (id === 'research') {
+        if (first) {
+          first = false;
+          throw Object.assign(new Error('Нужны данные'), { code: 'PROJECT_NO_PROGRESS' });
+        }
+        assert.equal(input.updates[0].text, 'Используй локальные данные');
+        assert.equal(input.dependencies[0].id, 'init');
+        assert.ok(opts.tools.some(tool => tool.function.name === 'fs.read'));
+        assert.ok(!opts.tools.some(tool => ['terminal.run', 'web.search'].includes(tool.function.name)));
+        if (!live) {
+          live = true;
+          const run = service.get(convId);
+          service.projectMessage(convId, 'Исправь заголовок', 'live', run.id);
+          await assert.rejects(service.resume(convId), /уже выполняется/);
+          return { toolCalls: [{ id: 'old', name: 'fs.write', arguments: { path: 'research.txt', content: 'устарело' } }] };
+        }
+        assert.equal(input.updates[1].text, 'Исправь заголовок');
+        assert.equal(fs.existsSync(path.join(root, 'research.txt')), false);
+      }
+      writes.push(id);
+      return { toolCalls: [{ id, name: 'fs.write', arguments: { path: id + '.txt', content: 'Итог ' + id } }] };
+    } },
+  });
+  service = open();
+  await service.start({ convId, workspaceId, root, goal: 'Обработай материалы', config: settings({ mode: 'autonomous', attempts: 1 }), providers: [] });
+  const blocked = await service.resume(convId);
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(projectIntent(blocked, 'Продолжи выполнение текущего этапа'), 'resume');
+  assert.equal(projectIntent(blocked, 'Что такое Java?'), 'chat');
+  service.projectMessage(convId, 'Используй локальные данные', 'fix', blocked.id);
+  assert.ok(service.projectMessage(convId, 'Используй локальные данные', 'fix', blocked.id).duplicate);
+  store.close();
+  store = createStore(file);
+  service = open();
+  assert.equal(service.get(convId).updates.length, 1);
+  assert.equal(projectIntent(service.get(convId), 'Продолжи'), 'resume');
+  service.projectMessage(convId, 'Продолжи', 'retry', blocked.id);
+  const done = await service.resume(convId);
+  assert.equal(done.status, 'done', JSON.stringify(done.errors));
+  assert.equal(done.id, blocked.id);
+  assert.equal(plans, 1);
+  assert.deepEqual(writes, ['init', 'research']);
+  assert.ok(done.tasks[1].checkpoint.some(item => item.type === 'write'));
+  assert.ok(observed.some(item => item.percent === 50));
+  assert.equal(observed.at(-1).percent, 100);
+  assert.deepEqual(store.listMessages(convId).filter(m => m.role === 'user').map(m => m.content),
+    ['Используй локальные данные', 'Продолжи', 'Исправь заголовок']);
+});
+
+test('недоступная вспомогательная консультация передаёт запасной способ исполнителю', async t => {
+  const store = createStore(':memory:');
+  t.after(() => store.close());
+  const convId = store.createConversation();
+  const research = { ...advice('research'), optionalResearch: 'Использовать локальную документацию' };
+  const service = createOrchestrator({
+    store, plan: () => ({ tasks: [research, step('code', ['research'])] }),
+    baseline: () => ({}), verify: () => ({ checks: [] }),
+    execute(run, task, input) {
+      if (task.id === 'research') throw new Error('Провайдер недоступен');
+      assert.equal(input.alternatives[0].strategy, research.optionalResearch);
+      return { progress: true };
+    },
+  });
+  await service.start({ convId, goal: 'Проект', config: settings(), providers: ['deepseek'] });
+  const done = await service.resume(convId);
+  assert.deepEqual(done.tasks.map(task => task.status), ['skipped', 'done']);
+  assert.equal(require('../core/task-progress').progressSnapshot(done).percent, 100);
+  assert.throws(() => validatePlan({ tasks: [step('required', [], { optionalResearch: 'Пропустить' })] }, settings()), /optionalResearch/);
+});

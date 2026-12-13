@@ -181,6 +181,11 @@ function validatePlan(input, config, providers = [], root) {
       if (!file) throw new PlanValidationError(label, 'Файл контракта должен быть объявлен в files');
       return { kind: contract.kind, path: file, text: requiredText(contract.text, 500, 'фрагмент контракта') };
     });
+    if (entry.optionalResearch != null && (typeof entry.optionalResearch !== 'string' || !entry.optionalResearch.trim() ||
+        entry.optionalResearch.length > 500 || discovery || artifacts.length || contracts.length ||
+        checks.some(check => !['advice', 'exists'].includes(check.type)))) {
+      throw new PlanValidationError(field + '.optionalResearch', 'Допустимо только для вспомогательного исследования без обязательных результатов', entry.optionalResearch);
+    }
     const budgets = {};
     for (const key of ['context', 'output', 'steps']) {
       const value = entry[key] ?? config[key];
@@ -190,6 +195,7 @@ function validatePlan(input, config, providers = [], root) {
     return {
       id: entry.id, title: requiredText(entry.title, 120, 'название'), goal: requiredText(entry.goal, 800, 'цель этапа'),
       ...(entry.covers !== undefined ? { covers: list(entry.covers, 12, n => Number.isInteger(n) && n >= 1 && n <= 12, 'номера этапов ТЗ') } : {}),
+      ...(entry.optionalResearch ? { optionalResearch: entry.optionalResearch } : {}),
       model: entry.model, weight, priority: entry.priority, ...(discovery ? { discovery: true } : {}),
       dependencies: (() => {
         if (!Array.isArray(entry.dependencies) || entry.dependencies.length > config.maxTasks) {
@@ -228,11 +234,20 @@ function validatePlan(input, config, providers = [], root) {
 
 function chatIntent(goal) {
   const text = goal.trim();
-  if (/^(?:продолжи(?:те)? (?:предыдущую |текущую )?(?:задачу|работу|план|выполнение)|continue (?:the )?(?:previous |current )?(?:task|plan))[.!?]*$/iu.test(text)) return 'resume';
+  if (/^(?:пожалуйста,?\s+)?(?:продолжи(?:те|ть)?|возобнови(?:те)?|повтори(?:те)?\s+(?:этап|попытку)|continue|resume)(?=$|[\s.!?,:])/iu.test(text)) return 'resume';
   if (/^(?:привет(?:ствую)?|здравствуй(?:те)?|добрый (?:день|вечер)|доброе утро|как дела|что ты умеешь|hello|hi|how are you|what can you do)[.!?\s]*$/iu.test(text)) return 'conversation';
   if (/^(?:какие файлы|что (?:есть|лежит) в|покажи (?:список )?файл|перечисли файл|(?:создай|запиши|прочитай|открой) (?:один |текстовый )?файл|list (?:the )?files)/iu.test(text)) return 'action';
   if (/^(?:что|как|почему|объясни|what|how|why)(?:\s|[?!,:]|$)/iu.test(text)) return 'question';
   return null;
+}
+
+function projectIntent(run, text) {
+  if (!run?.tasks.length || !['blocked', 'paused', 'running'].includes(run.status)) return null;
+  const kind = chatIntent(text);
+  if (kind === 'resume') return kind;
+  if (/^(?:уточнен|ответ|исправлен|поправк|добавь|исправь|требован|используй|вместо|учти|сделай|нужно|не используй|change |add |use )/iu.test(text.trim())) return 'clarify';
+  if (kind === 'conversation' || kind === 'question' || /\?\s*$|^\/chat\s/iu.test(text.trim())) return 'chat';
+  return 'clarify';
 }
 
 function shouldPlan(mode, goal, compiledKind) {
@@ -307,6 +322,7 @@ function plannerPrompt(project, providerIds, hasTestCommand) {
     'Форма: {"decisions":[],"tasks":[{"id":"id","title":"...","goal":"...","priority":3,"weight":1,"model":"local","dependencies":[],"inputs":[],"files":["file.txt"],"artifacts":["file.txt"],"criteria":[{"type":"changed","path":"file.txt"}]}]}',
     'Сохрани все этапы, зависимости, критерии и конечные артефакты исходного ТЗ. Если объединяешь этапы, укажи для каждого действия covers:[1,2] с реальными номерами этапов ТЗ. Отчёт об обследовании является промежуточным результатом разработки.',
     'Сборочные файлы (JAR, APK, EXE и другие бинарные результаты) должна создавать разрешённая команда проверки. Не записывай их как текст. В artifacts указывай исходники.',
+    'Только вспомогательному исследованию без артефактов и контрактов (критерий advice или exists) можно задать optionalResearch — строку с конкретным запасным способом для зависимого локального этапа. Обязательные этапы ТЗ пропускать нельзя.',
     'weight — относительный вес результата от 1 до 100. Используй больший вес для этапов с более существенным результатом.',
     'Локальные инструменты читают рабочую папку проекта и записывают только перечисленные артефакты. Поддерживаемые проверки: exists, changed, contains (text), json, javascript (синтаксис скрипта). Для создания или изменения используй changed. ',
     hasTestCommand ? 'Используй {"type":"test"} для проверки командой, заданной пользователем. Перечисляй в files входы тестирования.' : '',
@@ -333,11 +349,15 @@ function taskInput(run, task) {
       artifacts: task.artifacts, criteria: task.criteria, contracts: task.contracts || [] },
     dependencies: run.tasks.filter((item) => task.dependencies.includes(item.id)).map(({ id, result, artifacts, contracts, criteria }) => ({ id, result, artifacts, contracts: contracts || [], criteria })),
     previousError: task.error,
+    updates: run.updates || [],
+    alternatives: run.tasks.filter(item => item.status === 'skipped' && task.dependencies.includes(item.id))
+      .map(item => ({ id: item.id, reason: item.error, strategy: item.optionalResearch })),
   };
 }
 
 function createOrchestrator({ store, plan, execute, verify, baseline, revalidate, integrate, prepare, failure = (error) => ({ message: String(error.message), code: error.code }), changed = () => {} }) {
   const active = new Map();
+  const settled = task => task.status === 'done' || task.status === 'skipped';
   const save = (run) => {
     run.lastActivityAt = Date.now();
     store.saveOrchestration(run);
@@ -405,7 +425,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       providerRequests: submissionId && previous?.submissionId === submissionId ? previous.providerRequests || 0 : 0,
       providerTokens: submissionId && previous?.submissionId === submissionId ? previous.providerTokens || 0 : 0,
       providerTokenReports: submissionId && previous?.submissionId === submissionId ? previous.providerTokenReports || 0 : 0 };
-    active.set(convId, new Map());
+    active.set(convId, { jobs: new Map() });
     try {
       save(run);
     } catch (error) {
@@ -457,9 +477,15 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       }
       save(run);
       phase = 'stage-execution';
+      const revision = run.updates?.length || 0;
       const response = await execute(run, task, taskInput(run, task), signal, () => save(run));
       if (cancelled()) return;
       task.tokens += response.tokens || 0;
+      if (task.model === 'local' && revision !== (run.updates?.length || 0)) {
+        task.status = 'pending';
+        task.retryFrom = task.attempts;
+        return;
+      }
       task.status = 'verifying';
       task.verificationPending = response.progress === true;
       if (response.finding) task.pendingFinding = response.finding;
@@ -482,6 +508,11 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         if (detail.tokens) task.tokens += detail.tokens;
       }
       if (!cancelled()) {
+        if (error.code === 'PROJECT_INPUT_CHANGED') {
+          task.status = 'pending';
+          task.retryFrom = task.attempts;
+          return;
+        }
         if (error.blocker) task.blocker = error.blocker;
         task.diagnostic = failure(error, phase, run);
         task.error = task.diagnostic.message;
@@ -513,8 +544,21 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     }
   }
 
+  function useAlternative(run, task) {
+    if (task.status !== 'blocked' || !task.optionalResearch || task.covers?.length) return false;
+    const consumers = run.tasks.filter(item => item.dependencies.includes(task.id));
+    if (!consumers.length || !consumers.every(item => item.model === 'local' && item.artifacts.length && !item.optionalResearch)) return false;
+    // Explicit specification stages still need a mandatory owner for every objective.
+    if (run.specification.stages.length && !run.specification.stages.every((_, index) =>
+      run.tasks.some(item => !item.optionalResearch && !item.preliminary && item.covers?.includes(index + 1)))) return false;
+    task.status = 'skipped';
+    delete task.blocker;
+    run.progressRevision = task.title + ' · выбран запасной способ: ' + task.optionalResearch;
+    return true;
+  }
+
   function dependenciesDone(run, task) {
-    return task.dependencies.every((id) => run.tasks.find((candidate) => candidate.id === id)?.status === 'done');
+    return task.dependencies.every(id => run.tasks.some(candidate => candidate.id === id && settled(candidate)));
   }
 
   function clearPreflight(task) {
@@ -542,7 +586,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     if (active.has(convId)) throw new Error('Проверка уже выполняется или проект активен');
     const run = get(convId);
     if (!run?.tasks.length || run.status === 'cancelled') throw new Error('Нет плана для проверки');
-    active.set(convId, new Map());
+    active.set(convId, { jobs: new Map() });
     try {
       const probes = new Map();
       let resolved = false;
@@ -584,7 +628,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     const remaining = deadlineAt ? deadlineAt - Date.now() : 0;
     const deadline = autonomous ? (remaining <= 0 ? AbortSignal.abort() : AbortSignal.timeout(remaining)) : null;
     if (deadline) signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    active.set(convId, running);
+    active.set(convId, { run, jobs: running });
     try {
       if (autonomous) {
         run.backgroundActive = true;
@@ -603,7 +647,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         }
       }
       for (const task of run.tasks.filter((item) => item.status === 'paused' && item.recoverable)) {
-        if (signal?.aborted || task.dependencies.some((id) => !run.tasks.some((dep) => dep.id === id && dep.status === 'done'))) continue;
+        if (signal?.aborted || !dependenciesDone(run, task)) continue;
         try {
           if (!task.verificationPending || !task.baseline) {
             task.status = canRetry(run, task) ? 'pending' : 'blocked';
@@ -639,6 +683,9 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       const probes = new Map();
       let continuationTried = false;
       while (!signal?.aborted) {
+        for (const task of run.tasks) {
+          if (useAlternative(run, task)) save(run);
+        }
         const ready = run.tasks.filter((task) => task.status === 'pending' &&
           dependenciesDone(run, task))
           .sort((a, b) => b.priority - a.priority);
@@ -648,6 +695,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           const sameKind = runningTasks.filter((job) => (job.task.model === 'local') === (task.model === 'local')).length;
           if (sameKind >= limit) continue;
           if (!await preflight(run, task, signal, probes)) {
+            useAlternative(run, task);
             save(run);
             continue;
           }
@@ -659,6 +707,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           job.promise = work(run, task, cancellation, signal).finally(() => running.delete(task.id));
         }
         if (!running.size) {
+          if (ready.some(task => task.status === 'skipped')) continue;
           const discovery = run.tasks.findLast((task) => task.preliminary && task.status === 'done');
           if (continuationTried || !discovery || run.tasks.some((task) => !task.preliminary && task.model === 'local') || !run.tasks.every(({ status }) => status === 'done')) break;
           continuationTried = true;
@@ -689,7 +738,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         }
         await Promise.race([...running.values()].map(({ promise }) => promise));
       }
-      if (!signal?.aborted && run.integration?.code !== 'PLAN_CONTINUATION_FAILED' && integrate && run.tasks.every((task) => task.status === 'done')) {
+      if (!signal?.aborted && run.integration?.code !== 'PLAN_CONTINUATION_FAILED' && integrate && run.tasks.every(settled)) {
         try {
           const previousIntegration = run.integration;
           run.integration = { ...previousIntegration, status: 'verifying' };
@@ -703,13 +752,14 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       for (const { controller } of running.values()) controller.abort();
       throw error;
     } finally {
+      delete active.get(convId).run;
       await Promise.allSettled([...running.values()].map(({ promise }) => promise));
       active.delete(convId);
       stopClock(run);
       delete run.backgroundActive;
       delete run.backgroundDeadlineAt;
       if (deadline?.aborted) run.stopReason = 'time-limit';
-      run.status = !signal?.aborted && run.tasks.some(task => !task.preliminary) && run.tasks.every((task) => task.status === 'done') &&
+      run.status = !signal?.aborted && run.tasks.some(task => !task.preliminary) && run.tasks.every(settled) &&
         (!integrate || run.integration?.status === 'done') ? 'done' :
         signal?.aborted || run.tasks.some((task) => task.status === 'paused') ? 'paused' : 'blocked';
       save(run);
@@ -802,8 +852,51 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     return run;
   }
 
+  function retryStage(run, task) {
+    task.status = task.verificationPending && task.baseline ? 'paused' : 'pending';
+    if (task.status === 'paused') task.recoverable = true;
+    task.retryFrom = task.attempts;
+    if (task.blocker) run.readinessResolved = true;
+    delete task.blocker;
+    delete task.preflightBlocked;
+  }
+
+  function projectMessage(convId, text, requestId, expectedId) {
+    const live = active.get(convId)?.run;
+    if (!live && active.has(convId)) throw new Error('План обновляется. Повторите уточнение после проверки.');
+    const run = live || get(convId);
+    if (textError(text)) throw new Error('Проверьте текст сообщения');
+    const kind = projectIntent(run, text);
+    if (!kind || kind === 'chat' || run.id !== expectedId) throw new Error('Проверьте текущий проект и сообщение');
+    if (requestId != null && (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{1,80}$/.test(requestId))) throw new Error('Некорректный ID сообщения');
+    if (requestId && store.hasSubmission(convId, requestId)) return { duplicate: true, run };
+    const task = live ? run.tasks.find(item => item.model === 'local' && item.status === 'running') :
+      run.tasks.find(item => ['blocked', 'paused'].includes(item.status) && dependenciesDone(run, item));
+    if (!live && !task && !run.tasks.some(item => item.status === 'pending') && kind === 'clarify' && !run.tasks.some(item => item.preliminary)) {
+      throw new Error('Все этапы уже выполнены. Дополните план в редакторе перед продолжением.');
+    }
+    if (live && !task) throw new Error('Дождитесь начала выполнения локального этапа');
+    const hasUpdate = kind !== 'resume' || !/^(?:продолжи(?:те|ть)?|возобнови|continue|resume)[.!?]*$/iu.test(text.trim());
+    const next = { ...run, lastActivityAt: Date.now() };
+    if (hasUpdate) next.updates = [...(run.updates || []), { text, taskId: task?.id, at: next.lastActivityAt }];
+    if (requestId) next.lastProjectRequest = requestId;
+    if (!live && kind === 'resume' && task) {
+      const target = { ...task };
+      retryStage(next, target);
+      next.tasks = run.tasks.map(item => item === task ? target : item);
+      next.status = 'paused';
+    }
+    let receipt;
+    if (live) receipt = hasUpdate ? 'Уточнение принято для текущего этапа.' : 'Этап уже выполняется.';
+    else if (kind === 'clarify') receipt = 'Уточнение сохранено в плане. Для выполнения напишите «Продолжи».';
+    store.saveProjectMessage(next, { role: 'user', content: text, meta: { requestId, projectId: run.id, kind } }, receipt);
+    Object.assign(run, next);
+    changed(convId);
+    return { run, receipt };
+  }
+
   function modify(convId, taskId, action) {
-    const current = active.get(convId);
+    const current = active.get(convId)?.jobs;
     if (current) {
       if (action !== 'pause' || !current.has(taskId)) throw new Error('Проект выполняется');
       current.get(taskId).controller.abort(Object.assign(new Error('Этап приостановлен'), { code: 'STAGE_PAUSE' }));
@@ -820,19 +913,14 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       if (action === 'pause') pause(task, false);
       else {
         if (!['paused', 'blocked'].includes(task.status)) throw new Error('Этап не требует повторного запуска');
-        task.status = task.verificationPending && task.baseline ? 'paused' : 'pending';
-        if (task.status === 'paused') task.recoverable = true;
-        task.retryFrom = task.attempts;
-        if (task.blocker) run.readinessResolved = true;
-        delete task.blocker;
-        delete task.preflightBlocked;
+        retryStage(run, task);
       }
       run.status = 'paused';
     }
     save(run);
   }
 
-  return { get, start, resume, edit, modify, increaseBudget, setIntegrationCommand, setProgressLimits, recheck };
+  return { get, start, resume, edit, modify, projectMessage, increaseBudget, setIntegrationCommand, setProgressLimits, recheck };
 }
 
-module.exports = { checkCoverage, settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };
+module.exports = { checkCoverage, settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, projectIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };
