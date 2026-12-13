@@ -11,7 +11,7 @@ const voiceService = require('./voice');
 const intent = require('../core/intent');
 const { newProject, legacyFolder, bindLegacy } = require('./project-binding');
 const { specification, settings: orchestrationSettings, projectBudget, chatIntent, projectIntent, shouldPlan } = require('../core/orchestrator');
-const { createProjectOrchestration, sandboxRoot, access: projectAccess, discover: discoverAndroid } = require('./project-orchestration');
+const { agentObserver, createProjectOrchestration, sandboxRoot, access: projectAccess, discover: discoverAndroid } = require('./project-orchestration');
 const engine = require('../core/engine');
 const profileStore = require('../core/engine-profile-store');
 const { validate: validateEngineProfile } = require('../core/engine-profiles');
@@ -374,7 +374,7 @@ function dialogueTaskData({ convId, scope } = {}) {
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
 // задачи + стриминг финального ответа. Возвращает объект результата
 // (та же форма, что и chat:send для агентного пути).
-async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null, controller = new AbortController(), activity = workspace.turn(convId), profile, delegationCount = 0, projectFallback, restoredStrategy, modelLabel = provider?.model || config.getConfig().engine.modelId }) {
+async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null, controller = new AbortController(), activity = workspace.turn(convId), profile, delegationCount = 0, projectId, projectFallback, restoredStrategy, modelLabel = provider?.model || config.getConfig().engine.modelId }) {
   currentAbort = controller;
   const t0 = Date.now();
   try {
@@ -493,7 +493,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         summarizer: makeSummarizer(controller.signal, activity, provider, gen),
       } : null,
       onCheckpoint: gen.checkpoints && convId ? (messages) => {
-        saveAgentResume(convId, { prompt, remoteSafe, profile, history: messages, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: 'checkpoint', limit: gen.steps, at: Date.now() });
+        saveAgentResume(convId, { prompt, projectId, remoteSafe, profile, history: messages, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: 'checkpoint', limit: gen.steps, at: Date.now() });
       } : undefined,
       onCompressed: (s) => {
         if (store && convId && s) {
@@ -528,7 +528,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     }
     const resumable = r.reason === 'approval-required' || gen.checkpoints && (isResumableReason(r.reason) || (['llm-error', 'aborted'].includes(r.reason) && !!loadAgentResume(convId, remoteSafe)));
     if (resumable && Array.isArray(r.history) && r.history.length) {
-      saveAgentResume(convId, { prompt, remoteSafe, profile, history: r.history, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
+      saveAgentResume(convId, { prompt, projectId, remoteSafe, profile, history: r.history, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
     } else if (r.reason === 'done') {
       deleteAgentResume(convId);
     }
@@ -631,8 +631,6 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     if (controller.signal.aborted) return { ok: false, aborted: true, error: 'остановлено', convId };
     const diagnostic = diagnose(e, e.phase || 'submission', { convId });
     return { ok: false, error: diagnostic.message, diagnostic, convId };
-  } finally {
-    if (currentAbort === controller) currentAbort = null;
   }
 }
 
@@ -826,6 +824,7 @@ function registerIpc() {
         const error = await shell.openPath(target.root);
         if (error) throw new Error(error);
       }
+      if (input.action && input.action !== 'open') publish('project:changed', { convId });
       return projectState();
     } catch (error) {
       const diagnostic = diagnose(error, 'workspace', { convId: input.action === 'bind' || input.activate ? convId : null });
@@ -1411,8 +1410,7 @@ function registerIpc() {
     return { ok: true, active, entries, appliedChanged, id, imported };
   });
 
-  const chatSendHandler = async (payload, controller, convId, remoteSafe, routed) => {
-    const activity = workspace.turn(convId);
+  const chatSendHandler = async (payload, controller, convId, remoteSafe, routed, activity = workspace.turn(convId)) => {
     try {
       const lan = !routed && useRemoteChat(remoteSafe);
       const external = routed && routed.id !== 'local';
@@ -1631,8 +1629,6 @@ function registerIpc() {
       if ([engineHttp.code, 'INPUT_BUDGET'].includes(e.code)) return { ok: false, code: e.code, error: e.message, convId };
       const diagnostic = diagnose(e, e.phase || 'submission', { convId });
       return { ok: false, error: diagnostic.message, diagnostic, convId };
-    } finally {
-      if (currentAbort === controller) currentAbort = null;
     }
   };
 
@@ -1679,16 +1675,25 @@ function registerIpc() {
       return { ok: false, error: diagnostic.message, diagnostic };
     }
   });
+  function snapshot(run) {
+    const view = progressSnapshot(run);
+    if (run?.id && !['done', 'cancelled', 'answered'].includes(run.status) &&
+        (run.workspaceId ?? null) !== projectPermissions.chat(run.convId).active) {
+      view.workspaceWarning = 'Выбрана другая папка. Для продолжения вернитесь к рабочей папке этого плана.';
+    }
+    return view;
+  }
+
   handle('project:progress', (evt, input) => {
     if (!fromMainFrame(evt) || remoteConversation(currentConvId) || !projectOrchestration) return {};
     return {
       convId: currentConvId,
-      current: progressSnapshot(projectOrchestration.get(currentConvId)),
+      current: snapshot(projectOrchestration.current(currentConvId)),
       background: input?.background ? (store?.listConversations() || [])
         .filter(({ id }) => !remoteConversation(id))
         .map(({ id }) => store.getOrchestration(id))
-        .filter((run) => run?.config.mode === 'autonomous' && !['done', 'cancelled'].includes(run.status))
-        .map(progressSnapshot) : [],
+        .filter((run) => run?.config.mode === 'autonomous' && !['done', 'cancelled', 'answered'].includes(run.status))
+        .map(run => snapshot(projectOrchestration.get(run.convId))) : [],
     };
   });
   handle('process:output', (evt, input) => {
@@ -1709,7 +1714,7 @@ function registerIpc() {
     if (run?.workspaceKind === 'sandbox' && !run.workspaceId) {
       try { legacyRoot = legacyFolder(run, sandboxRoot()); } catch { /* Missing or inaccessible. */ }
     }
-    return { ok: true, run, legacyRoot, progress: progressSnapshot(run), budget: run ? projectBudget(run) : null, active: runningProject?.convId === currentConvId };
+    return { ok: true, run, legacyRoot, progress: snapshot(run), budget: run ? projectBudget(run) : null, active: runningProject?.convId === currentConvId };
   });
   handle('project:control', async (evt, input) => {
     const convId = currentConvId;
@@ -1805,6 +1810,9 @@ function registerIpc() {
         return await telegramGate.gate(() => chatSendHandler({ ...payload, projectQuestion: true },
           controller, convId, remoteSafe, routed), { signal: controller.signal });
       }
+      if ((localText || routed?.id === 'local') && savedRun?.tasks.length && !['done', 'cancelled'].includes(savedRun.status)) {
+        return { ok: false, projectPlan: true, error: 'В этом чате уже есть план. Продолжите его или откройте новый чат.', convId };
+      }
       if (localText && !payload.attachments?.length && chatIntent(last.content) === 'resume' && loadAgentResume(convId, remoteSafe)) {
         return await telegramGate.gate(() => continueAgent(convId, controller, last.content, payload.requestId),
           { signal: controller.signal });
@@ -1821,7 +1829,13 @@ function registerIpc() {
           return { ok: false, convId, error: diagnostic.message, diagnostic, canRetry: error?.phase !== 'started' && error.code !== 'PROJECT_PLAN_EXISTS' };
         }
       }
-      const handle = () => chatSendHandler(payload, controller, convId, remoteSafe, routed);
+      if (localText && payload.projectFallback && savedRun?.status === 'error' && !savedRun.tasks.length &&
+          savedRun.goal === last.content && savedRun.planningAttempts?.length) {
+        return await telegramGate.gate(() => fallbackAgent(savedRun, controller, payload, last), { signal: controller.signal });
+      }
+      const handle = () => remoteSafe || !projectOrchestration || (savedRun?.tasks.length && !['done', 'cancelled'].includes(savedRun.status))
+        ? chatSendHandler(payload, controller, convId, remoteSafe, routed)
+        : trackedTurn(convId, null, activity => chatSendHandler(payload, controller, convId, remoteSafe, routed, activity));
       const r = (routed ? routed.id !== 'local' : useRemoteChat(remoteSafe)) ? await handle() : await telegramGate.gate(handle, { signal: controller.signal });
       lastChatResult = r; // Phase 4: --agent-verify читает результат на main-стороне
       return r;
@@ -1926,16 +1940,31 @@ function registerIpc() {
       'Продолжи выполнение задания с места остановки (причина: ' +
       (state.reason || 'max-steps') +
       '). Не повторяй уже выполненные шаги; доделай задание и дай краткий итог.';
-    return runAgentTurn({ convId, prompt, history: state.history, remoteSafe, controller, profile: state.profile, delegationCount: state.providerRequests || 0, restoredStrategy: state.strategyState });
+    const execute = (activity, run) => {
+      const projectFallback = state.projectId ? projectAccess(run, projectPermissions) : undefined;
+      projectFallback?.check('.', 'list');
+      return runAgentTurn({ convId, prompt, history: state.history, remoteSafe, controller, activity,
+        projectId: state.projectId, projectFallback, provider: projectFallback ? null : provider,
+        profile: state.profile, delegationCount: state.providerRequests || 0, restoredStrategy: state.strategyState });
+    };
+    return remoteSafe || !projectOrchestration ? execute() : trackedTurn(convId, state.projectId, execute);
   }
   handle('agent:continue', async () => {
     if (browserChanging || remoteChanging || ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь применения настроек' };
     const convId = currentConvId;
-    if (!remoteConversation(convId) && projectIntent(projectOrchestration?.get(convId), 'Продолжи')) {
-      return { ok: false, error: 'Продолжите выполнение через план проекта', convId };
-    }
     if (useRemoteChat(remoteConversation(convId))) return { ok: false, error: 'Remote control поддерживает текстовый чат', convId };
     if (currentAbort) return { ok: false, error: 'Локальный запрос уже выполняется', convId };
+    const plan = !remoteConversation(convId) && projectOrchestration?.get(convId);
+    if (plan && projectIntent(plan, 'Продолжи')) {
+      try {
+        projectAccess(plan, projectPermissions).check('.', 'list');
+        projectOrchestration.projectMessage(convId, 'Продолжи', randomUUID(), plan.id);
+        return await resumeProject(convId);
+      } catch (error) {
+        const diagnostic = diagnose(error, 'recovery', { convId });
+        return { ok: false, error: diagnostic.message, diagnostic, convId };
+      }
+    }
     const controller = new AbortController();
     currentAbort = controller;
     activeProjectTurn = convId;
@@ -2262,6 +2291,23 @@ function projectReport(run) {
     typeof detail === 'string' ? detail : detail?.error].filter(Boolean).join('\n');
 }
 
+function trackedTurn(convId, projectId, execute) {
+  return projectOrchestration.agentTurn(convId, projectId, (run, save) =>
+    execute(workspace.turn(convId, agentObserver(run, save)), run));
+}
+
+async function fallbackAgent(run, controller, payload, last) {
+  const { convId } = run;
+  if (remoteConversation(convId)) return { ok: false, error: 'Доступ к рабочей директории изменился', convId };
+  const scope = projectAccess(run, projectPermissions);
+  scope.check('.', 'list');
+  const prompt = last.content + (run.constraints ? '\nОграничения проекта: ' + run.constraints : '');
+  const result = await trackedTurn(convId, run.id, activity => runAgentTurn({ convId, prompt,
+    history: payload.messages.slice(0, payload.messages.lastIndexOf(last)), activity, projectId: run.id,
+    provider: null, controller, profile: payload.profile, projectFallback: scope }));
+  return { ...result, projectPlan: true, projectFallback: true };
+}
+
 async function projectRun(convId, controller, execute, fallback) {
   const status = { convId, controller, cancel: false };
   runningProject = status;
@@ -2274,7 +2320,8 @@ async function projectRun(convId, controller, execute, fallback) {
     if (fallback && run.status === 'error' && run.diagnostic?.code !== 'PROJECT_BUDGET' &&
         !run.tasks.length && run.planningAttempts?.length && !controller.signal.aborted) {
       const result = await fallback(run);
-      return { ...result, projectPlan: true, projectFallback: true };
+      if (status.cancel) projectOrchestration.modify(convId, null, 'cancel-project');
+      return result;
     }
     const content = projectReport(run);
     diagnosticLog.write('INFO', { component: 'Task Orchestrator', phase: 'completion', taskId: run.id, convId, reason: run.status });
@@ -2373,15 +2420,7 @@ async function projectFromChat(convId, last, controller, preferences, payload, t
       thinking: generation.resolve(config.getConfig(), payload.profile, currentSlotContext).thinking });
     return run.tasks.length && (options.autoContinue || options.mode === 'autonomous') && !controller.signal.aborted
       ? projectOrchestration.resume(convId, controller.signal).catch((error) => { throw Object.assign(error, { phase: error.phase || 'started' }); }) : run;
-  }, preferences.mode === 'auto' ? async (run) => {
-    if (remoteConversation(convId)) return { ok: false, error: 'Доступ к рабочей директории изменился', convId };
-    const fallbackScope = projectAccess(run, projectPermissions);
-    fallbackScope.check('.', 'list');
-    const index = payload.messages.lastIndexOf(last);
-    const prompt = last.content + (preferences.constraints ? '\nОграничения проекта: ' + preferences.constraints : '');
-    return runAgentTurn({ convId, prompt, history: payload.messages.slice(0, index),
-      provider: null, controller, profile: payload.profile, projectFallback: fallbackScope });
-  } : undefined);
+  }, preferences.mode === 'auto' ? run => fallbackAgent(run, controller, payload, last) : undefined);
 }
 
 function initDb() {

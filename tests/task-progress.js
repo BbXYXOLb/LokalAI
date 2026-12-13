@@ -103,3 +103,61 @@ test('parallel stages retain separate activity and interrupted work resumes paus
     await running;
   }
 });
+
+test('fallback owns the submission through 67 calls, approval, tool refusal and restart', async () => {
+  const { agentObserver } = require('../main/project-orchestration');
+  let state;
+  const store = { saveOrchestration(run) { state = JSON.stringify(run); }, getOrchestration() { return JSON.parse(state); } };
+  const id = 'failed-plan';
+  const chat = 'current';
+  store.saveOrchestration({ convId: chat, id, goal: 'Разработка', tasks: [], config: { mode: 'auto' },
+    diagnostic: { message: 'invalid' }, errors: ['invalid'], status: 'error', specification: { stages: ['A', 'B'] } });
+  const engine = createOrchestrator({ store });
+  let interrupted;
+  await engine.agentTurn(chat, id, async (run, save) => {
+    const observe = agentObserver(run, save);
+    const progress = () => progressSnapshot(engine.current(chat));
+    for (let i = 0; i < 67; i++) observe('model', { state: 'running' });
+    observe('tool', { id: 1, name: 'terminal.run', state: 'running' });
+    observe('tool', { id: 1, name: 'terminal.run', state: 'approval' });
+    assert.equal(progress().waiting, true);
+    interrupted = state;
+    await assert.rejects(engine.agentTurn(chat, null, () => {}), /уже выполняется/);
+    observe('tool', { id: 1, name: 'terminal.run', state: 'executing' });
+    assert.equal(progress().waiting, false);
+    observe('tool', { id: 1, name: 'terminal.run', state: 'error' });
+    assert.equal(progress().steps, 67);
+    assert.equal(progress().status, 'running');
+    assert.equal(progress().percent, null);
+    assert.deepEqual(progress().errors, []);
+    return { resumable: true };
+  });
+  assert.equal(engine.get(chat).status, 'paused');
+  state = interrupted;
+  const restart = createOrchestrator({ store });
+  assert.equal(restart.get(chat).status, 'paused');
+  assert.equal(progressSnapshot(restart.current(chat)).waiting, false);
+  await assert.rejects(restart.agentTurn(chat, 'other', () => {}), /изменилось/);
+  await restart.agentTurn(chat, id, async () => ({ ok: true }));
+  assert.equal(restart.get(chat).status, 'answered');
+  assert.equal(restart.get(chat).telemetry.steps, 67);
+  assert.equal(restart.get(chat).planningDiagnostic.message, 'invalid');
+});
+
+test('partial progress checks real output and revokes evidence on rewrite', t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { refreshEvidence } = require('../main/project-orchestration');
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'evidence-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const scope = { root, check: file => path.resolve(root, file) };
+  const task = stage('a', { baseline: {}, status: 'running', criteria: [
+    { type: 'json', path: 'a.txt' }, { type: 'test' },
+  ] });
+  const run = { status: 'running', tasks: [task], telemetry: { steps: 67 } };
+  for (const [content, expected] of [['{', 0], ['{}', 50], ['{', 0]]) {
+    fs.writeFileSync(scope.check('a.txt'), content);
+    refreshEvidence(scope, task, 'a.txt');
+    assert.equal(progressSnapshot(run).percent, expected);
+  }
+});

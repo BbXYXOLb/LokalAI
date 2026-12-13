@@ -261,7 +261,6 @@ $('#process-load').onclick = () => run(async () => {
 subscribe('workspace:event', ({ convId, entry }) => {
   if (!activeTurn || convId !== conversation) return;
   telemetry.ingest(entry);
-  trackOrdinaryProgress(entry);
   if (activeTurn.stopping) return;
   if (entry.kind === 'retry') status(entry.error + ' · повтор ' + (entry.attempt ?? '—'));
   else if (entry.kind === 'tool' && entry.state === 'approval') status('Ожидается подтверждение');
@@ -496,7 +495,7 @@ async function voiceCommand(text, spoken = true) {
       if (resumable) return send(true);
       return say('Нет задачи, доступной для продолжения.');
     }
-    if (project?.status === 'running' || project?.status === 'planning') {
+    if (project?.id && (project.status === 'running' || project.status === 'planning')) {
       return projectControl('pause-project');
     }
     if (activeTurn || compilingIntent) window.api.send('chat:abort');
@@ -543,10 +542,7 @@ async function send(continuation = false, retry, approvedIntent = false) {
       'Вложение «' + file.name + '» (данные пользователя)\n' + file.text),
   ].filter(Boolean).join('\n\n');
   const previews = files.filter((file) => file.src).map(({ name, src }) => ({ name, src }));
-  const started = { message: null, stopping: false,
-    progress: { status: 'running', stages: [], percent: null, errors: [], steps: 0, calls: 0, retries: 0,
-      startedAt: Date.now(), activity: { kind: 'preparing' } },
-  };
+  const started = { message: null, stopping: false };
   activeTurn = started;
   telemetry.begin();
   scheduleTaskProgress();
@@ -950,11 +946,13 @@ $('#provider-test').onclick = () => run(() => testProvider(false));
 $('#provider-test-abort').onclick = () => run(() => invoke('models:abort-test'));
 
 const projectStates = {
+  answered: 'Агент ответил без проверенного плана',
   planning: 'Планирование', pending: 'Ожидает', running: 'Выполняется', verifying: 'Проверяется',
   skipped: 'Пропущен · выбран запасной способ', paused: 'Приостановлен', done: 'Завершён', error: 'Ошибка', blocked: 'Заблокирован', cancelled: 'Отменён',
 };
 let shownPlan;
 let planRefreshPending = false;
+let planDirty = false;
 function showProjectSettings(result) {
   const form = $('#orchestration-settings');
   const bound = $('#orchestration-workspace');
@@ -990,6 +988,8 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
       : plan.status === 'planning' ? '' : ' · Этапы не запускались') + ' · Планировщик ' +
       (plan.plannerUsed || plan.config.planner) + (plannerFallback ? ' · Выбран ' + (plan.plannerRequested || plan.config.planner) + ' · ' + plannerFallback : '') + (plan.stopReason === 'time-limit' ? ' · Достигнут лимит времени' : '') + (typeof lastError === 'string' ? ' · ' + lastError : '')
     : 'В этом диалоге пока нет плана';
+  if (progress?.waiting) $('#orchestration-progress').textContent += ' · Ожидание подтверждения';
+  if (progress?.workspaceWarning) $('#orchestration-progress').textContent += ' · ' + progress.workspaceWarning;
   if (plan?.buildArtifacts?.length) $('#orchestration-progress').textContent += ' · Артефакты сборки — ' + plan.buildArtifacts.join(', ');
   const number = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
   const local = $('#orchestration-budget');
@@ -1134,9 +1134,18 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
   if (open) [...document.querySelectorAll('[data-task-action]')].find((button) => button.dataset.taskAction === open)?.focus();
 }
 async function refreshProjectPlan() {
-  if ($('#page-project-plan').hidden || planRefreshPending) return;
+  if ($('#page-project-plan').hidden) return;
+  planDirty = true;
+  if (planRefreshPending) return;
   planRefreshPending = true;
-  try { drawProjectPlan(await invoke('project:plan')); } finally { planRefreshPending = false; }
+  try {
+    while (planDirty && !$('#page-project-plan').hidden) {
+      planDirty = false;
+      const requested = conversation;
+      const view = await invoke('project:plan');
+      if (requested === conversation && !planDirty) drawProjectPlan(view);
+    }
+  } finally { planRefreshPending = false; }
 }
 async function projectControl(action, payload = {}) {
   const output = $('#orchestration-control-status');
@@ -1162,9 +1171,9 @@ function speakProjectProgress(project) {
     if (project.status === 'paused') return speak('Задача приостановлена.', 'paused');
     if (project.status === 'done') return speak('Задача завершена.', 'done');
   }
-  const waiting = (item) => item.stages.some(({ status, activity }) => status === 'approval' || activity?.kind === 'approval');
+  const waiting = (item) => item.waiting || item.stages.some(({ status, activity }) => status === 'approval' || activity?.kind === 'approval');
   if (waiting(project) && !waiting(previous)) return speak('Требуется подтверждение в LokalAI.', 'approval');
-  if (project.errors.length && JSON.stringify(project.errors.at(-1)) !== JSON.stringify(previous.errors.at(-1))) {
+  if (['blocked', 'error'].includes(project.status) && project.errors.length && JSON.stringify(project.errors.at(-1)) !== JSON.stringify(previous.errors.at(-1))) {
     return speak('В проекте обнаружена ошибка. Подробности в панели прогресса.', 'error');
   }
   if (project.completed > previous.completed) speak('Этап проекта завершён.', 'stage');
@@ -1172,23 +1181,6 @@ function speakProjectProgress(project) {
 const progressClock = setInterval(() => {
   if (!$('#inspect-progress').hidden && !$('#inspector').hidden) window.TaskProgress.tick($('#task-progress-panel'));
 }, 1000);
-
-function trackOrdinaryProgress(entry) {
-  const view = activeTurn.progress;
-  if (!view) return;
-  if (entry.kind === 'model') {
-    if (entry.state === 'running' && !entry.summary) view.steps++;
-    view.activity = { kind: entry.state === 'running' ? 'generation' : entry.state === 'error' ? 'model-error' : 'analysis' };
-  } else if (entry.kind === 'tool') {
-    if (entry.state === 'running') view.calls++;
-    view.activity = { kind: entry.state === 'approval' ? 'approval' : entry.state === 'running' ? 'tool' : 'analysis', name: entry.name };
-  } else if (entry.kind === 'retry') {
-    view.retries++;
-    view.activity = { kind: 'retry' };
-  } else return;
-  view.lastActivityAt = entry.at;
-  scheduleTaskProgress();
-}
 
 function clearTaskProgress() {
   $('#chat-task-progress').hidden = true;
@@ -1208,16 +1200,14 @@ function scheduleTaskProgress() {
       const background = !$('#page-tasks').hidden;
       try {
         const view = remote ? {} : await invoke('project:progress', { background });
-        if (requested !== conversation || remote) return;
+        if (requested !== conversation || remote || view.convId !== requested) return;
         const project = view.current;
         const clarify = $('#btn-clarify');
         clarify.hidden = project?.status !== 'running' || !project.stages.some(stage => ['running', 'retrying'].includes(stage.status));
         clarify.dataset.project = project?.id || '';
         clarify.dataset.chat = requested;
         speakProjectProgress(project);
-        const live = activeTurn?.progress;
-        const current = live && (!project || ['done', 'cancelled'].includes(project.status))
-          ? { ...live, elapsedMs: Date.now() - live.startedAt } : project;
+        const current = project;
         const chatProgress = $('#chat-task-progress');
         chatProgress.hidden = !current;
         chatProgress.replaceChildren(...(current ? [window.TaskProgress.compact(current)] : []));

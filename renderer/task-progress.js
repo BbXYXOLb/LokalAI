@@ -2,6 +2,7 @@
 
 window.TaskProgress = (() => {
   const statuses = {
+    answered: 'Агент ответил без проверенного плана',
     planning: 'Составляется план', pending: 'Ожидает', running: 'Выполняется',
     skipped: 'Пропущен · выбран запасной способ', done: 'Завершён', verifying: 'Проверяется', error: 'Ошибка', retrying: 'Повторная попытка',
     blocked: 'Заблокирован', paused: 'Приостановлен', skipped: 'Пропущен',
@@ -46,11 +47,12 @@ window.TaskProgress = (() => {
 
   function compact(progress, showTitle = false) {
     const box = node('div', null, 'task-progress-meter');
-    const active = progress.stages.find(({ activity }) => activity);
+    const active = progress.stages.find(s => s.activity?.kind === 'approval') ||
+      progress.stages.find(s => s.activity || ['running', 'verifying', 'retrying'].includes(s.status));
+    const operation = progress.activity?.kind === 'approval' ? progress.activity : active?.activity || progress.activity;
     box.append(node('span', [showTitle && progress.title.slice(0, 120), statuses[progress.status],
-      active?.title, progress.percent != null && progress.percent + '%'].filter(Boolean).join(' · ')));
+      active?.title, action(operation), progress.workspaceWarning, progress.percent != null && progress.percent + '%'].filter(Boolean).join(' · ')));
     if (progress.percent != null) box.append(meter(progress.percent));
-    else if (progress.status === 'running') box.append(node('span', ' · ' + action(progress.activity)));
     return box;
   }
 

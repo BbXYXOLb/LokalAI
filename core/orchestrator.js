@@ -243,7 +243,7 @@ function chatIntent(goal) {
 }
 
 function projectIntent(run, text) {
-  if (!run?.tasks.length || !['blocked', 'paused', 'running'].includes(run.status)) return null;
+  if (!run?.tasks.length || !['blocked', 'paused', 'running', 'error'].includes(run.status)) return null;
   const kind = chatIntent(text);
   if (kind === 'resume') return kind;
   // A new project submission must pass through the existing plan replacement guard.
@@ -413,6 +413,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       }
       if (!['running', 'verifying'].includes(task.status)) continue;
       interrupted = true;
+      delete task.activity;
       pause(task, true);
     }
     if (interrupted) {
@@ -473,12 +474,59 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     return run;
   }
 
+  // A fallback is another executor of the same submission, never another plan.
+  async function agentTurn(convId, projectId, execute) {
+    if (active.has(convId)) throw new Error('Проект уже выполняется');
+    const run = projectId ? get(convId) : { convId, tasks: [], startedAt: Date.now() };
+    if (projectId && (run?.id !== projectId || run.tasks.length ||
+        !(run.status === 'error' || run.executor === 'agent' && run.status === 'paused'))) {
+      throw new Error('Состояние проекта изменилось. Откройте актуальный план.');
+    }
+    const owner = { agent: run, jobs: new Map() };
+    active.set(convId, owner);
+    const persist = () => {
+      if (active.get(convId) !== owner) return;
+      if (projectId) save(run);
+      else { run.lastActivityAt = Date.now(); changed(convId); }
+    };
+    let result;
+    try {
+      if (run.diagnostic) {
+        run.planningDiagnostic ??= run.diagnostic;
+        run.errors = run.errors.filter(e => e !== run.diagnostic.message);
+        delete run.diagnostic;
+      }
+      run.executor = 'agent';
+      run.status = 'running';
+      run.activeSince = Date.now();
+      run.activity = { kind: 'preparing' };
+      persist();
+      result = await execute(run, persist);
+      return result;
+    } catch (error) {
+      if (projectId) run.diagnostic = failure(error, 'stage-execution', run);
+      throw error;
+    } finally {
+      stopClock(run);
+      delete run.activity;
+      if (result?.diagnostic && !result.ok && !result.resumable) run.diagnostic = result.diagnostic;
+      run.status = result?.aborted || result?.resumable ? 'paused' : result?.ok ? 'answered' : 'error';
+      active.delete(convId);
+      if (projectId) save(run);
+      else changed(convId);
+    }
+  }
+
   async function work(run, task, signal, projectSignal) {
     task.startedAt = Date.now();
     task.firstStartedAt ??= task.startedAt;
     delete task.activity;
     if (task.verifiedChecks?.length) run.progressRevision = 'Этап повторяется. Результаты промежуточных проверок будут подтверждены заново.';
     delete task.verifiedChecks;
+    const previousError = task.error;
+    task.error = null;
+    delete task.diagnostic;
+    delete task.blocker;
     task.status = 'running';
     delete task.cancelInitiator;
     task.attempts++;
@@ -495,7 +543,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       save(run);
       phase = 'stage-execution';
       const revision = run.updates?.length || 0;
-      const response = await execute(run, task, taskInput(run, task), signal, () => save(run));
+      const response = await execute(run, task, { ...taskInput(run, task), previousError }, signal, () => save(run));
       if (cancelled()) return;
       task.tokens += response.tokens || 0;
       if (task.model === 'local' && revision !== (run.updates?.length || 0)) {
@@ -830,6 +878,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         { ...task, status: 'pending', attempts: 0, tokens: 0, durationMs: 0 };
     });
     for (const task of run.tasks) task.preliminary = preliminary(task, run.specification);
+    delete run.executor;
     run.decisions = plan.decisions;
     if (['PLAN_CONTINUATION_FAILED', 'PLAN_REVIEW_REQUIRED'].includes(run.integration?.code)) delete run.integration;
     if (run.diagnostic?.code === 'INVALID_PLAN') {
@@ -954,7 +1003,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     save(run);
   }
 
-  return { get, start, resume, edit, modify, projectMessage, increaseBudget, setIntegrationCommand, setProgressLimits, recheck };
+  return { get, current: convId => active.get(convId)?.agent || get(convId), agentTurn, start, resume, edit, modify, projectMessage, increaseBudget, setIntegrationCommand, setProgressLimits, recheck };
 }
 
 module.exports = { specification, checkCoverage, settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, projectIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };

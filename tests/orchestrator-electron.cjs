@@ -21,6 +21,7 @@ async function main() {
   let rejectPlan = false;
   const writes = [];
   const planning = [];
+  const release = Promise.withResolvers();
   const fallbackGoal = 'Заверши разработку проекта лекций с ограниченными правами';
   const workspaceRoot = path.join(copy, 'Проект LectureNotes');
   const firstFile = 'исходники/ocr.txt';
@@ -56,6 +57,17 @@ async function main() {
         { ...tasks[1], dependencies: [] },
       ] }) };
       finish = 'stop';
+    } else if (user.content.startsWith(fallbackGoal)) {
+      if (!msg.messages.some(m => m.role === 'tool')) {
+        delta = { tool_calls: [{ index: 0, id: 'fallback-read', type: 'function', function: {
+          name: 'fs.read', arguments: JSON.stringify({ path: 'does-not-exist.txt' }),
+        } }] };
+        finish = 'tool_calls';
+      } else {
+        await release.promise;
+        delta = { content: 'Готово' };
+        finish = 'stop';
+      }
     } else if (user.content === waitingGoal) {
       const n = msg.messages.filter(({ role }) => role === 'tool').length;
       delta = { tool_calls: [{ index: 0, id: 'waiting-' + n, type: 'function', function: {
@@ -143,6 +155,14 @@ async function main() {
     await page.locator('#task-progress-panel').getByText(/✓ Файл изменён/).waitFor();
     assert.match(await page.locator('#orchestration-budget').innerText(), /остаток 1/);
     const originalPlan = (await page.evaluate(() => window.api.invoke('project:plan'))).run;
+    const other = path.join(copy, 'Другой проект');
+    await fs.mkdir(other);
+    await page.evaluate(root => window.api.invoke('project:permissions', { action: 'add', root, activate: true }), other);
+    const progress = () => page.evaluate(async () => (await window.api.invoke('project:progress')).current);
+    assert.match((await progress()).workspaceWarning, /другая папка/);
+    await page.evaluate(id => window.api.invoke('project:permissions', { action: 'bind', id }), workspaceId);
+    assert.equal((await progress()).workspaceWarning, undefined);
+    assert.equal((await progress()).percent, 25);
     const chat = content => page.evaluate(content => window.api.invoke('chat:send', {
       requestId: crypto.randomUUID(), messages: [{ role: 'user', content }],
     }), content);
@@ -151,7 +171,8 @@ async function main() {
     assert.deepEqual((await page.evaluate(() => window.api.invoke('project:plan'))).run, originalPlan);
     const clarification = 'Добавь уточнение к отчёту экспорта';
     assert.equal((await chat(clarification)).ok, true);
-    const retryBlocked = await chat('Продолжи');
+    assert.equal((await chat('Продолжи')).projectPlan, true);
+    const retryBlocked = await page.evaluate(() => window.api.invoke('agent:continue'));
     assert.equal(retryBlocked.projectPlan, true);
     assert.deepEqual(writes, ['ocr']);
     assert.equal((await page.evaluate(() => window.api.invoke('project:plan'))).run.status, 'blocked');
@@ -201,9 +222,26 @@ async function main() {
       await window.api.invoke('project:permissions', { action: 'save', id, permissions: { read: true, list: true } });
       await window.api.invoke('project:settings', { mode: 'auto' });
     }, workspaceId);
-    const result = await page.evaluate((content) => window.api.invoke('chat:send', {
-      messages: [{ role: 'user', content }],
-    }), fallbackGoal);
+    const pending = chat(fallbackGoal);
+    let live;
+    try {
+      await page.waitForFunction(async () => {
+        const { current } = await window.api.invoke('project:progress');
+        return current?.executor === 'agent' && current.calls >= 1 && current.activity?.kind === 'generation';
+      });
+      live = await progress();
+      assert.equal(live.status, 'running');
+      assert.equal(live.percent, null);
+      const during = await page.evaluate(() => window.api.invoke('project:plan'));
+      assert.equal(during.run.id, live.id);
+      assert.equal(during.run.status, live.status);
+      assert.equal(during.run.diagnostic, undefined);
+      await page.locator('#chat-task-progress').filter({ hasText: /Выполняется/ }).waitFor({ state: 'attached' });
+      assert.doesNotMatch(await page.locator('#chat-task-progress').textContent(), /Ошибка|0%/);
+    } finally { release.resolve(); }
+    const result = await pending;
+    assert.equal((await progress()).id, live.id);
+    assert.equal((await progress()).status, 'answered');
     assert.equal(result.projectFallback, true);
     assert.equal(result.ok, true);
     assert.equal(planning.length, 4);

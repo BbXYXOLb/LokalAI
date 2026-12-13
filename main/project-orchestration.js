@@ -660,6 +660,40 @@ function verifyHtmlAssets(scope, file, source) {
   return assets;
 }
 
+function verifyFile(scope, task, check) {
+  const { root } = scope;
+  const { type, path: file, text } = check;
+  let data;
+  try {
+    data = fileData(root, file, false, scope);
+    if (type === 'changed' && task.baseline[file] === data.hash) throw new Error('файл не изменился');
+    if (type === 'contains' && !data.text.includes(text)) throw new Error('фрагмент отсутствует');
+    if (type === 'json') JSON.parse(data.text);
+    if (type === 'records') {
+      const summary = evaluateRecords(parseRecords(data.text), check);
+      if (!summary.ok) throw new Error('Полных записей: ' + summary.complete +
+        '; минимум: ' + summary.minimum + '; максимум: ' + (summary.maximum ?? 'без ограничения') + '; неполных: ' + summary.incomplete);
+    }
+    if (type === 'javascript') new vm.Script(data.text, { filename: file });
+  } catch (error) {
+    if (error.code === 'ACCESS_DENIED') throw error;
+    throw new Error(type + ' ' + file + ': ' + (error.code || error.message).slice(0, 170));
+  }
+  return { type, path: file, hash: data.hash, ok: true };
+}
+
+// A write only contributes evidence for the criteria we can already verify.
+function refreshEvidence(scope, task, file) {
+  const confirmed = new Set(task.verifiedChecks);
+  task.criteria.forEach((check, index) => {
+    if (check.path !== file || executable(check) || check.type === 'workbook') return;
+    confirmed.delete(index);
+    try { verifyFile(scope, task, check); confirmed.add(index); }
+    catch { /* Partial writes are expected. Final verification remains mandatory. */ }
+  });
+  task.verifiedChecks = [...confirmed];
+}
+
 function verify(run, task, response, manager) {
   if (task.model !== 'local') {
     const result = parseModelJson(response.content);
@@ -677,26 +711,7 @@ function verify(run, task, response, manager) {
     return { finding: response.finding, changedFiles: [], checks: [{ type: 'discovery', ok: true }] };
   }
   verifyContracts(scope, task.contracts);
-  const checks = task.criteria.filter(check => !executable(check)).map((check) => {
-    const { type, path: file, text } = check;
-    let data;
-    try {
-      data = fileData(root, file, false, scope);
-      if (type === 'changed' && task.baseline[file] === data.hash) throw new Error('файл не изменился');
-      if (type === 'contains' && !data.text.includes(text)) throw new Error('фрагмент отсутствует');
-      if (type === 'json') JSON.parse(data.text);
-      if (type === 'records') {
-        const summary = evaluateRecords(parseRecords(data.text), check);
-        if (!summary.ok) throw new Error('Полных записей: ' + summary.complete +
-          '; минимум: ' + summary.minimum + '; максимум: ' + (summary.maximum ?? 'без ограничения') + '; неполных: ' + summary.incomplete);
-      }
-      if (type === 'javascript') new vm.Script(data.text, { filename: file });
-    } catch (error) {
-      if (error.code === 'ACCESS_DENIED') throw error;
-      throw new Error(type + ' ' + file + ': ' + (error.code || error.message).slice(0, 170));
-    }
-    return { type, path: file, hash: data.hash, ok: true };
-  });
+  const checks = task.criteria.filter(check => !executable(check)).map(check => verifyFile(scope, task, check));
   const changedFiles = task.artifacts.filter((file) => task.baseline[file] !== fileData(root, file, false, scope).hash);
   if (!response.progress && !changedFiles.length && !task.criteria.every(({ type }) => type !== 'changed')) {
     throw new Error('Нет проверяемого прогресса');
@@ -1106,8 +1121,12 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       const registry = toolSet(run, task, signal, ({ type, path: file, hash, changed }) => {
         const key = JSON.stringify([type, file, hash]);
         if (type === 'write' && !changed) return;
+        if (type === 'write') refreshEvidence(scope, task, file);
         const fresh = guard.record(type, file, hash);
-        if (observed.has(key) || !fresh) return;
+        if (observed.has(key) || !fresh) {
+          if (type === 'write') save();
+          return;
+        }
         observed.add(key);
         progress = true;
         task.checkpoint = [...(task.checkpoint || []), { type, path: file, hash }].slice(-30);
@@ -1348,4 +1367,15 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
   });
 }
 
-module.exports = { checkGradleEvidence, createProjectOrchestration, projectRoot, sandboxRoot, safePath, verify, revalidate, access, checkReadiness, discover };
+function agentObserver(run, save) {
+  const tracker = activity(run, run, save);
+  return (kind, entry) => {
+    if (kind === 'model') {
+      if (entry.state === 'running' && !entry.summary) tracker.step();
+      else tracker.update('analysis');
+    } else if (kind === 'retry') tracker.retry();
+    else tracker.tool(kind, entry);
+  };
+}
+
+module.exports = { agentObserver, refreshEvidence, checkGradleEvidence, createProjectOrchestration, projectRoot, sandboxRoot, safePath, verify, revalidate, access, checkReadiness, discover };

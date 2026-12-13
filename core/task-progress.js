@@ -31,7 +31,7 @@ function progressSnapshot(run) {
   const completedWeight = execution.reduce((total, stage) => total + stage.weight * stage.percent / 100, 0);
   const finished = execution.filter((stage) => stage.status === 'done').length;
   // During discovery the approved specification is the only known denominator.
-  const objectives = run.specification?.stages || [];
+  const objectives = stages.length && run.specification?.stages || [];
   const total = objectives.length || execution.length;
   let completed = finished;
   let fraction = weight ? completedWeight / weight : null;
@@ -50,6 +50,7 @@ function progressSnapshot(run) {
   const metrics = run.telemetry || {};
   const ended = !['running', 'planning'].includes(run.status);
   return {
+    executor: run.executor, waiting: !ended && (run.activity?.kind === 'approval' || stages.some(s => s.activity?.kind === 'approval')),
     id: run.id, convId: run.convId, title: run.goal, status: run.status, percent, stages, completed, total,
     startedAt: run.startedAt, lastActivityAt: run.lastActivityAt,
     elapsedMs: (run.elapsedMs || 0) + (run.activeSince && !ended ? Date.now() - run.activeSince : 0),
