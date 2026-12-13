@@ -1102,13 +1102,17 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
         'model-error': 'ошибка запроса', 'invalid-call': 'повреждённый вызов', aborted: 'отмена', empty: 'пустой ответ' };
       details.append(element('summary', '', 'Диагностика прогресса'));
       if (caps) details.append(element('pre', '', [
+        ...(plan.plannerCatalog ? ['Планировщик — ' + plan.plannerCatalog.tools.join(', ')] : []),
         'Инструменты последней попытки — ' + caps.tools.join(', '), 'Права проекта — ' + (caps.permissions.join(', ') || 'локальная область'),
         'Терминал — ' + caps.terminal, 'Git — ' + caps.git, 'Веб — ' + caps.web, ...(caps.gradle ? ['Gradle — ' + caps.gradle] : []), 'Проверка — ' + caps.verification,
-        ...(caps.denied.length ? ['Отключены политикой — ' + caps.denied.join(', ')] : []),
+        ...(caps.denied.length ? ['Отключены политикой — ' + caps.denied.map(name => name + ' (' + (caps.decisions?.[name] || 'policy') + ')').join(', ')] : []),
       ].join('\n')));
       details.append(element('pre', '', task.progressDiagnostics.map((round) =>
         'Запрос ' + round.query + ' · ' + round.response + ' · без прогресса ' + round.stagnant + '/' + round.limit +
         ' · смен стратегии ' + round.recovery + ' · ' + (reasons[round.cause] || '') + '\n' +
+        (round.request?.wire ? 'Адаптер ' + round.request.wire.adapter + ' · ' + round.request.wire.names.length +
+          ' инструментов · ' + (round.request.wire.hash === round.request.catalogHash ? 'схемы совпадают' : 'состав или схема изменены') +
+          ' · ' + round.request.wire.hash.slice(0, 12) + '\n' : '') +
         (round.request?.estimated ? 'Оценка входа ' + round.request.estimated + ' · окно ' + round.request.capacity + ' · символов инструмента ' + round.request.toolChars + '\n' : '') +
         (round.request ? 'Бюджет входа/ответа ' + round.request.input + '/' + round.request.output + ' · рассуждения ' +
           (round.request.thinking || 'auto') + ' · токены ' + (round.request.reasoningBudgetTokens ?? 'не переданы') +

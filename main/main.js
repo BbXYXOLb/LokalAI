@@ -11,7 +11,7 @@ const voiceService = require('./voice');
 const intent = require('../core/intent');
 const { newProject, legacyFolder, bindLegacy } = require('./project-binding');
 const { specification, settings: orchestrationSettings, projectBudget, chatIntent, projectIntent, shouldPlan } = require('../core/orchestrator');
-const { agentObserver, createProjectOrchestration, sandboxRoot, access: projectAccess, discover: discoverAndroid } = require('./project-orchestration');
+const { projectCatalog, agentObserver, createProjectOrchestration, sandboxRoot, access: projectAccess, discover: discoverAndroid } = require('./project-orchestration');
 const engine = require('../core/engine');
 const profileStore = require('../core/engine-profile-store');
 const { validate: validateEngineProfile } = require('../core/engine-profiles');
@@ -27,6 +27,7 @@ const modelNetwork = require('../core/model-network');
 const { textError, ipcError, providerContext } = require('../core/input-budget');
 const { createDelegation, route } = require('../core/provider-delegation');
 const remoteControl = require('../core/remote-control');
+const { catalog: toolCatalog } = require('../core/tools/contracts');
 const { createRegistry } = require('../core/tools/registry');
 const monitor = require('../core/monitor');
 const { progressSnapshot } = require('../core/task-progress');
@@ -62,7 +63,15 @@ let nativeReasoningBudget = false;
 const workspace = createWorkspace({
   emit: publish, getRegistry: () => toolRegistry, getWindow: () => win,
   getContext: () => currentSlotContext, dialog, shell, redactSecrets: (text) => delegation?.redact(text) ?? text,
-  getExtraTools: () => [modelNetwork.delegationTool(modelSettings), ...delegationTools('settings').tools].filter(Boolean),
+  getExtraTools: () => {
+    const extra = [modelNetwork.delegationTool(modelSettings), ...delegationTools('settings').tools].filter(Boolean);
+    const scope = currentConvId && projectPermissions.scope(projectPermissions.chat(currentConvId).active);
+    if (scope) {
+      const scoped = toolsIndex.buildTools(config.getConfig(), { scope });
+      extra.push(...scoped.list().filter(tool => !toolRegistry?.get(tool.name)));
+    }
+    return extra;
+  },
 });
 
 const browserSettingsFile = path.join(config.ROOT, 'data', 'browser-settings.json');
@@ -374,6 +383,35 @@ function dialogueTaskData({ convId, scope } = {}) {
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
 // задачи + стриминг финального ответа. Возвращает объект результата
 // (та же форма, что и chat:send для агентного пути).
+function chatRegistry({ convId, remoteSafe, provider, projectFallback, controller, delegationCount = 0 }) {
+  const cfg = config.getConfig();
+  const scope = remoteSafe ? null : projectFallback || projectPermissions.scope(projectPermissions.chat(convId).active);
+  const canShare = !projectFallback && !remoteSafe && projectPermissions.canShare(convId);
+  let localRegistry = scope ? toolsIndex.buildTools(cfg, { scope, canShare: () => canShare && projectPermissions.canShare(convId) }) : toolRegistry;
+  if (scope?.permissions?.().includes('share') && !provider && !projectFallback) {
+    localRegistry.addMany(toolRegistry.list().filter(({ name }) => name.startsWith('browser.')));
+  }
+  if (provider) {
+    localRegistry = createRegistry({ closed: true }).addMany(localRegistry.list().filter(({ name }) => !/^browser\.(?:upload_|handle_file_chooser$|telegram_|persist$)/.test(name)));
+  }
+  if (projectFallback && !projectFallback.id) {
+    localRegistry = createRegistry({ closed: true }).addMany(localRegistry.list().filter(({ name }) => ['fs.read', 'fs.write', 'fs.edit', 'fs.list', 'system.which', 'system.version', 'system.environment'].includes(name)));
+  }
+  if (!remoteSafe && !provider) {
+    const taskData = dialogueTaskData({ convId, scope });
+    if (taskData) localRegistry = createRegistry({ closed: true }).addMany([...localRegistry.list(), ...taskData.tools]);
+  }
+  const delegated = canShare && !provider ? delegationTools(convId, controller.signal, delegationCount) : { tools: [], count: () => 0 };
+  const legacySettings = delegated.sendWorker && modelSettings.autoDelegate ? modelSettings :
+    { ...modelSettings, workers: modelSettings.workers.filter((worker) => !worker.provider) };
+  const delegate = !canShare ? null : modelNetwork.delegationTool(legacySettings, controller.signal, delegated.sendWorker);
+  const extra = [delegate, ...delegated.tools].filter(Boolean);
+  if (provider) localRegistry = createRegistry({ closed: true }).addMany(localRegistry.list().filter(({ name }) => !name.startsWith('android.')));
+  const registry = remoteSafe ? safeTools() : extra.length
+    ? createRegistry({ closed: true }).addMany([...localRegistry.list(), ...extra]) : localRegistry;
+  return { registry, delegated, scope };
+}
+
 async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null, controller = new AbortController(), activity = workspace.turn(convId), profile, delegationCount = 0, projectId, projectFallback, restoredStrategy, modelLabel = provider?.model || config.getConfig().engine.modelId }) {
   currentAbort = controller;
   const t0 = Date.now();
@@ -383,30 +421,10 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     const gen = generation.resolve(cfg, profile, provider ? providerContext(provider) : currentSlotContext, remoteSafe);
     if (projectFallback && !projectFallback.id) gen.checkpoints = false;
     activity.setLimit(gen.steps);
-    const scope = remoteSafe ? null : projectFallback || projectPermissions.scope(projectPermissions.chat(convId).active);
-    const canShare = !projectFallback && !remoteSafe && projectPermissions.canShare(convId);
-    let localRegistry = scope ? toolsIndex.buildTools(cfg, { scope, canShare: () => canShare && projectPermissions.canShare(convId) }) : toolRegistry;
-    if (scope?.permissions?.().includes('share') && !provider && !projectFallback) {
-      localRegistry.addMany(toolRegistry.list().filter(({ name }) => name.startsWith('browser.')));
-    }
-    if (provider) {
-      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => !/^browser\.(?:upload_|handle_file_chooser$|telegram_|persist$)/.test(name)));
-    }
-    if (projectFallback && !projectFallback.id) {
-      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => ['fs.read', 'fs.write', 'fs.edit', 'fs.list', 'system.which', 'system.version', 'system.environment'].includes(name)));
-    }
-    if (!remoteSafe && !provider) {
-      const taskData = dialogueTaskData({ convId, scope });
-      if (taskData) localRegistry = createRegistry().addMany([...localRegistry.list(), ...taskData.tools]);
-    }
-    const delegated = canShare && !provider ? delegationTools(convId, controller.signal, delegationCount) : { tools: [], count: () => 0 };
-    const legacySettings = delegated.sendWorker && modelSettings.autoDelegate ? modelSettings :
-      { ...modelSettings, workers: modelSettings.workers.filter((worker) => !worker.provider) };
-    const delegate = !canShare ? null : modelNetwork.delegationTool(legacySettings, controller.signal, delegated.sendWorker);
-    const extra = [delegate, ...delegated.tools].filter(Boolean);
-    if (provider) localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => !name.startsWith('android.')));
-    const registry = remoteSafe ? safeTools() : extra.length
-      ? createRegistry().addMany([...localRegistry.list(), ...extra]) : localRegistry;
+    const { registry, delegated, scope } = chatRegistry({ convId, remoteSafe, provider, projectFallback, controller, delegationCount });
+    const view = await toolCatalog(registry, workspace.mode, scope);
+    const api = activity.tools(registry, controller.signal, scope, projectPermissions.hasProjects());
+    activity.event('catalog', { hash: view.hash, names: view.names, decisions: view.decisions });
     const intermediateReplies = [];
     let finalReply = {};
     function callAgentModel(messages, opts) {
@@ -463,7 +481,9 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     let strategyState = restoredStrategy;
     const ag = agentMod.createAgent({
       llm: { chatComplete: callAgentModel },
-      tools: activity.tools(registry, controller.signal, scope, projectPermissions.hasProjects()),
+      tools: { ...api, openai: () => view.schemas, call: (name, args) => view.names.includes(name) ?
+        api.call(name, args) : { ok: false, code: 'TOOL_UNAVAILABLE', error: 'Инструмент отсутствует в текущем каталоге' } },
+      onCatalog: wire => activity.event('catalog-wire', wire),
       system: scope ? agentMod.agentSystemPrompt({ isolated: !!scope.devImage?.() }) + '\nРабочая директория: ' + JSON.stringify(scope.root) +
         '\nРазрешения проекта: ' + (scope.permissions?.().join(', ') || 'локальные файловые инструменты с подтверждением записи') +
         '. Используй относительные пути. При отказе используй указанную разрешённую альтернативу либо сообщи о блокировке. Не повторяй отказанный запрос.' : undefined,
@@ -543,7 +563,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       steps: (r.steps || []).map((s) => ({
         kind: s.kind,
         name: s.name || null,
-        ok: s.ok,
+        ok: s.ok, code: s.code, phase: s.phase,
         ms: s.ms,
         error: s.error ? inspect(s.error).text : undefined,
         summary: stepSummary(s),
@@ -903,21 +923,31 @@ function registerIpc() {
     const policy = readProjectSettings();
     const project = workspaceId ? projectPermissions.get(workspaceId) : null;
     const run = projectOrchestration.get(convId);
-    const context = {
-      project: project?.root || null,
-      history: store.recentIntentMessages(convId).map((item) => ({ ...item, content: delegation?.redact(item.content) ?? item.content })),
-      constraints: policy.constraints,
-      permissions: project?.permissions || {},
-      model: cfg.engine.modelId,
-      budgets: { context: policy.context, steps: policy.steps, tokens: policy.tokenBudget },
-      tools: toolRegistry?.openai().map((entry) => entry.function.name).slice(0, 100) || [],
-      toolRule: 'Доступ к каждому инструменту определяется действующей политикой проекта и подтверждениями при выполнении.',
-      lastPlan: run && { status: run.status, stages: run.tasks.slice(-8).map(({ title, status }) => ({ title, status })),
-        error: run.errors?.at(-1)?.error },
-    };
     const controller = new AbortController();
     currentAbort = controller;
     try {
+      const provider = projectPermissions.canShare(convId) ? primaryProvider(false) : null;
+      const supportsTools = provider || (!cfg.engine.localGguf && (!ollama.enabled(cfg.engine) ||
+        cfg.engine.structuredTools || (await ollama.capabilities(cfg.engine))?.tools === true));
+      const chat = supportsTools && cfg.agent?.enabled !== false && toolRegistry && chatRegistry({ convId, provider, controller });
+      const chatView = chat ? await toolCatalog(chat.registry, workspace.mode, chat.scope) : null;
+      const projectView = workspaceId && supportsTools && policy.mode !== 'agent' ?
+        await projectCatalog({ id: run?.id || 'preview', convId, workspaceId, config: policy },
+          projectPermissions, store, controller.signal, workspace.mode, true) : null;
+      const view = projectView || chatView;
+      const context = {
+        project: project?.root || null,
+        history: store.recentIntentMessages(convId).map((item) => ({ ...item, content: delegation?.redact(item.content) ?? item.content })),
+        constraints: policy.constraints,
+        permissions: project?.permissions || {},
+        model: cfg.engine.modelId,
+        budgets: { context: policy.context, steps: policy.steps, tokens: policy.tokenBudget },
+        tools: view?.names || [], toolScope: projectView ? 'project' : 'chat',
+        confirm: view?.names.filter(name => view.decisions[name] === 'confirm') || [],
+        toolRule: 'Доступ к каждому инструменту определяется действующей политикой проекта и подтверждениями при выполнении.',
+        lastPlan: run && { status: run.status, stages: run.tasks.slice(-8).map(({ title, status }) => ({ title, status })),
+          error: run.errors?.at(-1)?.error },
+      };
       const result = await telegramGate.gate(() => llm.chatStream(intent.prompt(original, context, answers, mode), {
         signal: controller.signal, provider: null, contextBudget: generation.resolve(cfg, input.profile, currentSlotContext).budget, maxTokens: 1800, thinking: 'off', temperature: 0.15, timeoutMs: 90000,
       }), { signal: controller.signal });
@@ -927,7 +957,7 @@ function registerIpc() {
       if (spec.question && answers.some(({ question }) => question.toLocaleLowerCase('ru').trim() === spec.question.toLocaleLowerCase('ru').trim())) {
         throw new Error('Вопрос уже был задан');
       }
-      const draft = { workspaceId, answers, spec, blocker: null };
+      const draft = { workspaceId, answers, spec, blocker: null, catalogHash: view?.hash };
       store.saveIntent(convId, draft);
       return { ok: true, mode, draft };
     } catch (error) {

@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { createHash } = require('node:crypto');
+const { catalog, manifest, argumentIssue } = require('../core/tools/contracts');
 const { checkCoverage, createOrchestrator, projectBudget, validId, relative, plannerPrompt, validatePlan, parseModelJson, planPath } = require('../core/orchestrator');
 const { readCheckedFile } = require('../core/workspace-permissions');
 const { createAndroidTools, discover, localGradleTask, localBuildProblem } = require('../core/tools/android');
@@ -132,10 +133,6 @@ function fileData(root, file, missing = false, scope) {
   }
 }
 
-function androidProject(run, task) {
-  return /android|\bapk\b|jetpack|андроид/iu.test([run.goal, task.goal, ...task.files, run.config.testCommand].join(' '));
-}
-
 function toolSet(run, task, signal, observed, manager, reads, store, toolChars, interactive) {
   function current() {
     signal.throwIfAborted();
@@ -148,7 +145,7 @@ function toolSet(run, task, signal, observed, manager, reads, store, toolChars, 
     try { return file === '.' ? '.' : planPath(file, root); }
     catch { throw Object.assign(new Error('Путь вне области проекта'), { code: 'ACCESS_DENIED', operation: 'path' }); }
   };
-  const registry = createRegistry();
+  const registry = createRegistry({ closed: true });
   for (const tool of fileTools.filter(({ name }) => ['fs.read', 'fs.write', 'fs.edit'].includes(name))) {
     const writing = tool.name !== 'fs.read';
     const editing = tool.name === 'fs.edit';
@@ -295,9 +292,7 @@ function toolSet(run, task, signal, observed, manager, reads, store, toolChars, 
     });
   }
   const cfg = config.getConfig();
-  // Advertise document tools where the plan names a supported document.
-  const documentPath = (file) => /\.(?:docx?|odt|rtf|pptx?|odp|xlsx?|ods|pdf|odg|pages)$/i.test(file);
-  if (task.files.some(documentPath)) {
+  {
     const documents = require('../core/tools/documents').createDocumentTools({ sandboxRoot: root, check(file, operation) {
       const currentScope = current();
       if (operation === 'create') {
@@ -336,7 +331,8 @@ function toolSet(run, task, signal, observed, manager, reads, store, toolChars, 
       } });
     }
   }
-  if (scope.id && manager.canShare(run.convId) && cfg.web?.enabled !== false) {
+  const research = scope.id && manager.canShare(run.convId) && cfg.web?.enabled !== false;
+  if (research) {
     const web = require('../core/tools').workspaceWeb(cfg.web || {}, Math.floor(toolChars / 2), scope, () => manager.canShare(run.convId));
     const search = web.find(({ name }) => name === 'web.search');
     const read = web.find(({ name }) => name === 'web.read');
@@ -369,10 +365,8 @@ function toolSet(run, task, signal, observed, manager, reads, store, toolChars, 
       },
     });
   }
-  const research = scope.id && manager.canShare(run.convId) && cfg.web?.enabled !== false &&
-      /(?:2гис|2gis|[яy]ндекс|карт|браузер|интернет|веб|сайт|browser|https?:|online|website|web search)/iu.test([run.goal, task.goal, ...(run.updates || []).map(update => update.text)].join(' '));
   let taskData;
-  if (research || task.criteria.some(({ type }) => ['records', 'workbook'].includes(type))) {
+  if (store && run.id) {
     taskData = require('../core/tools/task-data').createTaskData({ store, convId: run.convId, owner: run.id,
       authorize: () => access(run, manager),
       check(file, operation) {
@@ -437,7 +431,7 @@ function toolSet(run, task, signal, observed, manager, reads, store, toolChars, 
       return result;
     } });
   }
-  if (androidProject(run, task)) for (const tool of createAndroidTools({ scope, root: config.resolvePath('data/android') })) {
+  if (scope.id) for (const tool of createAndroidTools({ scope, root: config.resolvePath('data/android') })) {
     if (tool.name === 'android.export' || tool.manualOnly) continue;
     registry.register({ ...tool, async run(args, context) {
       current();
@@ -462,12 +456,7 @@ function toolSet(run, task, signal, observed, manager, reads, store, toolChars, 
       return reply;
     } });
   }
-  // A report-only stage must not receive a terminal just because another
-  // stage of the same project builds software.
-  const needsTerminal = task.criteria.some(executable) ||
-    task.files.some(file => !/\.(?:txt|md|rst|csv|pdf|xlsx?|docx?|pptx?|odt|html?)$/i.test(file)) ||
-    /\b(?:jdk|sdk|java|gradle|git|terminal|npm|python|cmake|build|compiler)\b|терминал|компиля|сборк/iu.test(task.title + ' ' + task.goal);
-  if (scope.id && (scope.permissions().includes('terminal') || interactive && needsTerminal && scope.terminalPolicy() === 'confirm')) {
+  if (scope.id && (scope.permissions().includes('terminal') || interactive && scope.terminalPolicy() === 'confirm')) {
     const terminal = (live) => createTerminalTools({ sandboxRoot: root, scope: live, check: live.check, signal, maxOutputChars: 2000,
       blockedPatterns: config.getConfig().safety?.blockedCommandPatterns });
     const [tool, outputTool, ...specialized] = terminal(scope);
@@ -496,6 +485,16 @@ function toolSet(run, task, signal, observed, manager, reads, store, toolChars, 
     }
   }
   return registry;
+}
+
+// The interpreter and planner inspect the same factories as a non-discovery stage.
+// Do not send callbacks, descriptions containing paths or raw arguments to a planner.
+async function projectCatalog(run, manager, store, signal, mode, interactive) {
+  const preview = toolSet(run, { files: [], artifacts: [], criteria: [] },
+    signal || new AbortController().signal, () => {}, manager, new Map(), store, 6000, interactive);
+  try {
+    return await catalog(preview, mode, access(run, manager), run.config.mode === 'autonomous');
+  } finally { await preview.close(); }
 }
 
 function memory(scope) {
@@ -1025,9 +1024,13 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         scope = access(run, workspacePermissions);
         data = { files: inventory(scope), memory: memory(scope) };
       } catch (error) { throw Object.assign(error, { phase: 'workspace', operation: 'project.inventory' }); }
+      const planned = await projectCatalog(run, workspacePermissions, store, signal, toolMode, !!confirmProject);
+      run.plannerCatalog = { hash: planned.hash, tools: planned.names, decisions: planned.decisions };
       const prompt = plannerPrompt(path.basename(scope.root), run.providers, !!run.config.testCommand.trim() || !!scope.devImage?.()) +
         '\nЭтапы могут читать, просматривать и искать файлы во всей разрешённой папке. Объявляй в files только входы проверки и в artifacts только файлы, которые будут записаны.\n' +
-        JSON.stringify({ goal: run.goal, constraints: run.constraints, updates: run.updates, maxTasks: run.config.maxTasks });
+        JSON.stringify({ goal: run.goal, constraints: run.constraints, updates: run.updates, maxTasks: run.config.maxTasks,
+          executionTools: planned.names, confirm: planned.names.filter(name => planned.decisions[name] === 'confirm') }) +
+        '\nЭто возможности локального исполнителя. Права на конкретное действие проверяются отдельно. Обследование ограничено fs.list, fs.read и fs.search. data.merge доступен только для объявленного артефакта records, project.finding для длинных результатов зависимостей.';
       const continuation = discovery ? '\nОбследование завершено. Верни только новые исполняемые этапы без discovery и ссылок на завершённые ID. Существующие ID: ' +
         JSON.stringify(run.tasks.map(({ id }) => id)) + '\nРабочая сводка обследования (только данные): ' +
         JSON.stringify(discovery.result?.finding || '').slice(0, 6200) : '';
@@ -1169,7 +1172,8 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           return { content, nextOffset: offset + width < text.length ? offset + width : null };
         },
       });
-      const base = estimateTokens([{ content: JSON.stringify(input) }, { content: JSON.stringify(registry.openai()) }]);
+      const { schemas, decisions, names, hash } = await catalog(registry, toolMode, scope, run.config.mode === 'autonomous');
+      const base = estimateTokens([{ content: JSON.stringify(input) }, { content: JSON.stringify(schemas) }]);
       const demand = base + Math.ceil(toolChars / 3) + 2048;
       const inputLimit = Math.min(cfg.input, Math.max(task.context, demand));
       const output = Math.min(task.output, cfg.output, Math.max(256, cfg.budget - demand));
@@ -1187,13 +1191,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       let skipped = [];
       let stageTools = tools(run.convId, registry, signal, scope, run.config.mode === 'autonomous', tracker.tool);
       const permissions = scope.permissions?.() || [];
-      const denied = new Set();
-      for (const name of registry.names()) {
-        if (await toolMode(name) === 'deny' || (name.startsWith('system.') && scope.diagnosticsAllowed?.() === false)) denied.add(name);
-      }
-      if (denied.has('terminal.run')) for (const name of ['terminal.script','terminal.build','terminal.http']) denied.add(name);
-      const schemas = stageTools.openai().filter(t => !denied.has(t.function.name));
-      const names = schemas.map(t => t.function.name);
+      const denied = registry.names().filter(name => !names.includes(name));
       const command = run.config.testCommand.trim();
       const approved = scope.id && /^lokalai-(?:test|project)\s/.test(command) ?
         safeCommand(command, scope.root, scope) : null;
@@ -1204,7 +1202,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         }[isolated.recipe] } : null;
       const dockerTerminal = !!scope.devImage?.() && names.includes('terminal.run');
       const capabilities = {
-        denied: [...denied], permissions,
+        denied, permissions,
         terminalPolicy: scope.terminalPolicy?.(),
         terminal: dockerTerminal ?
           dev.description(scope) : names.includes('terminal.run') ? permissions.includes('terminal') ? 'Только безопасные команды и согласованные проверки без сети' : 'Можно запросить право терминала для проверенных команд' :
@@ -1213,7 +1211,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         web: names.includes('web.search') || names.includes('web.read') ? 'Используй доступные web.* для документации' :
           task.discovery ? 'Только чтение файлов' : !scope.id ? 'Нет привязки' : !workspacePermissions.canShare(run.convId) ?
             'Нет права share для всех папок чата' : config.getConfig().web?.enabled === false ? 'Веб отключён' : 'Запрещено политикой',
-        ...(gradleTask(command) || localGradleTask(command) || androidBuild || /gradle|\.(java|kt)\b/i.test([run.goal,...task.files].join(' ')) ?
+        ...(gradleTask(command) || localGradleTask(command) || androidBuild ?
           { gradle: gradleTask(command) ? command + (scope.devImage?.() ? ' в Docker' : ' с подтверждением') : androidBuild ? 'android.gradle с androidBuild' :
             localGradleTask(command) ? 'Локальная проверка Android' : dockerTerminal ? 'Gradle в Docker через terminal.run' : 'Для JVM выберите lokalai-gradle build' } : {}),
         verification: scope.devImage?.() && command ? 'В Docker оркестратором: ' + command : gradleTask(command) ? 'Оркестратор запускает Gradle после подтверждения' : localGradleTask(command) ? 'Локальный Gradle Wrapper запускает оркестратор с подтверждением' :
@@ -1223,11 +1221,13 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       if (dockerTerminal && task.attempts > 1 && task.stageCapabilities?.dockerGrammar !== 3) {
         input.terminalUpdate = 'Обновлена среда Docker. Ориентируйся на текущие capabilities и схему terminal.run.';
       }
-      task.stageCapabilities = { tools: names, ...(dockerTerminal ? { dockerGrammar: 3 } : {}), ...capabilities, verification: capabilities.verification === command ? 'Согласованная изолированная команда' : capabilities.verification };
+      task.stageCapabilities = { tools: names, hash, decisions, ...(dockerTerminal ? { dockerGrammar: 3 } : {}), ...capabilities, verification: capabilities.verification === command ? 'Согласованная изолированная команда' : capabilities.verification };
       const refused = new Map();
       async function invoke(name, args) {
         if (!names.includes(name) || skipped.includes(name)) return { ok: false, code: 'TOOL_UNAVAILABLE',
           error: 'Инструмент недоступен на этапе. Выбери функцию из переданного набора.' };
+        const issue = argumentIssue(registry.get(name), args);
+        if (issue) return issue;
         const alternatives = ['system.environment','system.which','system.version','fs.read','fs.edit'].filter(n => names.includes(n) && n !== name);
         if (confirmProject && name === 'terminal.run' && scope.id && typeof args?.cmd === 'string' &&
             !registry.get(name)?.safeCommand?.(args)?.diagnostic && scope.terminalPolicy() === 'confirm') {
@@ -1275,10 +1275,10 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           if (info.kind === 'retry') tracker.retry();
           if (info.kind === 'tool') guard.tool(info.name, info.code === 'INVALID_TOOL_ARGUMENTS' ? 'arguments' : info.code === 'COMMAND_SYNTAX' ? 'syntax' :
             ['ACCESS_DENIED', 'COMMAND_POLICY', 'PROJECT_SCOPE', 'APPROVAL_DENIED', 'TOOL_DENIED', 'TERMINAL_SCOPE', 'APPROVAL_REQUIRED'].includes(info.code) ? 'permission' :
-            info.code === 'TOOL_UNAVAILABLE' || !names.includes(info.name) ? 'unavailable' : !info.ok ? 'error' :
+            info.code === 'TOOL_UNAVAILABLE' || !names.includes(info.name) ? 'unavailable' :
             info.result?.phase === 'create' ? 'docker-create' : info.result?.timeout ? 'timeout' :
+            info.result?.exit != null && info.result.exit !== 0 ? 'failed-exit' : !info.ok ? 'error' :
             info.result?.reason === 'challenge' ? 'challenge' : info.result?.cached ? 'cached' :
-            info.result?.exit != null && info.result.exit !== 0 ? 'failed-exit' :
             info.result?.unchanged ? 'unchanged' : info.name === 'web.search' && info.result?.count === 0 ? 'empty' : 'success', info.code,
             info.recoverable, !info.ok && ['COMMAND_POLICY','COMMAND_SYNTAX','INVALID_TOOL_ARGUMENTS'].includes(info.code) ?
               scrub(redact(info.result)).slice(0, 240) : undefined);
@@ -1336,15 +1336,20 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             let reasoningBudgetTokens = supportsReasoningBudget && run.nativeReasoningBudget !== false
               ? (options.thinking === 'off' ? 0 : reasoningBudget) : undefined;
             const estimated = estimateTokens([...messages, { content: JSON.stringify(options.tools) }]);
-            const available = cfg.budget - estimated;
+            const { used, limit } = projectBudget(run);
+            const available = Math.min(cfg.budget, limit - used) - estimated;
             const maxTokens = available >= 256 ? Math.min(options.maxTokens, available) : options.maxTokens;
             const liveInput = Math.min(cfg.budget - maxTokens, Math.max(profile.input, estimated));
             if (reasoningBudgetTokens) reasoningBudgetTokens = Math.min(reasoningBudgetTokens, Math.floor(maxTokens / 3));
             const maxReasoningBytes = Math.max(1024, Math.min(liveInput, (reasoningBudgetTokens || Math.floor(maxTokens / 3)) * 6));
             options = { ...options, maxTokens, reserveTokens: maxTokens };
-            guard.request({ thinking: options.thinking, reasoningBudgetTokens, maxReasoningBytes, input: liveInput,
-              estimated, capacity: cfg.budget, toolChars, output: options.maxTokens, skipped });
-            const response = await local(run, messages, { ...options, contextBudget: liveInput + maxTokens,
+            const requestCatalog = manifest(options.tools);
+            const trace = { catalogHash: requestCatalog.hash, skipped, attempt: task.attempts,
+              thinking: options.thinking, reasoningBudgetTokens, maxReasoningBytes, input: liveInput,
+              estimated, capacity: cfg.budget, toolChars, output: options.maxTokens };
+            guard.request(trace);
+            options.onCatalog = wire => { trace.wire = wire; };
+            const response = await local(run, messages, { ...options, requireTools: true, contextBudget: liveInput + maxTokens,
               reasoningBudgetTokens,
               onDelta: () => tracker.heartbeat(), onReasoningDelta: () => tracker.heartbeat(),
               maxReasoningBytes,
@@ -1401,4 +1406,4 @@ function agentObserver(run, save) {
   };
 }
 
-module.exports = { agentObserver, refreshEvidence, checkGradleEvidence, createProjectOrchestration, projectRoot, sandboxRoot, safePath, verify, revalidate, access, checkReadiness, discover };
+module.exports = { projectCatalog, agentObserver, refreshEvidence, checkGradleEvidence, createProjectOrchestration, projectRoot, sandboxRoot, safePath, verify, revalidate, access, checkReadiness, discover };

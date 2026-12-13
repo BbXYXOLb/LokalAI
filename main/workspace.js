@@ -130,9 +130,15 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     if (selected === 'deny' || selected === 'confirm' || selected === 'allow') return selected;
     return DEFAULT_ALLOW.has(name) ? 'allow' : 'confirm';
   }
-  async function mode(name) {
+  async function mode(name, { tool, scope, unattended, autonomousProject, scopedSandbox } = {}) {
     const saved = await readPolicy();
     const selected = individualMode(saved, name);
+    if (unattended) {
+      if (!saved[name] && (scope?.id || scopedSandbox) && ['fs.write', 'fs.edit', 'data.merge', 'data.export'].includes(name)) return 'allow';
+      if (!saved[name] && autonomousProject && tool?.projectResearch === true && ['browser.goto', 'browser.persist', 'browser.tabs.create', 'browser.tabs.switch', 'browser.tabs.close'].includes(name)) return 'allow';
+      if (!saved[name] && autonomousProject && scope?.permissions().includes('create') && name === 'document.create') return 'allow';
+      return selected;
+    }
     return selected === 'confirm' && saved[AUTOMATION_KEY] === true ? 'allow' : selected;
   }
   function setPolicy(name, selected) {
@@ -251,6 +257,10 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
         },
         async call(name, args) {
           const tool = registry.get(name);
+          if (tool) {
+            const issue = require('../core/tools/contracts').argumentIssue(tool, args);
+            if (issue) return issue;
+          }
           const description = redactText(tool?.description).slice(0, 1200);
           const delegation = name.startsWith('delegate.');
           const argsPreview = inspect(delegation ? { provider: args?.provider, worker: args?.worker, task_id: args?.task_id } : args);
@@ -258,14 +268,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           const provider = name.startsWith('delegate.') && typeof args?.provider === 'string' ? redactText(args.provider) : undefined;
           event('tool', { id, state: 'running', name, provider, description, args: redactSecrets(argsPreview.text), step: calls, limit });
           const start = performance.now();
-          let selected = await mode(name);
-          if (unattended) {
-            const saved = await readPolicy();
-            selected = individualMode(saved, name);
-            if (!saved[name] && (scope?.id || scopedSandbox) && ['fs.write', 'fs.edit', 'data.merge', 'data.export'].includes(name)) selected = 'allow';
-            if (!saved[name] && autonomousProject && tool?.projectResearch === true && ['browser.goto', 'browser.persist', 'browser.tabs.create', 'browser.tabs.switch', 'browser.tabs.close'].includes(name)) selected = 'allow';
-            if (!saved[name] && autonomousProject && scope?.permissions().includes('create') && name === 'document.create') selected = 'allow';
-          }
+          let selected = await mode(name, { tool, scope, unattended, autonomousProject, scopedSandbox });
           const restricted = (config.isManagedInstall() || hasProjects || !!scope?.id) && /^(?:terminal\.(?:run|build|script|http)|project\.(?:run|test)|git\.)/.test(name);
           const terminalPolicy = scope?.terminalPolicy?.();
           const approvedOnly = restricted && ['approved-only','autonomous'].includes(terminalPolicy);
