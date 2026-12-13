@@ -376,7 +376,7 @@ test('Fabric 1.21.1 project with Java 21, real Fabric Loader API, Gradle and JAR
       if (last.role === 'tool') {
         const response = JSON.parse(last.content);
         assert.equal(response.ok, true, last.content);
-        if (response.result.exit !== undefined) assert.match(response.result.stdout, /21\./);
+        if (response.result.exit !== undefined) { assert.equal(response.result.exit, 0); assert.match(response.result.stdout + response.result.stderr, /21\./); }
       }
       const action = actions.shift();
       return action ? { toolCalls: [{ id: 'action-' + actions.length, name: action[0], arguments: action[1] }] } : { content: 'Проверить сборку' };
