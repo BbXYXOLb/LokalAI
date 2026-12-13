@@ -1,0 +1,53 @@
+{
+  "progress": {
+    "percent": 19,
+    "completed": 0,
+    "total": 5
+  },
+  "structured": {
+    "sent": 73,
+    "visible": 64,
+    "missing": [
+      "system.version",
+      "system.which",
+      "terminal.build",
+      "terminal.http",
+      "terminal.output",
+      "terminal.run",
+      "terminal.script",
+      "web.read",
+      "web.search"
+    ]
+  },
+  "requests": [
+    {
+      "args": {
+        "cmd": "pwd; ls"
+      },
+      "result": "COMMAND_SYNTAX"
+    },
+    {
+      "args": {
+        "executable": "pwd",
+        "args": []
+      },
+      "result": "accepted"
+    },
+    {
+      "args": {
+        "executable": "pwd",
+        "args": [
+          1
+        ]
+      },
+      "result": "INVALID_TOOL_ARGUMENTS"
+    },
+    {
+      "args": {
+        "executable": "unlisted",
+        "args": []
+      },
+      "result": "COMMAND_POLICY"
+    }
+  ]
+}
