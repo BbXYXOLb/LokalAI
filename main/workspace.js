@@ -362,7 +362,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
                   observe?.('process', { id: process.id, state: process.status, name, exit: process.exit, reason: process.reason });
                 }
                 emit('process:changed', { convId, name, ...process,
-                  stdout: redactSecrets(process.stdout), stderr: redactSecrets(process.stderr) });
+                  stdout: redactSecrets(process.stdout ?? ''), stderr: redactSecrets(process.stderr ?? '') });
               }, ...(safe ? { safeOnly: safe.key } : {}) });
             };
             response = scope ? await scope.run(call, async (request) => {

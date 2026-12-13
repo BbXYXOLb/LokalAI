@@ -48,7 +48,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
   const shutdown = Promise.withResolvers();
 
   const configKeys = () => settings().providers.map(({ keyEnv }) => process.env[keyEnv]).filter(Boolean);
-  const redact = (text) => clean(text, configKeys());
+  const redact = (text) => typeof text === 'string' ? clean(text, configKeys()) : '';
   const textOnly = (text, maxLength) => {
     if (typeof text !== 'string' || !text.trim() || text.length > maxLength ||
         /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(text)) {

@@ -71,6 +71,8 @@ test('external providers run in parallel with local tools and preserve task stat
     const open = () => createDelegation({ file, settings: () => settings, authorize: () => allowed,
       resolve: (cfg, id) => ({ ...network.provider(cfg, id), ca }) });
     service = open();
+    assert.equal(service.redact(undefined), '');
+    assert.equal(service.redact(token), '[скрыто]');
     assert.throws(() => network.validateSettings({ providers: [{ ...definition, url: 'http://example.com/v1' }] }), /HTTPS/);
     assert.deepEqual(route('@DeepSeek Вопрос'), { id: 'deepseek', text: 'Вопрос' });
     assert.deepEqual(route('@local Продолжи'), { id: 'local', text: 'Продолжи' });

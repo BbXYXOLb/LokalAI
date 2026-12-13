@@ -137,7 +137,9 @@ function createProcessJobs(root) {
     for (const stream of ['stdout', 'stderr']) fs.writeFileSync(prefix + '.' + stream, '', { flag: 'wx', mode: 0o600 });
     const publish = () => {
       fs.writeFileSync(prefix + '.json', JSON.stringify(state), { mode: 0o600 });
-      onProcess?.({ ...state });
+      // Capture stores output separately. A telemetry fault must never prevent
+      // launch or replace the original exception in finally.
+      try { onProcess?.({ ...state, stdout: '', stderr: '' }); } catch { /* optional telemetry */ }
     };
     const controller = new AbortController();
     const execution = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
