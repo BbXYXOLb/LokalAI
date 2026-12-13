@@ -664,8 +664,8 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           if (task.preflightBlocked) clearPreflight(task);
           continue;
         }
-        const wasBlocked = task.preflightBlocked;
-        if (await preflight(run, task, signal, probes) && wasBlocked) resolved = true;
+        const wasBlocked = task.status === 'blocked';
+        if (await preflight(run, task, signal, probes) && wasBlocked && task.status === 'pending') resolved = true;
       }
       if (prepare && run.config.mode === 'autonomous' && run.integration?.blocker) {
         const problem = await checkBlocked(run, null, signal, probes);
@@ -675,7 +675,11 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           delete run.integration;
         }
       }
-      if (resolved) run.readinessResolved = true;
+      if (resolved) {
+        run.readinessResolved = true;
+        if (!run.tasks.some(t => t.status === 'blocked') && run.integration?.status !== 'blocked' &&
+            ['error', 'blocked'].includes(run.status)) run.status = 'paused';
+      }
       save(run);
       return run;
     } finally { active.delete(convId); }

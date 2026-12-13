@@ -33,9 +33,13 @@ function createTerminalTools(opts = {}) {
 
   const checked = (args) => {
     if (isBlocked(args?.cmd, blockedPatterns)) return null;
-    const safe = safeCommand(args?.cmd, args?.cwd, opts.scope);
-    if (opts.scope?.terminalPolicy?.() !== 'autonomous' || safe?.git || safe?.findstr || safe?.isolatedTest ||
-        (safe?.diagnostic && !/^java(c)?(\.exe)? /i.test(args.cmd))) return safe;
+    if (opts.scope?.terminalPolicy?.() !== 'autonomous') return safeCommand(args?.cmd, args?.cwd, opts.scope);
+    // Preserve only explicitly separate project operations. Container diagnostics
+    // must never probe the host, including when the image is unavailable.
+    if (/^\s*(?:git(?:\.exe)?|findstr(?:\.exe)?|lokalai-(?:test|project))\s/i.test(args?.cmd)) {
+      const safe = safeCommand(args.cmd, args.cwd, opts.scope);
+      if (safe?.git || safe?.findstr || safe?.isolatedTest) return safe;
+    }
     try { return require('./dev-sandbox').plan(args.cmd, args.cwd, opts.scope); }
     catch { return null; }
   };
@@ -110,7 +114,7 @@ function createTerminalTools(opts = {}) {
   return [
     {
       name: 'terminal.run',
-      description:
+      description: opts.scope?.devImage?.() ? require('./dev-sandbox').description(opts.scope) :
         'Выполнить одну команду в shell (cmd на Windows, bash в Linux-WSL). Команда одноразовая, не интерактивная. cwd по умолчанию — песочница.',
       inputSchema: {
         type: 'object',

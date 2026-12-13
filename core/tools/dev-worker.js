@@ -56,13 +56,31 @@ function worker() {
       HTTPS_PROXY: url, https_proxy: url, npm_config_proxy: url, npm_config_https_proxy: url,
       GIT_TERMINAL_PROMPT: '0', CI: 'true', LANG: 'C.UTF-8' };
     let exit = 0;
-    for (const [program, ...args] of commands) {
-      exit = await new Promise(resolve => {
-        const child = spawn(program, args, { cwd: path.join(root, cwd), env, stdio: ['ignore','pipe','pipe'] });
-        for (const key of ['stdout','stderr']) child[key].on('data', b => send(key, b.toString('base64')));
+    for (const pipeline of commands) {
+      const children = pipeline.map(({ argv: [program, ...args] }, i) =>
+        spawn(program, args, { cwd: path.join(root, cwd), env, stdio: [i ? 'pipe' : 'ignore', 'pipe', 'pipe'] }));
+      const codes = await Promise.all(children.map((child, i) => new Promise(resolve => {
+        const input = children[i + 1]?.stdin;
+        const { merge } = pipeline[i];
+        if (input) {
+          // A consumer such as head can finish before its producer.
+          const stop = () => { child.stdout.destroy(); if (merge) child.stderr.destroy(); };
+          input.on('error', stop);
+          input.on('close', stop);
+          child.stdout.pipe(input, { end: false });
+          if (merge) child.stderr.pipe(input, { end: false });
+        } else {
+          child.stdout.on('data', b => send('stdout', b.toString('base64')));
+          if (merge) child.stderr.on('data', b => send('stdout', b.toString('base64')));
+        }
+        if (!merge) child.stderr.on('data', b => send('stderr', b.toString('base64')));
         child.on('error', e => { send('stderr', Buffer.from(e.message).toString('base64')); resolve(127); });
-        child.on('close', code => resolve(code ?? 1));
-      });
+        child.on('close', (code, signal) => {
+          input?.end();
+          resolve(code ?? (input && signal === 'SIGPIPE' ? 0 : 1));
+        });
+      })));
+      exit = codes.findLast(code => code !== 0) || 0;
       if (exit) break;
     }
     if (!exit && collectJars && fs.existsSync(root + '/build/libs')) {

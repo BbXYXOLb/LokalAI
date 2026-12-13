@@ -72,23 +72,55 @@ function sources(scope) {
   walk('', 0);
   return files;
 }
+function description(scope) {
+  return 'Одноразовый Linux Docker, без папок хоста. Java 21, Gradle 8.10.2, Python, npm, Node, Git, gcc, make. ' +
+    'cwd относительно проекта, например ".". Поддерживаются кавычки, &&, |, 2>&1. Пример: pwd && ls -la && java -version 2>&1 | head -3 && gradle --version. ' +
+    'Используй команды напрямую без bash -c, CMD, перенаправления в файлы и подстановок. Сохраняй исходники через fs.write/fs.edit. ' +
+    'Сеть: ' + (scope.devOnline() ? 'только репозитории пакетов' : 'выключена');
+}
+
+// Parse only the container grammar. Never send command text to a shell.
 function commands(cmd) {
   if (typeof cmd !== 'string' || cmd.length > 2000 || /[\0\r\n]/.test(cmd)) return null;
-  const list = cmd.split(/\s*&&\s*/).map(s => s.trim().split(/\s+/));
-  if (list.length > 8) return null;
-  for (const args of list) {
-    if (!/^(?:java|javac|jar|gradle|(?:\.\/)?gradlew(?:\.bat)?|node|npm|npx|python3?|pip3?|pytest|git|make|gcc|g\+\+|cmake|cargo|go|\.\/[\w./-]+)$/.test(args[0])) return null;
-    if (/^(?:\.\/)?gradlew(?:\.bat)?$/.test(args[0])) args[0] = './gradlew';
+  const pipelines = [[]];
+  let argv = [], merge = false, count = 0;
+  const token = /\s+|&&|\||2>&1(?=\s|[|&]|$)|(?:[^\s'"\\;&|<>()$`]+|'[^']*'|"[^"\\$`]*")+/gy;
+  function finish() {
+    const program = argv[0];
+    if (!program || ++count > 16 || !/^(?:pwd|ls|cat|head|tail|wc|sort|uniq|grep|cut|tr|stat|du|which|uname|echo|printf|java|javac|jar|gradle|(?:\.\/)?gradlew(?:\.bat)?|node|npm|npx|python3?|pip3?|pytest|git|make|gcc|g\+\+|cmake|cargo|go|\.\/[\w./-]+)$/.test(program)) return false;
+    if (/^(?:\.\/)?gradlew(?:\.bat)?$/.test(program)) argv[0] = './gradlew';
+    if (argv[0] === 'gradle' && argv[1] === '-version') argv[1] = '--version';
+    pipelines.at(-1).push({ argv, merge });
+    argv = [];
+    merge = false;
+    return true;
   }
-  return list;
+  while (token.lastIndex < cmd.length) {
+    const match = token.exec(cmd);
+    if (!match) return null;
+    const word = match[0];
+    if (/^\s/.test(word)) continue;
+    if (word === '|' || word === '&&') {
+      if (!finish()) return null;
+      if (word === '&&') pipelines.push([]);
+    } else if (word === '2>&1') {
+      if (!argv.length || merge) return null;
+      merge = true;
+    } else {
+      if (merge) return null;
+      argv.push(word.replace(/'([^']*)'|"([^"]*)"/g, (_, single, double) => single ?? double));
+    }
+  }
+  return finish() ? pipelines : null;
 }
 function plan(cmd, cwd, scope) {
   const list = commands(cmd);
   const image = scope.devImage?.();
   if (!list || !image || !['list','read','terminal'].every(p => scope.permissions().includes(p))) return null;
   const location = scope.check(cwd || '.', 'terminal');
-  if (list.some(([bin]) => bin === 'git')) scope.check(location, 'git');
-  return { dev: true, cwd: location, key: createHash('sha256').update(JSON.stringify([scope.id,image,location,list])).digest('hex') };
+  if (!fs.statSync(location).isDirectory()) return null;
+  if (list.flat().some(({ argv }) => argv[0] === 'git')) scope.check(location, 'git');
+  return { dev: true, cwd: location, key: createHash('sha256').update(JSON.stringify([scope.id,image,scope.devOnline(),location,list])).digest('hex') };
 }
 async function ready(scope, signal) {
   const image = scope.devImage?.();
@@ -132,4 +164,4 @@ async function execute(scope, cmd, cwd, signal, outputs = [], collectJars = fals
   delete result.files;
   return result;
 }
-module.exports = { provision, wrapper, sources, commands, plan, ready, execute };
+module.exports = { description, provision, wrapper, sources, commands, plan, ready, execute };

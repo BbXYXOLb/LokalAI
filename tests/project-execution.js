@@ -449,3 +449,89 @@ test('npm and pip dependencies run inside the same disposable container with the
   assert.match(result.stdout, /python-ok/);
   assert.equal(fs.existsSync(path.join(scope.root, 'node_modules')), false);
 });
+
+const diagnosticChain = 'pwd && ls -la && java -version 2>&1 | head -3 && gradle -version 2>&1 | head -8';
+
+test('Docker command parser checks every segment and keeps quoted text literal', () => {
+  const { commands } = require('../core/tools/dev-sandbox');
+  assert.deepEqual(commands(diagnosticChain).map(pipe => pipe.length), [1,1,2,2]);
+  assert.deepEqual(commands("echo 'a && b | c' | head -1")[0][0].argv, ['echo','a && b | c']);
+  for (const cmd of ['pwd &&', 'ls || head', 'ls | docker ps', 'ls && sudo reboot', 'ls; pwd',
+    'ls > file', 'ls | sh', 'pwd & ls', 'echo $(pwd)', 'echo "broken', 'node -v\nls', 'pwd |', '||']) {
+    assert.equal(commands(cmd), null, cmd);
+  }
+});
+
+test('Docker terminal reopens an existing stage after switching policy and reports actual pipeline output', {
+  skip: !process.env.LOKALAI_DEV_IMAGE,
+}, async t => {
+  const { parent, sandbox, permissions, convId, store } = fixture(t);
+  const id = newProject(permissions, convId, sandbox);
+  const root = permissions.scope(id).root;
+  permissions.set(id, { read:true, list:true, create:true, edit:true, terminal:true });
+  permissions.setTerminalPolicy(id, 'approved-only');
+  const workspace = createWorkspace({ emit() {}, getWindow: () => assert.fail('Unexpected approval'),
+    policyPath: path.join(parent, 'policy.json') });
+  const task = stage('diagnose', ['report.txt'], { goal: 'Запусти диагностику и запиши отчёт' });
+  const full = process.env.LOKALAI_FABRIC === 'docker';
+  const cmd = full ? diagnosticChain : 'pwd && ls -la && node --version 2>&1 | head -1 && echo "two words" | head -1';
+  const seen = [];
+  let plans = 0, requests = 0;
+  const create = manager => createProjectOrchestration({ store, workspacePermissions: manager, toolMode: workspace.mode,
+    providers: () => ({}), context: () => 32768,
+    changed() { seen.push(require('../core/task-progress').progressSnapshot(store.getOrchestration(convId))); },
+    tools: (cid, registry, signal, scope, unattended, observe) =>
+      workspace.turn(cid, observe).tools(registry, signal, scope, true, true, unattended),
+    model: { local(messages, opts) {
+      if (!opts.tools) { plans++; return { content: JSON.stringify({ tasks: [task] }) }; }
+      requests++;
+      if (requests === 1) {
+        const description = opts.tools.find(t => t.function.name === 'terminal.run').function.description;
+        assert.match(description, /Linux Docker/);
+        assert.doesNotMatch(messages[0].content, /только заранее одобренную/);
+        return { toolCalls: [{ id:'diagnose', name:'terminal.run', arguments:{ cmd } }] };
+      }
+      const response = JSON.parse(messages.at(-1).content);
+      assert.equal(response.ok, true, JSON.stringify(response));
+      if (requests === 2) {
+        assert.equal(response.result.exit, 0, JSON.stringify(response.result));
+        const text = response.result.stdout;
+        assert.match(text, /^\/tmp\/project\n/);
+        if (full) {
+          assert.match(text, /version "21/);
+          assert.match(text, /Gradle 8\.10\.2/);
+        } else assert.match(text, /v24\..*\ntwo words/);
+        return { toolCalls: [{ id:'write', name:'fs.write', arguments:{ path:'report.txt', content:text } }] };
+      }
+      return { content:'Готово' };
+    } } });
+  const original = await create(permissions).start({ convId, root, workspaceId:id, goal:'Отчёт',
+    config:settings({ mode:'autonomous' }), providers:[] });
+  const strictTools = workspace.turn(convId).tools(require('../core/tools').buildTools({}, { scope: permissions.scope(id) }),
+    new AbortController().signal, permissions.scope(id), true, true, false);
+  const denial = await strictTools.call('terminal.run', { cmd });
+  assert.equal(denial.code, 'TERMINAL_SCOPE');
+  Object.assign(original.tasks[0], { status:'blocked', attempts:1, blocker:denial.blocker, error:denial.error,
+    diagnostic:{ code:denial.code }, stageCapabilities:{ terminalPolicy:'approved-only' } });
+  original.status = 'blocked';
+  store.saveOrchestration(original);
+  permissions.setTerminalPolicy(id, 'autonomous', process.env.LOKALAI_DEV_IMAGE, true);
+  const restored = createWorkspacePermissions(path.join(parent, 'permissions.json'));
+  const service = create(restored);
+  const ready = await service.recheck(convId);
+  assert.equal(ready.status, 'paused');
+  assert.equal(ready.readinessResolved, true);
+  assert.equal(ready.tasks[0].blocker, undefined);
+  const run = await service.resume(convId);
+  assert.equal(run.status, 'done', JSON.stringify([run.errors, run.tasks[0].error, run.integration]));
+  assert.equal(run.id, original.id);
+  assert.equal(plans, 1);
+  assert.equal(requests, 3);
+  assert.equal(run.tasks[0].stageCapabilities.terminalPolicy, 'autonomous');
+  assert.ok(seen.some(p => p.status === 'running' && p.stages[0]?.activity?.name === 'terminal.run' && !p.stages[0].error));
+  assert.equal(seen.at(-1).percent, 100);
+  assert.match(fs.readFileSync(path.join(root,'report.txt'),'utf8'), /\/tmp\/project/);
+  const failure = await strictTools.call('terminal.run', { cmd:'node -e "process.exit(7)" 2>&1 | head -1 && echo unexpected' });
+  assert.equal(failure.result?.exit, 7, JSON.stringify(failure));
+  assert.doesNotMatch(failure.result.stdout, /unexpected/);
+});

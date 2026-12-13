@@ -464,9 +464,9 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     const ag = agentMod.createAgent({
       llm: { chatComplete: callAgentModel },
       tools: activity.tools(registry, controller.signal, scope, projectPermissions.hasProjects()),
-      system: scope ? agentMod.AGENT_SYSTEM_PROMPT + '\nРабочая директория: ' + JSON.stringify(scope.root) +
+      system: scope ? agentMod.agentSystemPrompt({ isolated: !!scope.devImage?.() }) + '\nРабочая директория: ' + JSON.stringify(scope.root) +
         '\nРазрешения проекта: ' + (scope.permissions?.().join(', ') || 'локальные файловые инструменты с подтверждением записи') +
-        '. Используй относительные пути. При отказе используй указанную разрешённую альтернативу либо сообщи о блокировке. Не повторяй отказанный запрос. Ищи JDK и SDK через system.environment.' : undefined,
+        '. Используй относительные пути. При отказе используй указанную разрешённую альтернативу либо сообщи о блокировке. Не повторяй отказанный запрос.' : undefined,
       takeUpdates: delegated.takeUpdates,
       ackUpdates: delegated.ackUpdates,
       onUpdateIteration: () => {

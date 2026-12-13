@@ -292,6 +292,17 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           }
           // Only a parsed, revalidated operation may ask in an interactive project.
           const askSafe = autonomousProject && tool?.restrictedToSafe && safe && !approvedOnly && scope?.terminalPolicy?.() === 'confirm';
+          if (!signal.aborted && selected !== 'deny' && terminalPolicy === 'autonomous' && name === 'terminal.run' && !safe) {
+            const missingImage = !scope.devImage?.();
+            const denied = !['read','list','terminal'].every(p => scope.permissions().includes(p));
+            const error = missingImage ? 'Нет согласованного образа Docker.' :
+              denied ? 'Для снимка Docker нужны права read, list и terminal.' :
+              'Проверьте cwd и синтаксис команды Docker. Поддерживаются &&, | и 2>&1. Команда на хосте не запускалась.';
+            event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
+            return { ok: false, code: missingImage ? 'DOCKER_UNAVAILABLE' :
+              denied ? 'ACCESS_DENIED' : 'INVALID_TOOL_ARGUMENTS',
+              error, alternatives: ['fs.read', 'fs.edit'] };
+          }
           if (!signal.aborted && unattended && selected === 'confirm' && !askSafe) {
             const alternatives = restricted ? ['system.which', 'system.version', 'system.environment', 'fs.edit', 'lokalai-project'] : [];
             const details = blocker('approval', 'Действие требует предварительно согласованных прав проекта',
