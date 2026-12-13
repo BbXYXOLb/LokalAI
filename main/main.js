@@ -9,7 +9,8 @@ const config = require('../core/config');
 const { migrate, windowSettings, windowDefaults, catalog } = require('../core/settings-center');
 const voiceService = require('./voice');
 const intent = require('../core/intent');
-const { settings: orchestrationSettings, projectBudget, chatIntent, projectIntent, shouldPlan } = require('../core/orchestrator');
+const { newProject, legacyFolder, bindLegacy } = require('./project-binding');
+const { specification, settings: orchestrationSettings, projectBudget, chatIntent, projectIntent, shouldPlan } = require('../core/orchestrator');
 const { createProjectOrchestration, sandboxRoot, access: projectAccess, discover: discoverAndroid } = require('./project-orchestration');
 const engine = require('../core/engine');
 const profileStore = require('../core/engine-profile-store');
@@ -384,7 +385,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     activity.setLimit(gen.steps);
     const scope = remoteSafe ? null : projectFallback || projectPermissions.scope(projectPermissions.chat(convId).active);
     const canShare = !projectFallback && !remoteSafe && projectPermissions.canShare(convId);
-    let localRegistry = scope ? toolsIndex.buildTools(cfg, { scope }) : toolRegistry;
+    let localRegistry = scope ? toolsIndex.buildTools(cfg, { scope, canShare: () => canShare && projectPermissions.canShare(convId) }) : toolRegistry;
     if (scope?.permissions?.().includes('share') && !provider && !projectFallback) {
       localRegistry.addMany(toolRegistry.list().filter(({ name }) => name.startsWith('browser.')));
     }
@@ -1684,7 +1685,11 @@ function registerIpc() {
   handle('project:plan', (evt) => {
     if (!fromMainFrame(evt) || remoteConversation(currentConvId)) return { ok: false };
     const run = projectOrchestration?.get(currentConvId);
-    return { ok: true, run, progress: progressSnapshot(run), budget: run ? projectBudget(run) : null, active: runningProject?.convId === currentConvId };
+    let legacyRoot;
+    if (run?.workspaceKind === 'sandbox' && !run.workspaceId) {
+      try { legacyRoot = legacyFolder(run, sandboxRoot()); } catch { /* Missing or inaccessible. */ }
+    }
+    return { ok: true, run, legacyRoot, progress: progressSnapshot(run), budget: run ? projectBudget(run) : null, active: runningProject?.convId === currentConvId };
   });
   handle('project:control', async (evt, input) => {
     const convId = currentConvId;
@@ -1693,6 +1698,9 @@ function registerIpc() {
       if (['pause-project', 'cancel-project'].includes(input?.action) && runningProject?.convId === convId) {
         if (input.action === 'cancel-project') runningProject.cancel = true;
         runningProject.controller.abort(Object.assign(new Error('Проект остановлен пользователем'), { code: 'PROJECT_CONTROL' }));
+      } else if (input?.action === 'bind-sandbox') {
+        if (currentAbort || runningProject) return { ok: false, error: 'Дождитесь остановки проекта' };
+        bindLegacy(projectPermissions, store, projectOrchestration.get(convId), sandboxRoot(), input.root);
       } else if (input?.action === 'recheck') {
         if (currentAbort || runningProject) return { ok: false, error: 'Дождитесь остановки проекта' };
         const run = await projectOrchestration.recheck(convId);
@@ -2319,10 +2327,13 @@ async function projectFromChat(convId, last, controller, preferences, payload, t
   }
   try { saveSubmission(convId, last.content, payload.requestId, attachmentPreviews(payload.attachments)); }
   catch (error) { throw Object.assign(error, { phase: 'database' }); }
-  const workspaceId = projectPermissions.chat(convId).active;
+  let workspaceId = projectPermissions.chat(convId).active;
   const workspaceKind = workspaceId ? 'external' : 'sandbox';
   let scope;
   try {
+    if (!workspaceId && specification(last.content, payload.intentKind).development) {
+      workspaceId = newProject(projectPermissions, convId, sandboxRoot());
+    }
     scope = projectAccess({ convId, workspaceId, workspaceKind, project: preferences.project }, projectPermissions);
     scope.check('.', 'list');
   } catch (error) { throw Object.assign(error, { phase: 'workspace' }); }
@@ -2333,7 +2344,7 @@ async function projectFromChat(convId, last, controller, preferences, payload, t
   const plannerUnavailable = preferences.planner === 'local' || external.some(({ id }) => id === preferences.planner) ? null :
     preferences.mode === 'autonomous' ? 'autonomous-consent' : !projectPermissions.canShare(convId) ? 'project-sharing' :
     !externalAllowed ? 'delegation-disabled' : 'provider-unavailable';
-  const options = { ...preferences, project: '', ...(scope.sandbox ? { testCommand: '' } : {}), planner: plannerUnavailable ? 'local' : preferences.planner, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
+  const options = { ...preferences, project: '', planner: plannerUnavailable ? 'local' : preferences.planner, parallel: Math.min(preferences.parallel, modelSettings.maxConcurrentTasks || 1) };
   autoTitleConversation(convId, last.content);
   deleteAgentResume(convId);
   return projectRun(convId, controller, async () => {

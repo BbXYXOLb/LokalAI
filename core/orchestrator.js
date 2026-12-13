@@ -12,7 +12,7 @@ const defaults = Object.freeze({
   tokenBudget: 1000000, output: 2048, steps: 12, noProgress: 3, progressRetries: 1, attempts: 2, parallel: 2, wallMinutes: 480, autoContinue: true, constraints: '', testCommand: '',
 });
 const settingsRanges = {
-  tokenBudget: [30000, 10000000], maxTasks: [1, 24], context: [2048, 32000], output: [256, 4096], steps: [1, 500],
+  tokenBudget: [30000, 10000000], maxTasks: [1, 24], context: [2048, 1048576], output: [256, 65536], steps: [1, 500],
   noProgress: [1, 30], progressRetries: [0, 4], attempts: [1, 4], parallel: [1, 4], wallMinutes: [1, 1440],
 };
 
@@ -133,6 +133,7 @@ function validatePlan(input, config, providers = [], root) {
       const label = field + ".criteria[" + i + "]";
       if (discovery) return { type: 'discovery' };
       if (!local && check?.type === 'advice') return { type: 'advice' };
+      if (local && ['compile', 'build', 'launch', 'wrapper'].includes(check?.type)) return { type: check.type };
       if (local && check?.type === 'test' && config.testCommand.trim()) return { type: 'test' };
       if (!local || !check || !['exists', 'changed', 'contains', 'json', 'javascript', 'records', 'workbook'].includes(check.type)) {
         const reason = check?.type === 'test' ? 'команда тестирования не задана пользователем' : 'неподдерживаемый тип ' + JSON.stringify(check?.type);
@@ -327,6 +328,7 @@ function plannerPrompt(project, providerIds, hasTestCommand) {
     'Только вспомогательному исследованию без артефактов и контрактов (критерий advice или exists) можно задать optionalResearch — строку с конкретным запасным способом для зависимого локального этапа. Обязательные этапы ТЗ пропускать нельзя.',
     'weight — относительный вес результата от 1 до 100. Используй больший вес для этапов с более существенным результатом.',
     'Локальные инструменты читают рабочую папку проекта и записывают только перечисленные артефакты. Поддерживаемые проверки: exists, changed, contains (text), json, javascript (синтаксис скрипта). Для создания или изменения используй changed. ',
+    'Отдельные критерии без path для явно обязательных результатов: compile (компиляция), build (сборка), wrapper (Gradle Wrapper), launch (запуск). Не заменяй эти проверки наличием исходников. Для документации они не нужны.',
     hasTestCommand ? 'Используй {"type":"test"} для проверки командой, заданной пользователем. Перечисляй в files входы тестирования.' : '',
     'files и artifacts — массивы строк. Каждый путь artifacts и файлового criteria должен совпадать с элементом files того же этапа. Используй относительные пути с /, без .., абсолютных путей, шаблонов и каталогов. criteria — массив объектов type/path, а для contains добавь text.',
     'Для зависимых компонентов укажи contracts: [{kind:"signature"|"data"|"api",path:"файл из files",text:"точный фрагмент исходника"}]. Потребители должны соблюдать эти контракты. Перечисляй в artifacts все файлы, которые план создаёт или меняет.',
@@ -350,7 +352,7 @@ function taskInput(run, task) {
     task: { id: task.id, title: task.title, goal: task.goal, files: task.files, inputs: task.inputs,
       artifacts: task.artifacts, criteria: task.criteria, contracts: task.contracts || [] },
     dependencies: run.tasks.filter((item) => task.dependencies.includes(item.id)).map(({ id, result, artifacts, contracts, criteria }) => ({ id, result, artifacts, contracts: contracts || [], criteria })),
-    previousError: task.error,
+    previousError: task.error, verificationError: task.verificationError,
     updates: run.updates || [],
     alternatives: run.tasks.filter(item => item.status === 'skipped' && task.dependencies.includes(item.id))
       .map(item => ({ id: item.id, reason: item.error, strategy: item.optionalResearch })),
@@ -496,6 +498,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       const result = await verify(run, task, response, signal, () => save(run));
       if (cancelled()) return;
       task.result = result;
+      delete task.verificationError;
       delete task.pendingFinding;
       task.error = null;
       delete task.diagnostic;
@@ -812,8 +815,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   function setIntegrationCommand(convId, command) {
     if (active.has(convId)) return;
     const run = get(convId);
-    if (!run || !['blocked', 'paused'].includes(run.status) ||
-        !(run.integration?.status === 'blocked' || run.tasks.some(({ blocker }) => blocker))) return;
+    if (!run || !['blocked', 'paused'].includes(run.status)) return;
     run.config.testCommand = settings({ ...run.config, testCommand: command }).testCommand;
     save(run);
   }
@@ -822,13 +824,13 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     if (active.has(convId)) return;
     const run = get(convId);
     if (!run?.tasks.length || !['blocked', 'paused'].includes(run.status)) return;
-    const keys = ['steps', 'noProgress', 'progressRetries'];
+    const keys = ['steps', 'noProgress', 'progressRetries', 'context', 'output'];
     const limits = settings({ ...run.config, ...Object.fromEntries(keys.filter((key) => Object.hasOwn(input, key))
       .map((key) => [key, input[key]])) });
     if (keys.every((key) => run.config[key] === limits[key])) return;
-    if (limits.steps !== run.config.steps) {
+    for (const key of ['steps', 'context', 'output']) if (limits[key] !== run.config[key]) {
       for (const task of run.tasks) {
-        if (task.status !== 'done' && task.model === 'local') task.steps = limits.steps;
+        if (task.status !== 'done' && task.model === 'local') task[key] = limits[key];
       }
     }
     for (const key of keys) run.config[key] = limits[key];
@@ -925,4 +927,4 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   return { get, start, resume, edit, modify, projectMessage, increaseBudget, setIntegrationCommand, setProgressLimits, recheck };
 }
 
-module.exports = { checkCoverage, settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, projectIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };
+module.exports = { specification, checkCoverage, settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, projectIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };

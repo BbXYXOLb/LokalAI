@@ -188,6 +188,14 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       executable = dockerExecutable(platform);
       if (!files || !executable) return null;
       isolatedTest = { image: args[0], recipe: args[1], files };
+    } else if (verb === 'git' && args.length === 1 && args[0] === 'init') {
+      scope.check(cwd, 'git');
+      const target = scope.check(path.join(cwd, '.git'), 'create');
+      if (fs.lstatSync(target, { throwIfNoEntry: false })) return null;
+      executable = platform === 'win32' ? path.join(process.env.ProgramW6432 || process.env.ProgramFiles || 'C:/Program Files', 'Git', 'cmd', 'git.exe') : '/usr/bin/git';
+      if (!fs.existsSync(executable)) return null;
+      git = true;
+      argv = ['init', '--template=', '--', '.'];
     } else if (verb === 'git' && gitReadArgs(args)) {
       scope.check(cwd, 'git');
       scope.check(cwd, 'list');

@@ -61,7 +61,7 @@ function buildTools(cfg, opts = {}) {
 
   // Web (web.search / web.read) — выключается настройкой web.enabled=false.
   let webList = [];
-  if (!opts.scope && webCfg.enabled !== false) {
+  if ((!opts.scope || opts.canShare?.()) && webCfg.enabled !== false) {
     webList = webTools.createWebTools({
       maxResults: webCfg.maxResults || 8,
       maxChars: limits.maxToolResultChars || 20000,
@@ -69,6 +69,10 @@ function buildTools(cfg, opts = {}) {
     });
   }
 
+  if (opts.scope) webList = webList.filter(t => t.name !== 'weather').map(t => ({ ...t, run(args, ctx) {
+    if (!opts.canShare?.()) throw new Error('Передача данных проекта запрещена');
+    return t.run(args, ctx);
+  } }));
   for (const t of fsList.concat(createSystemTools(), createAndroidTools({ scope: opts.scope, root: config.resolvePath('data/android') }), termList, projList, browserList, webList, documents)) registry.register(opts.scope ? { ...t, parallel: false } : t);
   if (browser.close) {
     // Браузер (playwright) закрывается вместе с реестром инструментов.

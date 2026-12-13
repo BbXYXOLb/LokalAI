@@ -968,7 +968,7 @@ function showProjectSettings(result) {
     else input.value = value;
   }
 }
-function drawProjectPlan({ run: plan, active, budget, progress }) {
+function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
   const previous = shownPlan;
   shownPlan = plan;
   const tasks = plan?.tasks || [];
@@ -1029,6 +1029,15 @@ function drawProjectPlan({ run: plan, active, budget, progress }) {
     if (attempt.truncated) details.append(element('p', '', 'Ответ сохранён частично.'));
     return details;
   }));
+  const bind = $('#orchestration-bind');
+  bind.hidden = active || !legacyRoot;
+  if (!bind.hidden) {
+    bind.textContent = 'Привязать существующую папку ' + legacyRoot;
+    bind.onclick = () => run(async () => {
+      if (await projectControl('bind-sandbox', { root: legacyRoot })) await refreshProjectPermissions();
+    });
+  }
+  if (plan?.workspaceId && previous?.workspaceId !== plan.workspaceId) run(refreshProjectPermissions);
   $('#orchestration-resume').hidden = active || !tasks.length || ['done', 'cancelled'].includes(plan.status);
   $('#orchestration-pause').hidden = !active;
   $('#orchestration-cancel').hidden = !plan || ['done', 'cancelled'].includes(plan.status);
