@@ -1517,13 +1517,20 @@ function showUpdates(update) {
   migrationAvailable = update.migration === true;
   const busy = ['checking', 'downloading', 'preparing', 'waiting', 'installing'].includes(state);
   $('#updates-current').textContent = 'Текущая версия · ' + current;
-  $('#updates-candidate').textContent = candidate ?
-    [candidate.value, candidate.publishedAt ? new Date(candidate.publishedAt).toLocaleDateString('ru') : '',
-      ((candidate.installer?.size || candidate.size) / 1024).toFixed(0) + ' КБ'].filter(Boolean).join(' · ') : '';
-  $('#updates-notes').hidden = !candidate?.notes;
-  $('#updates-notes-text').textContent = candidate?.notes || '';
-  $('#updates-install').textContent = migrationAvailable ? 'Перейти на управляемую установку' : 'Скачать и установить';
-  $('#updates-install').disabled = busy || !(supported || migrationAvailable) || !candidate;
+  const latest = candidate || update.latest;
+  $('#updates-candidate').textContent = latest ?
+    ['Последняя версия · ' + latest.value, latest.publishedAt ? new Date(latest.publishedAt).toLocaleDateString('ru') : '',
+      latest.size ? ((migrationAvailable && latest.installer ? latest.installer.size : latest.size) / 1024).toFixed(0) + ' КБ' : ''].filter(Boolean).join(' · ') : '';
+  $('#updates-notes').hidden = !latest?.notes;
+  $('#updates-notes-text').textContent = latest?.notes || '';
+  $('#updates-download').hidden = migrationAvailable;
+  $('#updates-download').disabled = busy || !supported || !candidate || state === 'downloaded';
+  $('#updates-install').textContent = migrationAvailable ? 'Перейти на управляемую установку' : 'Установить и перезапустить';
+  $('#updates-install').disabled = busy || !candidate || !(migrationAvailable || supported && state === 'downloaded');
+  const link = $('#updates-installer');
+  link.hidden = !latest?.installer || !(error || !supported || candidate);
+  if (latest?.installer) link.href = latest.installer.url;
+  else link.removeAttribute('href');
   $('#updates-check').disabled = busy;
   $('#updates-mode').disabled = busy;
   $('#updates-channel').disabled = busy;
@@ -1531,8 +1538,8 @@ function showUpdates(update) {
   $('#updates-progress').hidden = !['downloading', 'installing'].includes(state);
   if (state === 'downloading') $('#updates-progress').value = progress;
   else $('#updates-progress').removeAttribute('value');
-  const labels = { checking: 'Проверяем GitHub', available: 'Доступно обновление', current: 'Новых версий нет',
-    downloaded: 'Пакет скачан и проверен', preparing: 'Подготавливаем установку Windows', downloading: 'Скачиваем и проверяем пакет', waiting: 'Ожидаем завершения активных задач', installing: 'Перезапускаем LokalAI для установки' };
+  const labels = { checking: 'Проверяем GitHub', available: 'Доступно обновление', current: latest ? 'Новых версий нет' : 'В этом канале нет доступных пакетов',
+    downloaded: 'Пакет скачан и проверен', preparing: 'Подготавливаем установку Windows', downloading: 'Скачиваем и проверяем пакет · ' + progress + '%', waiting: 'Ожидаем завершения активных задач', installing: 'Перезапускаем LokalAI для установки' };
   $('#updates-status').textContent = error || (!(supported || migrationAvailable) ? 'Установка обновлений доступна в управляемой версии Windows' : labels[state] || '');
   const statuses = { installed: 'Установлено', restored: 'Восстановлено после сбоя', failed: 'Сбой обновления' };
   $('#updates-history').replaceChildren(...history.map((item) => element('li', '', [
@@ -1544,12 +1551,18 @@ function showUpdates(update) {
   }
 }
 subscribe('updates:state', showUpdates);
+$('#updates-download').onclick = () => run(async () => showUpdates(await invoke('updates:download')));
+$('#updates-installer').onclick = (event) => {
+  event.preventDefault();
+  return run(() => invoke('updates:installer'));
+};
 $('#updates-check').onclick = () => run(async () => showUpdates(await invoke('updates:check')));
 $('#updates-channel').onchange = $('#updates-mode').onchange = () => run(async () => {
   const previous = await invoke('updates:preferences');
   const mode = $('#updates-mode').value;
-  if (mode === 'auto' && previous.mode !== 'auto' &&
+  if (mode === 'auto' && (previous.mode !== 'auto' || previous.channel !== $('#updates-channel').value) &&
       !await ask('Включить автоматическую установку?', 'LokalAI перезапустится после завершения активных задач.', { confirm: 'Включить' })) {
+    $('#updates-channel').value = previous.channel;
     $('#updates-mode').value = previous.mode || 'notify';
     return;
   }

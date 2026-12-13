@@ -220,7 +220,8 @@ const updateChannels = ['stable', 'rc', 'nightly'];
 const updateModes = ['notify', 'download', 'auto'];
 function updatePreferences() {
   const saved = config.getConfig().updates || {};
-  return { channel: updateChannels.includes(saved.channel) ? saved.channel : 'stable',
+  const defaultChannel = app.getVersion().includes('-nightly.') ? 'nightly' : 'stable';
+  return { channel: updateChannels.includes(saved.channel) ? saved.channel : defaultChannel,
     mode: updateModes.includes(saved.mode) ? saved.mode : 'notify' };
 }
 
@@ -1130,8 +1131,19 @@ function registerIpc() {
     return { ok: true, ...updatePreferences() };
   });
   handle('updates:check', (evt) => fromMainFrame(evt) ? checkPreferredUpdates() : { ok: false });
+  handle('updates:installer', async (evt) => {
+    const url = updates.snapshot().latest?.installer?.url;
+    if (!fromMainFrame(evt) || !url) return { ok: false };
+    await shell.openExternal(url);
+    return { ok: true };
+  });
+  handle('updates:download', (evt) => fromMainFrame(evt) ? updates.start(false, false, true) : { ok: false });
   handle('updates:migrate', (evt) => fromMainFrame(evt) ? updates.migrateInstall() : { ok: false });
-  handle('updates:apply', (evt, input) => fromMainFrame(evt) ? updates.start(input?.rollback === true, input?.defer === true) : { ok: false });
+  handle('updates:apply', (evt, input) => {
+    if (!fromMainFrame(evt)) return { ok: false };
+    if (!input?.rollback && updates.snapshot().state !== 'downloaded') return updates.snapshot();
+    return updates.start(input?.rollback === true, input?.defer === true);
+  });
 
   handle('engine:status', async () => {
     const es = await engine.status();
