@@ -162,7 +162,7 @@ test('реальные Git, Maven Central, Gradle и javac с исправлен
   assert.ok(require('../core/tools/gradle').hasWrapper(scope));
   assert.ok(fs.existsSync(path.join(root, '.git', 'HEAD')));
   assert.equal(fs.readFileSync(path.join(root, 'report.txt'), 'utf8'), 'verified');
-  assert.equal(execFileSync(java, ['-cp', path.join(root, jar), 'Main'], { encoding: 'utf8' }).trim(), '42');
+  assert.equal(execFileSync(java, ['-cp', jar, 'Main'], { cwd: root, encoding: 'utf8' }).trim(), '42');
 });
 
 test('Gradle без компиляции и тестов не подтверждает их выполнение', () => {

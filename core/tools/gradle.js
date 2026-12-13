@@ -28,7 +28,9 @@ function launch(scope, task) {
   if (!java || !path.isAbsolute(java) || !fs.existsSync(java)) throw blocked(blocker('test', 'Укажите JAVA_HOME установленного JDK'));
   let entry;
   if (task !== 'wrapper' && hasWrapper(scope)) {
-    entry = [scope.check(wrapper[0], 'read'), 'org.gradle.wrapper.GradleWrapperMain'];
+    // The Windows Java launcher converts classpath arguments through the
+    // system code page. hasWrapper already validated this file under cwd.
+    entry = [wrapper[0], 'org.gradle.wrapper.GradleWrapperMain'];
   } else {
     const lib = process.env.GRADLE_HOME && path.join(process.env.GRADLE_HOME, 'lib');
     const jars = lib && path.isAbsolute(lib) && fs.existsSync(lib) ? fs.readdirSync(lib) : [];
