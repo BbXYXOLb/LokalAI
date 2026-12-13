@@ -245,6 +245,8 @@ function projectIntent(run, text) {
   if (!run?.tasks.length || !['blocked', 'paused', 'running'].includes(run.status)) return null;
   const kind = chatIntent(text);
   if (kind === 'resume') return kind;
+  // A new project submission must pass through the existing plan replacement guard.
+  if (shouldPlan(run.config?.mode, text) && /(?:заново|с нуля|новый проект|from scratch|new project)/iu.test(text)) return null;
   if (/^(?:уточнен|ответ|исправлен|поправк|добавь|исправь|требован|используй|вместо|учти|сделай|нужно|не используй|change |add |use )/iu.test(text.trim())) return 'clarify';
   if (kind === 'conversation' || kind === 'question' || /\?\s*$|^\/chat\s/iu.test(text.trim())) return 'chat';
   return 'clarify';
@@ -872,7 +874,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     if (requestId && store.hasSubmission(convId, requestId)) return { duplicate: true, run };
     const task = live ? run.tasks.find(item => item.model === 'local' && item.status === 'running') :
       run.tasks.find(item => ['blocked', 'paused'].includes(item.status) && dependenciesDone(run, item));
-    if (!live && !task && !run.tasks.some(item => item.status === 'pending') && kind === 'clarify' && !run.tasks.some(item => item.preliminary)) {
+    if (!live && !task && !run.tasks.some(item => item.status === 'pending') && kind === 'clarify' && !run.tasks.every(item => item.preliminary)) {
       throw new Error('Все этапы уже выполнены. Дополните план в редакторе перед продолжением.');
     }
     if (live && !task) throw new Error('Дождитесь начала выполнения локального этапа');

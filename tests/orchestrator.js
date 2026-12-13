@@ -1140,6 +1140,7 @@ test('Продолжи после блокировки и повторного �
   assert.equal(blocked.status, 'blocked');
   assert.equal(projectIntent(blocked, 'Продолжи выполнение текущего этапа'), 'resume');
   assert.equal(projectIntent(blocked, 'Что такое Java?'), 'chat');
+  assert.equal(projectIntent(blocked, 'Исправь Android приложение заново'), null);
   service.projectMessage(convId, 'Используй локальные данные', 'fix', blocked.id);
   assert.ok(service.projectMessage(convId, 'Используй локальные данные', 'fix', blocked.id).duplicate);
   store.close();
