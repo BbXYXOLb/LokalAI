@@ -29,7 +29,8 @@ function legacyFolder(run, sandbox) {
 
 function bindLegacy(manager, store, run, sandbox, expected) {
   const root = legacyFolder(run, sandbox);
-  if (!root || root !== expected || manager.chat(run.convId).active) throw new Error('Проверьте папку сохранённого плана');
+  const active = manager.chat(run.convId).active;
+  if (!root || root !== expected || (active && manager.scope(active).root !== root)) throw new Error('Проверьте папку сохранённого плана');
   const prefix = path.basename(root) + '/';
   const local = file => {
     if (!relative(file) || !file.startsWith(prefix)) throw new Error('Файл за пределами проекта');
@@ -55,6 +56,6 @@ function bindLegacy(manager, store, run, sandbox, expected) {
   delete migrated.integration;
   manager.bind(run.convId, migrated.workspaceId);
   try { store.saveOrchestration(migrated); }
-  catch (error) { manager.bind(run.convId, null); throw error; }
+  catch (error) { manager.bind(run.convId, active || null); throw error; }
 }
 module.exports = { newProject, legacyFolder, bindLegacy };

@@ -1094,6 +1094,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
       const details = element('details', 'project-progress-diagnostics');
       const caps = task.stageCapabilities;
       const reasons = { progress: 'новые данные', repeated: 'данные уже получены', unavailable: 'инструмент недоступен',
+        permission: 'не хватает разрешений', arguments: 'неверные аргументы',
         'docker-create': 'Docker не создал контейнер', timeout: 'истекло время выполнения инструмента',
         'tool-error': 'ошибка инструмента', 'no-action': 'нет действия', 'no-new-data': 'нет новых данных',
         'reasoning-limit': 'исчерпан бюджет рассуждений', repetition: 'повтор внутри генерации', length: 'исчерпан лимит ответа',
@@ -1101,13 +1102,14 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
       details.append(element('summary', '', 'Диагностика прогресса'));
       if (caps) details.append(element('pre', '', [
         'Инструменты последней попытки — ' + caps.tools.join(', '), 'Права проекта — ' + (caps.permissions.join(', ') || 'локальная область'),
-        'Терминал — ' + caps.terminal, 'Git — ' + caps.git, 'Веб — ' + caps.web, 'Gradle — ' + caps.gradle, 'Проверка — ' + caps.verification,
+        'Терминал — ' + caps.terminal, 'Git — ' + caps.git, 'Веб — ' + caps.web, ...(caps.gradle ? ['Gradle — ' + caps.gradle] : []), 'Проверка — ' + caps.verification,
         ...(caps.denied.length ? ['Отключены политикой — ' + caps.denied.join(', ')] : []),
       ].join('\n')));
       details.append(element('pre', '', task.progressDiagnostics.map((round) =>
         'Запрос ' + round.query + ' · ' + round.response + ' · без прогресса ' + round.stagnant + '/' + round.limit +
         ' · смен стратегии ' + round.recovery + ' · ' + (reasons[round.cause] || '') + '\n' +
-        (round.request ? 'Вход/ответ ' + round.request.input + '/' + round.request.output + ' · рассуждения ' +
+        (round.request?.estimated ? 'Оценка входа ' + round.request.estimated + ' · окно ' + round.request.capacity + ' · символов инструмента ' + round.request.toolChars + '\n' : '') +
+        (round.request ? 'Бюджет входа/ответа ' + round.request.input + '/' + round.request.output + ' · рассуждения ' +
           (round.request.thinking || 'auto') + ' · токены ' + (round.request.reasoningBudgetTokens ?? 'не переданы') +
           ' · байты ' + round.request.maxReasoningBytes +
           (round.request.skipped.length ? ' · пропущены при смене стратегии ' + round.request.skipped.join(', ') : '') + '\n' : '') +

@@ -62,6 +62,8 @@ function report(error, phase, { convId, taskId } = {}) {
   const approval = code?.startsWith('APPROVAL_') || code === 'TERMINAL_SCOPE';
   const cancelInitiator = ['connect-timeout', 'idle-timeout', 'total-timeout', 'project-deadline', 'stage-pause', 'project-control', 'reasoning-guard', 'caller'].includes(err.cancelInitiator) ? err.cancelInitiator : null;
   const stalled = new Map([
+    ['permission', 'Доступ к операции запрещён. Проверьте права проекта и инструмента.'],
+    ['arguments', 'Модель передаёт аргументы, не соответствующие схеме инструмента.'],
     ['repeated', 'Повторные действия вернули уже известные данные.'],
     ['unavailable', 'Модель запрашивает недоступный инструмент. Проверьте права проекта и политику инструментов.'],
     ['docker-create', 'Docker не создал контейнер. Команда проекта не запускалась.'],

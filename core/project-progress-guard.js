@@ -15,6 +15,8 @@ function createProgressGuard(task, { limit, recoveries, save }) {
     // Transport and stream repairs have their own bounded retry paths in createAgent.
     const interrupted = ['model-error', 'reasoning-limit', 'repetition', 'aborted', 'invalid-call', 'length', 'empty'].includes(round.response);
     round.cause = round.fresh.length ? 'progress' : interrupted ? round.response :
+      round.tools.some(t => t.outcome === 'permission') ? 'permission' :
+      round.tools.some(t => t.outcome === 'arguments') ? 'arguments' :
       round.tools.some(t => t.outcome === 'unavailable') ? 'unavailable' :
       round.tools.some(t => t.outcome === 'docker-create') ? 'docker-create' :
       round.tools.some(t => t.outcome === 'timeout') ? 'timeout' :

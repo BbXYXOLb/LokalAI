@@ -21,6 +21,9 @@ function launch(scope, task) {
     throw blocked(blocker('approval', 'Для сборки нужны разрешения чтения и терминала', { permission: 'read + terminal' }));
   }
   scope.check('.', 'terminal');
+  if (scope.androidPolicy?.().localGradle === false && require('./android').detect(scope).android) {
+    throw blocked(blocker('approval', 'Локальная сборка Android запрещена политикой проекта', { permission: 'localGradle' }));
+  }
   const home = process.env.JAVA_HOME;
   const java = home && path.join(home, 'bin', process.platform === 'win32' ? 'java.exe' : 'java');
   if (!java || !path.isAbsolute(java) || !fs.existsSync(java)) throw blocked(blocker('test', 'Укажите JAVA_HOME установленного JDK'));
@@ -57,4 +60,10 @@ function gradleTool(scope, command) {
   };
 }
 
-module.exports = { gradleTask, gradleTool, hasWrapper };
+function completeWrapper(scope) {
+  return hasWrapper(scope) && ['gradlew', 'gradlew.bat'].every(file => {
+    const stat = fs.lstatSync(scope.check(file, 'read'), { throwIfNoEntry: false });
+    return stat?.isFile() && stat.nlink === 1 && stat.size > 0;
+  });
+}
+module.exports = { gradleTask, gradleTool, hasWrapper: completeWrapper };

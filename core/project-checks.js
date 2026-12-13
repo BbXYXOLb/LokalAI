@@ -20,14 +20,14 @@ function required(run, task) {
   const stages = task ? (task.covers || [local.indexOf(task) + 1]).map(n => spec.stages[n - 1]) : [];
   const text = (task ? [task.title, task.goal, ...stages] : [run.goal.split(/\n\nЭтапы/)[0], ...spec.criteria])
     .filter(Boolean).join('\n').replace(/(?:без|не требуется|не нужно|не надо|не запускай|не собирай|without|do not) [^.,;\n]+/giu, '');
-  if (sources || /gradle|компиляц|компилиру|собери проект|build the project/iu.test(text)) {
+  if (sources || spec.development || /собери проект|build the project|gradlew? (build|test|run)/iu.test(text)) {
     if (/скомпилир|компиляц|compile(?:Java|Kotlin)?\b/iu.test(text)) result.add('compile');
     if (/соб(?:ери|рать|ран)\s+(?:проект|приложение|мод|jar)|успешн\S* сборк|выполн\S* сборк|gradle[w]? build|build the project/iu.test(text)) result.add('build');
     if (/запуст\S* тест|тесты пройдены|run tests|gradle[w]? test/iu.test(text)) result.add('test');
     if (/запуст(?:и|ить) (?:приложение|программу|клиент|игру)|проверить запуск|gradle[w]? run\b|run the app/iu.test(text)) result.add('launch');
     if (/gradle wrapper|gradlew\.(?:bat|sh)/i.test(text)) result.add('wrapper');
   }
-  if (!task && spec.buildOutputs.length) result.add('build');
+  if (!task && spec.buildOutputs.some(f => !/\.zip$/i.test(f) || sources || spec.development)) result.add('build');
   return [...result];
 }
 

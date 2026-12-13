@@ -136,14 +136,14 @@ function androidProject(run, task) {
   return /android|\bapk\b|jetpack|андроид/iu.test([run.goal, task.goal, ...task.files, run.config.testCommand].join(' '));
 }
 
-function toolSet(run, task, signal, observed, manager, reads, store) {
+function toolSet(run, task, signal, observed, manager, reads, store, toolChars) {
   function current() {
     signal.throwIfAborted();
     return access(run, manager);
   }
   const scope = current();
   const { root } = scope;
-  const fileTools = createFsTools({ sandboxRoot: root, maxReadChars: 6000, check: scope.check });
+  const fileTools = createFsTools({ sandboxRoot: root, maxReadChars: toolChars, check: scope.check });
   const relativePath = (file) => file === '.' ? '.' : planPath(file, root);
   const registry = createRegistry();
   for (const tool of fileTools.filter(({ name }) => ['fs.read', 'fs.write', 'fs.edit'].includes(name))) {
@@ -151,6 +151,8 @@ function toolSet(run, task, signal, observed, manager, reads, store) {
     const editing = tool.name === 'fs.edit';
     registry.register({
       ...tool, parallel: false,
+      ...(!writing ? { inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties,
+        page: { type: 'integer', minimum: 1, description: 'Номер страницы с 1. Для продолжения передай nextPage.' } } } } : {}),
       description: editing ? tool.description + ' Только артефакты этапа.' : writing ? 'Запиши один из артефактов этапа целиком' : 'Прочитай файл внутри рабочей директории проекта',
       run(args) {
         const scope = current();
@@ -165,11 +167,30 @@ function toolSet(run, task, signal, observed, manager, reads, store) {
         }
         const before = fileData(root, file, writing && !editing, scope);
         if (!writing) {
-          observed({ type: 'read', path: file, hash: before.hash });
-          if (reads.get(file) === before.hash) return { path: file, unchanged: true, hash: before.hash };
-          reads.set(file, before.hash);
-          return { path: file, size: before.bytes, bytes: before.bytes, truncated: before.text.length > 6000,
-            content: before.text.slice(0, 6000) };
+          const page = args.page ?? 1;
+          // Escape-aware chunks preserve Unicode and fit inside the tool JSON envelope.
+          const width = Math.max(32, toolChars - JSON.stringify(file).length - 260);
+          const chunks = [];
+          let start = 0;
+          while (start < before.text.length) {
+            let end = Math.min(before.text.length, start + width);
+            while (JSON.stringify(before.text.slice(start, end)).length > width + 2) {
+              end = start + Math.floor((end - start) * .8);
+            }
+            if (/[\uD800-\uDBFF]/.test(before.text[end - 1]) && end < before.text.length) end--;
+            chunks.push(before.text.slice(start, end));
+            start = end;
+          }
+          const pages = Math.max(1, chunks.length);
+          if (!Number.isSafeInteger(page) || page < 1 || page > pages) throw Object.assign(new Error('Укажите страницу от 1 до ' + pages), { code: 'INVALID_TOOL_ARGUMENTS' });
+          const content = chunks[page - 1] || '';
+          const info = { path: file, page, pages, truncated: page < pages, nextPage: page < pages ? page + 1 : null };
+          const key = JSON.stringify([file, page]);
+          const hash = pages === 1 ? before.hash : createHash('sha256').update(content).digest('hex');
+          observed({ type: 'read', path: file, hash });
+          if (reads.get(key) === hash) return { ...info, unchanged: true, hash };
+          reads.set(key, hash);
+          return { ...info, size: before.bytes, bytes: before.bytes, content };
         }
         const result = tool.run({ ...args, path: file });
         const { hash } = fileData(root, file, false, scope);
@@ -313,7 +334,7 @@ function toolSet(run, task, signal, observed, manager, reads, store) {
     }
   }
   if (scope.id && manager.canShare(run.convId) && cfg.web?.enabled !== false) {
-    const web = require('../core/tools/web').createWebTools({ maxResults: 6, maxChars: 6000 });
+    const web = require('../core/tools').workspaceWeb(cfg.web || {}, Math.floor(toolChars / 2), scope, () => manager.canShare(run.convId));
     const search = web.find(({ name }) => name === 'web.search');
     const read = web.find(({ name }) => name === 'web.read');
     registry.register({ ...read, parallel: false, async run(args) {
@@ -707,6 +728,7 @@ function activity(run, target, save) {
 function createProjectOrchestration({ store, model, tools, providers, changed, context, toolMode = async () => 'allow', reasoningSupport = () => false, workspacePermissions, failure, redact = (value) => value }) {
   async function runVerification(run, scope, cmd, signal, observe) {
     const task = localGradleTask(cmd);
+    if (gradleTask(cmd) && await toolMode('terminal.run') === 'deny') throw blocked(blocker('approval', 'Терминал запрещён политикой', { permission: 'terminal.run' }));
     const tool = checkedTestTool(scope, cmd, signal);
     const registry = createRegistry().register(tool);
     // Only the exact verifier selected in settings may ask for a one-time manual approval.
@@ -774,7 +796,7 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       if (!command || task && !required(run, task).length) return null;
       if (run.config.mode !== 'autonomous' && !gradleTask(command)) return null;
       const android = /^lokalai-project\s+sha256:[a-f0-9]{64}\s+android-/.test(command);
-      const needed = [gradleTask(command) ? 'build.gradle' : localGradleTask(command) ? 'android.local_gradle' : 'terminal.run'];
+      const needed = gradleTask(command) ? ['terminal.run', 'build.gradle'] : [localGradleTask(command) ? 'android.local_gradle' : 'terminal.run'];
       for (const name of needed) {
         if (await toolMode(name) === 'deny') return {
           ...blocker('approval', 'Инструмент запрещён в настройках LokalAI', { tool: name, permission: name }),
@@ -784,7 +806,16 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       return checkReadiness(scope, run.config.testCommand.trim(), { android, signal, probes, skipPendingFiles: true });
     },
     baseline: (run, task) => baseline(run, task, workspacePermissions),
-    revalidate: (run, task) => revalidate(run, task, workspacePermissions),
+    revalidate(run, task) {
+      revalidate(run, task, workspacePermissions);
+      // Old plans could finish a build stage solely on the strength of file checks.
+      if (required(run, task).some(type => !task.result?.checks?.some(c => c.type === type && c.ok))) {
+        task.status = 'paused';
+        task.recoverable = task.verificationPending = true;
+        task.pendingFinding = task.result?.finding;
+        delete run.integration;
+      }
+    },
     async integrate(run, signal, save) {
       const tracker = activity(run, run, save);
       tracker.update('verification');
@@ -803,7 +834,8 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       for (const task of run.tasks) verifyContracts(scope, task.contracts);
       const cmd = run.config.testCommand.trim();
       const fingerprint = createHash('sha256').update(JSON.stringify([cmd, fingerprints])).digest('hex');
-      if (cmd && artifacts.length && run.integration?.fingerprint !== fingerprint) {
+      const needsCommand = artifacts.length > 0 || required(run).some(type => type !== 'wrapper');
+      if (cmd && needsCommand && run.integration?.fingerprint !== fingerprint) {
         if (run.config.mode === 'autonomous') {
           const problem = await checkReadiness(scope, cmd, { signal });
           if (problem) throw blocked(problem);
@@ -819,12 +851,13 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
         }
         if (gradleTask(cmd)) checkGradleEvidence(response.result, required(run));
       }
+      if (required(run).includes('wrapper') && !hasWrapper(scope)) throw blocked(blocker('test', 'Отсутствуют файлы Gradle Wrapper'));
       for (const task of run.tasks) revalidate(run, task, workspacePermissions);
       for (const file of run.specification.artifacts) {
         const stat = fs.lstatSync(scope.check(file, 'read'), { throwIfNoEntry: false });
         if (!stat?.isFile() || !stat.size || stat.nlink !== 1) throw new Error('Отсутствует или недоступен конечный артефакт: ' + file);
       }
-      return { fingerprint, files: artifacts.length, commandChecked: !!cmd && artifacts.length > 0 };
+      return { fingerprint, files: artifacts.length, commandChecked: !!cmd && needsCommand };
     },
     async verify(run, task, reply, signal, save) {
       const tracker = activity(run, task, save);
@@ -983,6 +1016,8 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
       const scope = access(run, workspacePermissions);
       const revision = run.updates?.length || 0;
       const changedInput = () => Object.assign(new Error('Получено уточнение проекта'), { code: 'PROJECT_INPUT_CHANGED' });
+      const cfg = generation.resolve(config.getConfig(), 'coding', context());
+      const toolChars = Math.min(cfg.toolChars, Math.max(1000, Math.floor(Math.min(task.context, cfg.input) * .75)));
       const registry = toolSet(run, task, signal, ({ type, path: file, hash, changed }) => {
         const key = JSON.stringify([type, file, hash]);
         if (type === 'write' && !changed) return;
@@ -992,15 +1027,41 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
         progress = true;
         task.checkpoint = [...(task.checkpoint || []), { type, path: file, hash }].slice(-30);
         save();
-      }, workspacePermissions, reads, store);
-      const cfg = generation.resolve(config.getConfig(), 'coding', context());
-      const minimum = estimateTokens([{ content: JSON.stringify(input) }]) + 4096;
-      const profile = { ...cfg, input: Math.min(Math.max(task.context, minimum), cfg.input), output: Math.min(task.output, cfg.output),
+      }, workspacePermissions, reads, store, toolChars);
+      // Keep dependencies in SQLite and fetch full findings only on demand.
+      const findings = new Map();
+      input.dependencies = input.dependencies.map(dep => {
+        const text = dep.result?.finding;
+        if (!text || text.length <= 1200) return dep;
+        findings.set(dep.id, text);
+        return { ...dep, result: { ...dep.result, finding: text.slice(0, 1000), truncated: true,
+          continuation: 'project.finding', chars: text.length } };
+      });
+      if (findings.size) registry.register({
+        name: 'project.finding', description: 'Прочитай сохранённый результат зависимости по id и смещению offset от 0.',
+        inputSchema: { type: 'object', properties: { id: { type: 'string' }, offset: { type: 'integer' } }, required: ['id'] },
+        run({ id, offset = 0 }) {
+          access(run, workspacePermissions).check('.', 'list');
+          const text = findings.get(id);
+          const width = Math.floor((toolChars - 200) / 6);
+          if (!text || !Number.isSafeInteger(offset) || offset < 0 || offset >= text.length || offset % width) {
+            throw new Error('Укажите id зависимости и nextOffset предыдущей страницы');
+          }
+          const content = text.slice(offset, offset + width);
+          guard.record('finding', id, createHash('sha256').update(content).digest('hex'));
+          return { content, nextOffset: offset + width < text.length ? offset + width : null };
+        },
+      });
+      const base = estimateTokens([{ content: JSON.stringify(input) }, { content: JSON.stringify(registry.openai()) }]);
+      const demand = base + Math.ceil(toolChars / 3) + 2048;
+      const inputLimit = Math.min(cfg.input, Math.max(task.context, demand));
+      const output = Math.min(task.output, cfg.output, Math.max(256, cfg.budget - demand));
+      const profile = { ...cfg, input: inputLimit, output, reserve: output,
         steps: task.steps, thinking: task.attempts > 1 ? 'off' : (run.thinking || 'auto'), retries: 1, repeatedText: true,
         repeatedActions: true, repairJson: true };
       const supportsReasoningBudget = reasoningSupport() && run.nativeReasoningBudget !== false;
       const reasoningBudget = profile.thinking === 'off' ? 0 :
-        Math.min(task.artifacts.length > 1 || input.dependencies.length > 1 ? 768 : 384, Math.floor(profile.output / 3));
+        Math.min(Math.floor(profile.output / 3), Math.ceil(profile.output * (task.artifacts.length > 1 || input.dependencies.length > 1 ? .3 : .1875)));
       const errorWithUsage = (result) => Object.assign(result.cause || terminalError || new Error(result.error || result.reason), {
         ...(result.reason === 'approval-required' ? { code: result.blocker?.code || 'APPROVAL_REQUIRED', blocker: result.blocker } : {}), stopReason: result.reason, checkpoint: { tokens, observations: task.checkpoint },
       });
@@ -1029,9 +1090,11 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
           task.discovery ? 'Обследование только чтением' : !scope.id ? 'Нужна привязка рабочей папки' : 'Проверьте разрешение terminal и политику инструментов',
         git: names.includes('terminal.run') && permissions.includes('git') ? 'Через terminal.run доступны git init и git rev-parse HEAD после согласования' : 'Недоступен',
         web: names.includes('web.search') || names.includes('web.read') ? 'Используй доступные web.* для документации' :
-          task.discovery ? 'Только чтение файлов' : 'Проверьте привязку, share для всех папок чата, настройки веба и политику инструментов',
-        gradle: gradleTask(command) ? command + ' с подтверждением' : androidBuild ? 'android.gradle с androidBuild' :
-          localGradleTask(command) ? 'Локальная проверка Android' : 'Для JVM выберите lokalai-gradle build',
+          task.discovery ? 'Только чтение файлов' : !scope.id ? 'Нет привязки' : !workspacePermissions.canShare(run.convId) ?
+            'Нет права share для всех папок чата' : config.getConfig().web?.enabled === false ? 'Веб отключён' : 'Запрещено политикой',
+        ...(gradleTask(command) || localGradleTask(command) || androidBuild || /gradle|\.(java|kt)\b/i.test([run.goal,...task.files].join(' ')) ?
+          { gradle: gradleTask(command) ? command + ' с подтверждением' : androidBuild ? 'android.gradle с androidBuild' :
+            localGradleTask(command) ? 'Локальная проверка Android' : 'Для JVM выберите lokalai-gradle build' } : {}),
         verification: gradleTask(command) ? 'Оркестратор запускает Gradle после подтверждения' : localGradleTask(command) ? 'Локальный Gradle Wrapper запускает оркестратор с подтверждением' :
           approved?.isolatedTest && scope.commandAllowed(approved.key, approved.exact) && names.includes('terminal.run') ? command :
           command ? 'Проверку запускает оркестратор' : 'Итоговая команда не задана',
@@ -1054,7 +1117,9 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
             tracker.retry();
           }
           if (info.kind === 'retry') tracker.retry();
-          if (info.kind === 'tool') guard.tool(info.name, info.code === 'TOOL_UNAVAILABLE' || !names.includes(info.name) ? 'unavailable' : !info.ok ? 'error' :
+          if (info.kind === 'tool') guard.tool(info.name, info.code === 'INVALID_TOOL_ARGUMENTS' ? 'arguments' :
+            ['ACCESS_DENIED', 'TOOL_DENIED', 'TERMINAL_SCOPE', 'APPROVAL_REQUIRED'].includes(info.code) ? 'permission' :
+            info.code === 'TOOL_UNAVAILABLE' || !names.includes(info.name) ? 'unavailable' : !info.ok ? 'error' :
             info.result?.phase === 'create' ? 'docker-create' : info.result?.timeout ? 'timeout' :
             info.result?.reason === 'challenge' ? 'challenge' : info.result?.cached ? 'cached' :
             info.result?.exit != null && info.result.exit !== 0 ? 'failed-exit' :
@@ -1073,11 +1138,12 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
           return null;
         },
         signal, generation: profile, checkBudgetInTransport: true, autoRaiseBrowserLimit: false,
-        compression: { budgetTokens: profile.input, keepRecent: 1, summaryTokens: 384,
+        compression: { budgetTokens: Math.min(profile.input, Math.max(demand, Math.floor(profile.input * .8))), keepRecent: 1, summaryTokens: 768,
           summarizer: async () => 'Контрольные точки этапа (тип, файл, SHA-256): ' +
-            JSON.stringify((task.checkpoint || []).slice(-3)) },
+            JSON.stringify({ recent: (task.checkpoint || []).slice(-6), files: task.artifacts,
+              strategies: (task.progressDiagnostics || []).slice(-3).map(r => [r.cause, r.tools.map(t => t.name)]) }) },
         onCompressed() { reads.clear(); },
-        safety: config.getConfig().safety, limits: { maxAgentSteps: task.steps, maxToolResultChars: 6000 },
+        safety: config.getConfig().safety, limits: { maxAgentSteps: task.steps, maxToolResultChars: toolChars },
         llm: { async chatComplete(messages, options) {
           terminalError = null;
           try {
@@ -1105,12 +1171,18 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
               messages = [...messages, { role: 'user', content: 'Количественные критерии по сохранённым данным выполнены. Перейди к созданию и проверке остальных обязательных артефактов. Сведения: ' + JSON.stringify(measured) }];
             }
             tracker.step();
-            const reasoningBudgetTokens = supportsReasoningBudget && run.nativeReasoningBudget !== false
+            let reasoningBudgetTokens = supportsReasoningBudget && run.nativeReasoningBudget !== false
               ? (options.thinking === 'off' ? 0 : reasoningBudget) : undefined;
-            const maxReasoningBytes = Math.min(6144, profile.output * 2, profile.input);
-            guard.request({ thinking: options.thinking, reasoningBudgetTokens, maxReasoningBytes, input: profile.input,
-              output: options.maxTokens, skipped });
-            const response = await local(run, messages, { ...options, contextBudget: profile.input + profile.reserve,
+            const estimated = estimateTokens([...messages, { content: JSON.stringify(options.tools) }]);
+            const available = cfg.budget - estimated;
+            const maxTokens = available >= 256 ? Math.min(options.maxTokens, available) : options.maxTokens;
+            const liveInput = Math.min(cfg.budget - maxTokens, Math.max(profile.input, estimated));
+            if (reasoningBudgetTokens) reasoningBudgetTokens = Math.min(reasoningBudgetTokens, Math.floor(maxTokens / 3));
+            const maxReasoningBytes = Math.max(1024, Math.min(liveInput, (reasoningBudgetTokens || Math.floor(maxTokens / 3)) * 6));
+            options = { ...options, maxTokens, reserveTokens: maxTokens };
+            guard.request({ thinking: options.thinking, reasoningBudgetTokens, maxReasoningBytes, input: liveInput,
+              estimated, capacity: cfg.budget, toolChars, output: options.maxTokens, skipped });
+            const response = await local(run, messages, { ...options, contextBudget: liveInput + maxTokens,
               reasoningBudgetTokens,
               onDelta: () => tracker.heartbeat(), onReasoningDelta: () => tracker.heartbeat(),
               maxReasoningBytes,
@@ -1156,4 +1228,4 @@ function createProjectOrchestration({ store, model, tools, providers, changed, c
   });
 }
 
-module.exports = { createProjectOrchestration, projectRoot, sandboxRoot, safePath, verify, revalidate, access, checkReadiness, discover };
+module.exports = { checkGradleEvidence, createProjectOrchestration, projectRoot, sandboxRoot, safePath, verify, revalidate, access, checkReadiness, discover };

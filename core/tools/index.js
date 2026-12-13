@@ -60,19 +60,7 @@ function buildTools(cfg, opts = {}) {
   const browserList = browser.tools.map((t) => Object.assign({}, t));
 
   // Web (web.search / web.read) — выключается настройкой web.enabled=false.
-  let webList = [];
-  if ((!opts.scope || opts.canShare?.()) && webCfg.enabled !== false) {
-    webList = webTools.createWebTools({
-      maxResults: webCfg.maxResults || 8,
-      maxChars: limits.maxToolResultChars || 20000,
-      timeoutMs: webCfg.timeoutMs || 20000,
-    });
-  }
-
-  if (opts.scope) webList = webList.filter(t => t.name !== 'weather').map(t => ({ ...t, run(args, ctx) {
-    if (!opts.canShare?.()) throw new Error('Передача данных проекта запрещена');
-    return t.run(args, ctx);
-  } }));
+  const webList = workspaceWeb(webCfg, limits.maxToolResultChars || 20000, opts.scope, opts.canShare);
   for (const t of fsList.concat(createSystemTools(), createAndroidTools({ scope: opts.scope, root: config.resolvePath('data/android') }), termList, projList, browserList, webList, documents)) registry.register(opts.scope ? { ...t, parallel: false } : t);
   if (browser.close) {
     // Браузер (playwright) закрывается вместе с реестром инструментов.
@@ -83,4 +71,21 @@ function buildTools(cfg, opts = {}) {
   return registry;
 }
 
-module.exports = { buildTools, addMcpTools: mcp.addMcpTools };
+function workspaceWeb(webCfg, maxChars, scope, canShare) {
+  let webList = [];
+  if ((!scope || canShare?.()) && webCfg.enabled !== false) {
+    webList = webTools.createWebTools({
+      maxResults: webCfg.maxResults || 8,
+      maxChars,
+      timeoutMs: webCfg.timeoutMs || 20000,
+    });
+  }
+
+  if (scope) webList = webList.filter(t => t.name !== 'weather').map(t => ({ ...t, run(args, ctx) {
+    if (!canShare?.()) throw new Error('Передача данных проекта запрещена');
+    return t.run(args, ctx);
+  } }));
+  return webList;
+}
+
+module.exports = { workspaceWeb, buildTools, addMcpTools: mcp.addMcpTools };

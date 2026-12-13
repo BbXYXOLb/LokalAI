@@ -149,3 +149,43 @@ test('реальные Git, Maven Central, Gradle и javac с исправлен
   assert.equal(fs.readFileSync(path.join(root, 'report.txt'), 'utf8'), 'verified');
   assert.equal(execFileSync(path.join(process.env.JAVA_HOME, 'bin', 'java'), ['-cp', path.join(root, jar), 'Main'], { encoding: 'utf8' }).trim(), '42');
 });
+
+test('Gradle без компиляции и тестов не подтверждает их выполнение', () => {
+  const { checkGradleEvidence } = require('../main/project-orchestration');
+  const result = { stdout: '> Task :app:compileJava NO-SOURCE\n> Task :app:test SKIPPED\n> Task :build\n' };
+  for (const type of ['compile', 'test', 'launch']) assert.throws(() => checkGradleEvidence(result, [type]), /Gradle/);
+  checkGradleEvidence({ stdout: '> Task :app:compileKotlin\n> Task :app:test\n> Task :build\n' }, ['compile','build','test']);
+});
+
+test('этап читает большой Unicode-файл страницами и оставляет место для ответа', async t => {
+  const { sandbox, permissions, store, convId } = fixture(t);
+  const workspaceId = newProject(permissions, convId, sandbox);
+  const root = permissions.scope(workspaceId).root;
+  const text = Array.from({ length: 3000 }, (_, i) => i + '📁 "пример"\n').join('');
+  fs.writeFileSync(path.join(root, 'input.txt'), text);
+  const task = stage('read', ['report.txt']);
+  const pages = [];
+  let page = 1;
+  let wrote = false;
+  const service = createProjectOrchestration({ store, workspacePermissions: permissions,
+    tools: (_, registry) => registry, context: () => 32768, providers: () => ({}), model: { local(messages, opts) {
+      if (!opts.tools) return { content: JSON.stringify({ tasks: [task] }) };
+      assert.ok(opts.contextBudget <= 32768 && opts.maxTokens <= opts.contextBudget);
+      const last = messages.at(-1);
+      if (last.role === 'tool' && !wrote) {
+        const { result } = JSON.parse(last.content);
+        assert.equal(result.page, page);
+        pages.push(result.content);
+        page = result.nextPage;
+      }
+      if (wrote) return { content: 'Готово' };
+      wrote = !page;
+      return { toolCalls: [{ id: 'tool-' + pages.length, name: page ? 'fs.read' : 'fs.write',
+        arguments: page ? { path: 'input.txt', page } : { path: 'report.txt', content: 'ok' } }] };
+    } } });
+  await service.start({ convId, root, workspaceId, goal: 'Запиши отчёт', config: settings({ mode: 'autonomous', context: 65536, output: 8192, steps: 50 }), providers: [] });
+  const run = await service.resume(convId);
+  assert.equal(run.status, 'done', JSON.stringify(run.tasks[0]?.diagnostic));
+  assert.ok(pages.length > 1);
+  assert.equal(pages.join('') === text, true);
+});

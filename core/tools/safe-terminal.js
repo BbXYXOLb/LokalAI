@@ -217,7 +217,7 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       argv = ['--no-pager', '--no-optional-locks', '--git-dir=' + dotGit, '--work-tree=' + cwd, '-c', 'core.fsmonitor=false', ...gitReadArgs(args)];
     } else return null;
     const key = createHash('sha256').update(JSON.stringify([cwd, tokens])).digest('hex');
-    return { executable, argv, cwd, key, git, findstr, syntaxFile, isolatedTest, diagnostic, probe, exact: !!isolatedTest?.recipe };
+    return { executable, argv, cwd, key, git, findstr, syntaxFile, isolatedTest, diagnostic, probe, exact: !!isolatedTest?.recipe || (git && argv[0] === 'init') };
   } catch {
     return null;
   }
