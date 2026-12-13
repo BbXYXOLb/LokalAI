@@ -7,7 +7,7 @@ const { createHash } = require('node:crypto');
 const { catalog, manifest, argumentIssue } = require('../core/tools/contracts');
 const { checkCoverage, createOrchestrator, projectBudget, validId, relative, plannerPrompt, validatePlan, parseModelJson, planPath } = require('../core/orchestrator');
 const { readCheckedFile } = require('../core/workspace-permissions');
-const { createAndroidTools, discover, localGradleTask, localBuildProblem } = require('../core/tools/android');
+const { supportsStage: supportsAndroidStage, createAndroidTools, discover, localGradleTask, localBuildProblem } = require('../core/tools/android');
 const { required, missingCheck, executable } = require('../core/project-checks');
 const { gradleTask, gradleTool, hasWrapper } = require('../core/tools/gradle');
 const { createTerminalTools } = require('../core/tools/terminal');
@@ -431,7 +431,7 @@ function toolSet(run, task, signal, observed, manager, reads, store, toolChars, 
       return result;
     } });
   }
-  if (scope.id) for (const tool of createAndroidTools({ scope, root: config.resolvePath('data/android') })) {
+  if (supportsAndroidStage(scope, run.config.testCommand)) for (const tool of createAndroidTools({ scope, root: config.resolvePath('data/android') })) {
     if (tool.name === 'android.export' || tool.manualOnly) continue;
     registry.register({ ...tool, async run(args, context) {
       current();

@@ -54,6 +54,16 @@ function detect(scope) {
     gradleWrapper: contains('gradle/wrapper/gradle-wrapper.properties') };
 }
 
+// Stage eligibility is based on workspace facts and configuration, never prompt wording.
+function supportsStage(scope, command) {
+  if (!scope?.id) return false;
+  const policy = scope.androidPolicy?.() || {};
+  if (policy.localGradle || policy.physicalInstall || policy.exportApk || policy.emulator || policy.image ||
+      localGradleTask(command) || /^lokalai-project\s+sha256:[a-f0-9]{64}\s+android-/.test(command)) return true;
+  try { return detect(scope).android; }
+  catch { return false; }
+}
+
 function cache(root, scope, id) {
   if (!apkPattern.test(id)) throw new Error('Некорректный ID APK');
   return path.join(root, scope.id, id + '.apk');
@@ -429,4 +439,4 @@ function createAndroidTools({ scope, root, runBuild = runIsolatedTest, probeImag
   return tools;
 }
 
-module.exports = { createAndroidTools, discover, detect, planBuild, explainBuild, localGradleTask, localBuildProblem };
+module.exports = { supportsStage, createAndroidTools, discover, detect, planBuild, explainBuild, localGradleTask, localBuildProblem };
