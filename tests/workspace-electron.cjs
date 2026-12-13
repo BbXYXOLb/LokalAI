@@ -134,7 +134,7 @@ async function main() {
     const savedGeneration = await page.evaluate(async () => {
       const current = await window.api.invoke('generation:get');
       return window.api.invoke('generation:save', { profile: 'custom',
-        custom: { ...current.settings.custom, reserve: 1024, output: 768, topP: .82, cache: false } });
+        custom: { ...current.settings.custom, threshold: 0, reserve: 1024, output: 768, topP: .82, cache: false } });
     });
     assert.equal(savedGeneration.ok, true);
 
@@ -193,7 +193,7 @@ async function main() {
     const savedDataset = await page.evaluate(() => window.api.invoke('chat:send', {
       messages: [{ role: 'user', content: 'Сохрани тестовую партию в локальную задачу' }],
     }));
-    assert.equal(savedDataset.ok, true);
+    assert.equal(savedDataset.ok, true, savedDataset.error);
     assert.match(requests.at(-1).messages.at(-1).content, /"total":1/);
     await closeApplication();
     electron = await launch();

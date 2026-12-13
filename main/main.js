@@ -481,12 +481,19 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     let strategyState = restoredStrategy;
     const ag = agentMod.createAgent({
       llm: { chatComplete: callAgentModel },
-      tools: { ...api, openai: () => view.schemas, call: (name, args) => view.names.includes(name) ?
-        api.call(name, args) : { ok: false, code: 'TOOL_UNAVAILABLE', error: 'Инструмент отсутствует в текущем каталоге' } },
+      tools: { ...api, openai: () => view.schemas, call(name, args) {
+        if (view.names.includes(name)) return api.call(name, args);
+        const reason = view.decisions[name];
+        const code = reason ? 'TOOL_DENIED' : 'TOOL_UNAVAILABLE';
+        const error = reason ? 'Инструмент запрещён политикой' : 'Инструмент отсутствует в текущем каталоге';
+        activity.event('tool', { name, state: 'denied', code, result: error });
+        return { ok: false, code, error };
+      } },
       onCatalog: wire => activity.event('catalog-wire', wire),
-      system: scope ? agentMod.agentSystemPrompt({ isolated: !!scope.devImage?.() }) + '\nРабочая директория: ' + JSON.stringify(scope.root) +
+      system: agentMod.agentSystemPrompt({ names: view.names, isolated: !!scope?.devImage?.() }) +
+        (scope ? '\nРабочая директория: ' + JSON.stringify(scope.root) +
         '\nРазрешения проекта: ' + (scope.permissions?.().join(', ') || 'локальные файловые инструменты с подтверждением записи') +
-        '. Используй относительные пути. При отказе используй указанную разрешённую альтернативу либо сообщи о блокировке. Не повторяй отказанный запрос.' : undefined,
+        '. Используй относительные пути. При отказе выбери разрешённую альтернативу или сообщи о блокировке.' : ''),
       takeUpdates: delegated.takeUpdates,
       ackUpdates: delegated.ackUpdates,
       onUpdateIteration: () => {
