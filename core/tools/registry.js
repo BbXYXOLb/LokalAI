@@ -106,13 +106,13 @@ function createRegistry() {
       const t = map[name];
       if (!t) return { ok: false, error: 'неизвестный инструмент: ' + name };
       const verr = validateArgs(t.inputSchema, args);
-      if (verr) return { ok: false, error: verr };
+      if (verr) return { ok: false, code: 'INVALID_TOOL_ARGUMENTS', error: verr };
       try {
         const result = await t.run(args || {}, context);
         return { ok: true, result };
       } catch (e) {
         const result = { ok: false, error: String((e && e.message) || e) };
-        if (e?.code === 'INPUT_BUDGET') result.code = e.code;
+        if (e?.code === 'INPUT_BUDGET' || e?.code === 'INVALID_TOOL_ARGUMENTS') result.code = e.code;
         if (e?.blocker) Object.assign(result, { code: e.blocker.code, blocker: e.blocker });
         if (e?.code === 'ACCESS_DENIED') Object.assign(result, { code: e.code, path: e.path, operation: e.operation, grantable: e.grantable, workspaceCode: e.workspaceCode });
         return result;

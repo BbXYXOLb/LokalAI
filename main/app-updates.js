@@ -37,21 +37,56 @@ function trustedAsset(release, name, limit) {
   return { url, size: asset.size, sha256: asset.digest.slice(7).toLowerCase() };
 }
 
-function selectRelease(releases, current, channel, forMigration = false) {
+function discover(releases, current, channel, forMigration = false) {
   const local = version(current);
   if (!local || !channels.includes(channel) || !Array.isArray(releases)) throw new Error('Некорректный канал или номер версии');
-  return releases.flatMap((release) => {
-    const candidate = typeof release.tag_name === 'string' && release.tag_name.startsWith('v') && version(release.tag_name.slice(1));
-    if (!candidate || release.draft || Boolean(release.prerelease) !== (candidate.channel !== 'stable') ||
-        channels.indexOf(candidate.channel) > channels.indexOf(channel) || compare(candidate, local) < (forMigration ? 0 : 1)) return [];
-    const update = trustedAsset(release, assetName, maxAsset);
-    const installer = forMigration ? trustedAsset(release, installerName, maxInstaller) : null;
-    const marker = forMigration ? trustedAsset(release, migrationMarker, 4096) : null;
-    if (!update || (forMigration && (!installer || !marker))) return [];
-    return [{ ...candidate, ...update, ...(forMigration ? { installer, marker } : {}),
-      publishedAt: typeof release.published_at === 'string' ? release.published_at : '',
-      notes: typeof release.body === 'string' ? release.body.slice(0, 10000) : '' }];
-  }).sort((a, b) => compare(b, a))[0] || null;
+  const matches = [];
+  for (const release of releases) {
+    const item = typeof release?.tag_name === 'string' && release.tag_name.startsWith('v') && version(release.tag_name.slice(1));
+    if (!item || release.draft || Boolean(release.prerelease) !== (item.channel !== 'stable')) continue;
+    if (item.channel !== channel && !(channel === 'rc' && item.channel === 'stable')) continue;
+    if (!trustedAsset(release, assetName, maxAsset) && !trustedAsset(release, installerName, maxInstaller)) continue;
+    matches.push({ item, release });
+  }
+  if (!matches.length) return { latest: null, candidate: null };
+  const { item, release } = matches.sort((a, b) => compare(b.item, a.item))[0];
+  const installer = trustedAsset(release, installerName, maxInstaller);
+  const latest = { ...item, installer, size: trustedAsset(release, assetName, maxAsset)?.size, publishedAt: release.published_at || '',
+    notes: typeof release.body === 'string' ? release.body.slice(0, 10000) : '' };
+  const switchChannel = channel === 'nightly' && local.channel !== channel &&
+    item.order.slice(0, 3).every((part, i) => part === local.order[i]);
+  if (!switchChannel && compare(item, local) < (forMigration ? 0 : 1)) return { latest, candidate: null };
+  const update = trustedAsset(release, assetName, maxAsset);
+  const marker = forMigration && trustedAsset(release, migrationMarker, 4096);
+  if (!update || (forMigration && (!installer || !marker))) {
+    return { latest, candidate: null, error: 'В релизе отсутствует корректный пакет или его метаданные SHA-256' };
+  }
+  return { latest, candidate: { ...latest, ...update, ...(forMigration ? { marker } : {}) } };
+}
+
+function selectRelease(...args) {
+  return discover(...args).candidate;
+}
+
+async function fetchReleases() {
+  const releases = [];
+  for (let page = 1; ; page++) {
+    const response = await fetch('https://api.github.com/repos/' + repository + '/releases?per_page=100&page=' + page,
+      { headers: { Accept: 'application/vnd.github+json' }, redirect: 'error', signal: AbortSignal.timeout(20000) });
+    if (!response.ok) throw new Error('GitHub недоступен: HTTP ' + response.status);
+    const batch = await response.json();
+    if (!Array.isArray(batch)) throw new Error('Некорректный список релизов GitHub');
+    releases.push(...batch);
+    if (!response.headers.get('link')?.includes('rel="next"')) return releases;
+  }
+}
+
+function describeFailure(failure) {
+  if (failure.name === 'TimeoutError') return 'Истекло время ожидания GitHub. Повторите попытку.';
+  if (failure.cause?.code || ['terminated', 'fetch failed'].includes(failure.message)) {
+    return 'Ошибка соединения с GitHub (' + (failure.cause?.code || failure.message) + '). Повторите попытку.';
+  }
+  return failure.message;
 }
 
 async function download(candidate, onProgress, request = fetch, limit = maxAsset) {
@@ -102,28 +137,27 @@ function createUpdates({ root, current, emit, applyWhenIdle, executable, sqliteF
     }
     catch { return []; }
   };
-  let candidate, staged, state = 'idle', progress = 0, error, active = false;
-  const snapshot = () => ({ ok: true, current, supported: !!available, migration: eligible, candidate, state, progress, error: error ?? (migrationBase ? migration.lastResult(migrationBase, root)?.error : undefined), history: available ? history() : [],
+  let latest, candidate, staged, state = 'idle', progress = 0, error, active = false;
+  const snapshot = () => ({ ok: true, current, supported: !!available, migration: eligible, latest, candidate, state, progress, error: error ?? (migrationBase ? migration.lastResult(migrationBase, root)?.error : undefined), history: available ? history() : [],
     canRollback: !!available && fs.existsSync(path.join(home, 'previous', 'package.json')) });
   const publish = () => emit(snapshot());
   async function check(channel) {
     if (active) return snapshot();
     active = true;
     try {
+      if (latest?.channel !== channel) latest = null;
       candidate = null;
       state = 'checking';
       error = null;
       publish();
-      const response = await fetch('https://api.github.com/repos/' + repository + '/releases?per_page=100',
-        { headers: { Accept: 'application/vnd.github+json' }, redirect: 'error', signal: AbortSignal.timeout(12000) });
-      if (!response.ok) throw new Error('GitHub недоступен: HTTP ' + response.status);
-      candidate = selectRelease(await response.json(), current, channel, eligible);
+      ({ latest, candidate, error } = discover(await fetchReleases(), current, channel, eligible));
+      if (error) throw new Error(error);
       if (staged && (staged.version !== candidate?.value || staged.sha !== candidate?.sha256)) {
         fs.rmSync(staged.directory, { force: true, recursive: true });
         staged = null;
       }
       state = candidate ? staged ? 'downloaded' : 'available' : 'current';
-    } catch (failure) { state = 'error'; error = failure.message; }
+    } catch (failure) { state = 'error'; error = describeFailure(failure); }
     finally { active = false; publish(); }
     return snapshot();
   }
@@ -138,6 +172,7 @@ function createUpdates({ root, current, emit, applyWhenIdle, executable, sqliteF
       if (path.relative(home, fs.realpathSync.native(home)) !== '') throw new Error('Недопустимая папка обновления');
       if (reuse) fs.rmSync(directory, { recursive: true, force: true });
       fs.mkdirSync(directory);
+      let bytes;
       if (rollback) {
         fs.cpSync(path.join(home, 'previous'), directory, { recursive: true });
       } else {
@@ -146,14 +181,15 @@ function createUpdates({ root, current, emit, applyWhenIdle, executable, sqliteF
         state = 'downloading';
         progress = 0;
         publish();
-        const bytes = reuse ? staged.bytes : await download(candidate, (value) => { if (progress !== value) { progress = value; publish(); } });
-        if (downloadOnly) staged = { directory, version: candidate.value, sha: candidate.sha256, bytes };
+        bytes = reuse ? staged.bytes : await download(candidate, (value) => { if (progress !== value) { progress = value; publish(); } });
+        progress = 100;
         unpack(bytes, directory);
         const installed = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
         if (installed.version !== candidate.value) throw new Error('Версия пакета не соответствует релизу');
       }
       if (!lockMatches(root, directory)) throw new Error('Для этой версии требуется установщик с новыми зависимостями');
       if (downloadOnly) {
+        staged = { directory, version: candidate.value, sha: candidate.sha256, bytes };
         state = 'downloaded';
         publish();
         return snapshot();
@@ -179,10 +215,16 @@ function createUpdates({ root, current, emit, applyWhenIdle, executable, sqliteF
       }, defer);
       return snapshot();
     } catch (failure) {
+      if (reuse && state === 'waiting') {
+        state = 'downloaded';
+        error = describeFailure(failure);
+        publish();
+        return { ...snapshot(), ok: false };
+      }
       fs.rmSync(directory, { recursive: true, force: true });
       if (staged?.directory === directory) staged = null;
       state = 'error';
-      error = failure.message;
+      error = describeFailure(failure);
       publish();
       return { ...snapshot(), ok: false };
     } finally { active = false; }
@@ -238,7 +280,7 @@ function createUpdates({ root, current, emit, applyWhenIdle, executable, sqliteF
     } catch (failure) {
       if (transaction) { try { fs.rmSync(transaction, { recursive: true, force: true }); } catch { /* Preserve setup failure. */ } }
       state = 'error';
-      error = failure.message;
+      error = describeFailure(failure);
       publish();
       return { ...snapshot(), ok: false };
     } finally { active = false; }
