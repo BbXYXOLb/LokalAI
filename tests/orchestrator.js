@@ -286,15 +286,16 @@ test('Progress Guard прекращает уникальное длинное р
     const result = await service.resume(convId);
     assert.equal(result.status, 'blocked');
     assert.equal(result.tasks[0].attempts, 1);
-    assert.equal(calls, 1);
-    assert.equal(result.tasks[0].diagnostic.code, 'PROJECT_NO_PROGRESS');
-    await service.resume(convId);
-    assert.equal(calls, 1);
-    service.modify(convId, 'broken', 'retry');
+    assert.equal(calls, 2);
+    assert.equal(result.tasks[0].diagnostic.code, 'LLM_REASONING_LIMIT');
+    assert.ok(result.tasks[0].progressDiagnostics.every(r => r.cause === 'reasoning-limit' && r.stagnant === 0));
     await service.resume(convId);
     assert.equal(calls, 2);
-    assert.deepEqual(thinkModes, ['auto', 'off']);
-    assert.deepEqual(reasoningBudgets, [384, 0]);
+    service.modify(convId, 'broken', 'retry');
+    await service.resume(convId);
+    assert.equal(calls, 3);
+    assert.deepEqual(thinkModes, ['auto', 'off', 'off']);
+    assert.deepEqual(reasoningBudgets, [384, 0, 0]);
   } finally {
     store.close();
     cfg.paths.projectsDir = previous;
@@ -1180,4 +1181,115 @@ test('недоступная вспомогательная консультац
   assert.deepEqual(done.tasks.map(task => task.status), ['skipped', 'done']);
   assert.equal(require('../core/task-progress').progressSnapshot(done).percent, 100);
   assert.throws(() => validatePlan({ tasks: [step('required', [], { optionalResearch: 'Пропустить' })] }, settings()), /optionalResearch/);
+});
+
+test('три хода без прогресса меняют стратегию отдельно от ремонта потока и новых диагностических данных', async (t) => {
+  const parent = fs.mkdtempSync(path.join(tempRoot, 'lokalai-stage-'));
+  const root = path.join(parent, 'project');
+  fs.mkdirSync(root);
+  const permissions = require('../core/workspace-permissions').createWorkspacePermissions(path.join(parent, 'permissions.json'));
+  const workspaceId = permissions.add(root);
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(parent, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, workspaceId);
+  permissions.set(workspaceId, { read: true, list: true, create: true, share: true, terminal: true, git: true });
+  const task = step('foundation');
+  const script = [
+    ['fs.list', {}], ['system.which', { program: 'node' }], ['system.which', { program: 'node' }],
+    ['web.read', { url: 'https://example.org' }], ['fs.list', {}],
+    ['fs.write', { path: 'foundation.txt', content: 'ready' }],
+  ];
+  let count = 0;
+  const service = createProjectOrchestration({
+    store, workspacePermissions: permissions, tools: (_, registry) => registry,
+    toolMode: name => name === 'web.read' ? 'deny' : 'allow',
+    context: () => 131072, providers: () => ({}), reasoningSupport: () => true,
+    model: { async local(messages, opts) {
+      if (!opts.tools) return { content: JSON.stringify({ tasks: [task] }) };
+      const names = opts.tools.map(t => t.function.name);
+      assert.ok(names.includes('web.search') && names.includes('terminal.run') && !names.includes('web.read'));
+      if (count++ === 0) throw Object.assign(new Error('timeout'), { code: 'LLM_IDLE_TIMEOUT' });
+      if (count === 2) return { finishReason: 'reasoning-limit' };
+      if (count === 8) {
+        assert.equal(opts.thinking, 'off');
+        assert.ok(!names.includes('system.which') && !names.includes('fs.list'));
+        assert.match(messages.at(-1).content, /"targets":\["foundation.txt"\]/);
+      }
+      const action = script.shift();
+      return action ? { toolCalls: [{ id: 'tool-' + count, name: action[0], arguments: action[1] }] } : { content: 'Готово' };
+    } },
+  });
+  await service.start({ convId, root, workspaceId, goal: 'Создай фундамент приложения', config: settings({ mode: 'autonomous' }), providers: [] });
+  const run = await service.resume(convId);
+  const current = run.tasks[0];
+  assert.equal(run.status, 'done', JSON.stringify([current.diagnostic, current.progressDiagnostics]));
+  assert.deepEqual(current.progressDiagnostics.map(r => r.cause), ['model-error', 'reasoning-limit', 'progress', 'progress',
+    'repeated', 'unavailable', 'repeated', 'progress', 'progress']);
+  assert.deepEqual(current.progressDiagnostics.map(r => r.stagnant), [0, 0, 0, 0, 1, 2, 3, 0, 0]);
+  assert.equal(current.progressDiagnostics[5].tools[0].code, 'TOOL_UNAVAILABLE');
+  assert.equal(current.progressDiagnostics.at(-1).recovery, 0);
+  assert.equal(fs.readFileSync(path.join(root, 'foundation.txt'), 'utf8'), 'ready');
+});
+
+test('автономный этап создаёт проект и собирает пакет с реальной зависимостью в одобренном Docker', {
+  skip: !process.env.LOKALAI_TEST_DOCKER_IMAGE || !process.env.LOKALAI_TEST_IS_NUMBER,
+}, async (t) => {
+  const parent = fs.mkdtempSync(path.join(tempRoot, 'lokalai-build-'));
+  const root = path.join(parent, 'Приложение');
+  fs.mkdirSync(root);
+  const permissions = require('../core/workspace-permissions').createWorkspacePermissions(path.join(parent, 'permissions.json'));
+  const workspaceId = permissions.add(root);
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(parent, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, workspaceId);
+  permissions.set(workspaceId, { read: true, list: true, create: true, terminal: true });
+  // Supply is-number@7.0.0 separately. The build container must never download or run host scripts.
+  const source = fs.readFileSync(process.env.LOKALAI_TEST_IS_NUMBER);
+  assert.equal(require('node:crypto').createHash('sha256').update(source).digest('hex'),
+    '04255e482e181687823a95b207802ddd32e746c65dce4c95a5176fc192735960');
+  fs.writeFileSync(path.join(root, 'dependency.cjs'), source);
+  const files = {
+    'package.json': JSON.stringify({ scripts: { build: 'node build.cjs' } }),
+    'build.cjs': `const fs = require('node:fs');
+      fs.writeFileSync('bundle.cjs', fs.readFileSync('dependency.cjs', 'utf8') + '\\n' + fs.readFileSync('main.js', 'utf8'));
+      require('./bundle.cjs');`,
+    'main.js': "if (!module.exports('42') || module.exports('abc')) throw Error('dependency'); console.log('bundle verified');",
+  };
+  const names = Object.keys(files);
+  const testCommand = 'lokalai-project ' + process.env.LOKALAI_TEST_DOCKER_IMAGE + ' npm-build dependency.cjs ' + names.join(' ');
+  const scope = permissions.scope(workspaceId);
+  const safe = require('../core/tools/safe-terminal').safeCommand(testCommand, root, scope);
+  assert.ok(safe?.exact);
+  scope.rememberCommand(safe.key, 'always');
+  const workspace = require('../main/workspace').createWorkspace({
+    emit() {}, getWindow: () => assert.fail('Unexpected modal'), policyPath: path.join(parent, 'policy.json'),
+  });
+  const task = step('build', [], { files: names, artifacts: names, criteria: names.map(path => ({ type: 'changed', path })) });
+  const actions = [['fs.list', {}], ['system.which', { program: 'node' }],
+    ...names.map(path => ['fs.write', { path, content: files[path] }]), ['terminal.run', { cmd: testCommand }]];
+  let builds = 0;
+  const service = createProjectOrchestration({
+    store, workspacePermissions: permissions, toolMode: workspace.mode,
+    tools: (id, registry, signal, scope, unattended) => workspace.turn(id).tools(registry, signal, scope, true, true, unattended),
+    context: () => 131072, providers: () => ({}),
+    model: { async local(messages, opts) {
+      if (!opts.tools) return { content: JSON.stringify({ tasks: [task] }) };
+      assert.equal(JSON.parse(messages.find(m => m.role === 'user').content).capabilities.verification, testCommand);
+      const action = actions.shift();
+      if (action) return { toolCalls: [{ id: 'tool-' + actions.length, name: action[0], arguments: action[1] }] };
+      const result = JSON.parse(messages.at(-1).content);
+      assert.equal(result.result?.exit, 0, JSON.stringify(result));
+      assert.match(result.result.stdout, /bundle verified/);
+      builds++;
+      return { content: 'Сборка проверена' };
+    } },
+  });
+  await service.start({ convId, root, workspaceId, goal: 'Создай и собери приложение', config: settings({ mode: 'autonomous', testCommand }), providers: [] });
+  const run = await service.resume(convId);
+  assert.equal(run.status, 'done', JSON.stringify([run.error, run.tasks[0]?.error, run.tasks[0]?.progressDiagnostics]));
+  assert.equal(builds, 1);
+  assert.equal(run.integration.commandChecked, true);
+  assert.equal(fs.existsSync(path.join(root, 'bundle.cjs')), false);
 });

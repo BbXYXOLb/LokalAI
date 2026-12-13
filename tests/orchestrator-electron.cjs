@@ -302,6 +302,13 @@ async function main() {
     assert.equal(resumed.content, 'Исправлено без терминала');
     const afterRefusal = sent.find(({ messages }) => messages.some(({ content }) => content.includes('"code":"APPROVAL_UNAVAILABLE"')));
     assert.ok(afterRefusal);
+    const toolNames = request => request.tools.map(tool => tool.function.name).sort();
+    assert.ok(toolNames(afterRefusal).includes('terminal.run'));
+    assert.ok(!toolNames(exportRequest).includes('terminal.run'));
+    assert.deepEqual(input.capabilities.permissions.sort(), ['create', 'edit', 'list', 'read']);
+    assert.ok(!toolNames(exportRequest).includes('web.search'));
+    assert.match(exportRequest.messages[0].content, /capabilities/);
+    assert.match(afterRefusal.messages[0].content, /Разрешения проекта/);
     assert.equal(await fs.readFile(path.join(workspaceRoot, 'probe-1.txt'), 'utf8'), 'исправлено');
     assert.ok(!(await page.evaluate(() => window.api.invoke('app:ready'))).diagnostics.some(({ phase }) => phase === 'ipc'));
 
@@ -333,11 +340,17 @@ async function main() {
       const project = await window.api.invoke('project:permissions', { action: 'add', root, activate: true });
       if (!project.ok) return false;
       const permissions = await window.api.invoke('project:permissions', {
-        action: 'save', id: project.active, permissions: { read: true, list: true, terminal: true, create: true, edit: true },
+        action: 'save', id: project.active, permissions: { read: true, list: true, terminal: true, create: true, edit: true, share: true, git: true },
+      });
+      await window.api.invoke('project:settings', { mode: 'agent' });
+      await window.api.invoke('chat:send', {
+        profile: 'long', messages: [{ role: 'user', content: 'Проверь файлы проекта через инструменты' }],
       });
       const preferences = await window.api.invoke('project:settings', { mode: 'autonomous', testCommand: 'lokalai-android-local apk' });
       return permissions.ok && preferences.ok;
     }, vpn));
+    const ordinary = sent.at(-1);
+    assert.ok(toolNames(ordinary).includes('terminal.run'));
     const offset = sent.length;
     await page.evaluate((content) => window.api.invoke('chat:send', {
       profile: 'long', messages: [{ role: 'user', content }],
@@ -346,6 +359,10 @@ async function main() {
     assert.equal(planState.run.tasks[0].attempts, 0);
     assert.equal(planState.run.tasks[0].blocker.code, 'ANDROID_LOCAL_WRAPPER');
     assert.equal(planState.run.tasks[1].status, 'done');
+    const stage = sent.slice(offset).find(request => request.tools);
+    for (const name of ['fs.write', 'terminal.run', 'web.search', 'web.read', 'android.gradle']) assert.ok(toolNames(stage).includes(name), name);
+    assert.ok(!toolNames(stage).includes('android.local_gradle'));
+    console.log(JSON.stringify({ chat: toolNames(ordinary), stage: toolNames(stage), restrictedStage: toolNames(exportRequest) }));
     assert.equal(sent.slice(offset).some(({ messages }) => messages.some(({ content }) => content.startsWith('{') &&
       content.includes('"task":{"id":"ocr"'))), false);
     await page.getByRole('button', { name: 'Прогресс', exact: true }).click();
