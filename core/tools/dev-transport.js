@@ -29,7 +29,7 @@ function publicAddress(host, options, callback) {
 
 // Docker has no network interface except loopback. CONNECT tunnels are
 // multiplexed over stdin/stdout, without host credentials or local DNS targets.
-function attach(docker, args, options, payload, online) {
+function attach(docker, args, options, payload, online, onOutput) {
   return new Promise((resolve, reject) => {
     const child = spawn(docker, args, { ...options, stdio: ['pipe','pipe','pipe'] });
     const sockets = new Map(), files = new Map();
@@ -47,7 +47,10 @@ function attach(docker, args, options, payload, online) {
     };
     function receive([op, id, data]) {
       if (op === 'stdout' || op === 'stderr') {
-        result[op] = (result[op] + Buffer.from(id, 'base64').toString('utf8')).slice(-64000);
+        const chunk = Buffer.from(id, 'base64');
+        onOutput?.(op, chunk);
+        if (result[op].length + chunk.length > 64000) result.outputTruncated = true;
+        result[op] = (result[op] + chunk.toString('utf8')).slice(-64000);
       } else if (op === 'file') {
         const jar = payload.collectJars && typeof id === 'string' && /^build\/libs\/[a-zA-Z0-9_][a-zA-Z0-9._+-]{0,150}\.jar$/.test(id);
         if ((!payload.outputs.includes(id) && !jar) || !data?.length || (bytes += data.length) > 64 * 1024 ** 2 || files.size > 64) throw new Error('Недопустимый артефакт');

@@ -11,7 +11,7 @@ const { createApprovalQueue } = require('./approval');
 
 // read-only инструменты авто-одобряются (mode «allow»), если пользователь не
 // выбрал для них другой режим вручную (data/workspace-tool-policy.json).
-const READ_ONLY = new Set(['android.discover', 'android.project', 'system.which', 'system.environment', 'system.version', 'fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'browser.read', 'browser.scroll', 'browser.tabs.list', 'browser.tabs.info', 'data.read', 'document.read', 'document.ocr']);
+const READ_ONLY = new Set(['terminal.output', 'android.discover', 'android.project', 'system.which', 'system.environment', 'system.version', 'fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'browser.read', 'browser.scroll', 'browser.tabs.list', 'browser.tabs.info', 'data.read', 'document.read', 'document.ocr']);
 const DEFAULT_ALLOW = new Set([...READ_ONLY, 'data.save', 'browser.persist', 'browser.tabs.create', 'browser.tabs.switch', 'browser.tabs.close', 'delegate.list', 'delegate.list_tasks', 'delegate.status', 'delegate.result',
   'delegate.cancel', 'delegate.ask', 'delegate.review', 'delegate.submit']);
 const AUTOMATION_KEY = '$automatic';
@@ -125,6 +125,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     return (await policy) || {};
   }
   function individualMode(saved, name) {
+    if (/^terminal\.(build|script|http)$/.test(name) && saved['terminal.run'] === 'deny') return 'deny';
     const selected = saved[name];
     if (selected === 'deny' || selected === 'confirm' || selected === 'allow') return selected;
     return DEFAULT_ALLOW.has(name) ? 'allow' : 'confirm';
@@ -265,7 +266,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             if (!saved[name] && autonomousProject && tool?.projectResearch === true && ['browser.goto', 'browser.persist', 'browser.tabs.create', 'browser.tabs.switch', 'browser.tabs.close'].includes(name)) selected = 'allow';
             if (!saved[name] && autonomousProject && scope?.permissions().includes('create') && name === 'document.create') selected = 'allow';
           }
-          const restricted = (config.isManagedInstall() || hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
+          const restricted = (config.isManagedInstall() || hasProjects || !!scope?.id) && /^(?:terminal\.(?:run|build|script|http)|project\.(?:run|test)|git\.)/.test(name);
           const terminalPolicy = scope?.terminalPolicy?.();
           const approvedOnly = restricted && ['approved-only','autonomous'].includes(terminalPolicy);
           const safe = !signal.aborted && selected !== 'deny' && restricted && scope?.id ? tool?.safeCommand?.(args) : null;
@@ -292,16 +293,10 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           }
           // Only a parsed, revalidated operation may ask in an interactive project.
           const askSafe = autonomousProject && tool?.restrictedToSafe && safe && !approvedOnly && scope?.terminalPolicy?.() === 'confirm';
-          if (!signal.aborted && selected !== 'deny' && terminalPolicy === 'autonomous' && name === 'terminal.run' && !safe) {
-            const missingImage = !scope.devImage?.();
-            const denied = !['read','list','terminal'].every(p => scope.permissions().includes(p));
-            const error = missingImage ? 'Нет согласованного образа Docker.' :
-              denied ? 'Для снимка Docker нужны права read, list и terminal.' :
-              'Проверьте cwd и синтаксис команды Docker. Поддерживаются &&, | и 2>&1. Команда на хосте не запускалась.';
-            event('tool', { id, name, state: 'denied', step: calls, limit, result: error });
-            return { ok: false, code: missingImage ? 'DOCKER_UNAVAILABLE' :
-              denied ? 'ACCESS_DENIED' : 'INVALID_TOOL_ARGUMENTS',
-              error, alternatives: ['fs.read', 'fs.edit'] };
+          if (!signal.aborted && selected !== 'deny' && terminalPolicy === 'autonomous' && tool?.commandError && !safe) {
+            const issue = tool.commandError(args);
+            event('tool', { id, name, state: 'denied', step: calls, limit, result: issue.error });
+            return issue;
           }
           if (!signal.aborted && unattended && selected === 'confirm' && !askSafe) {
             const alternatives = restricted ? ['system.which', 'system.version', 'system.environment', 'fs.edit', 'lokalai-project'] : [];
@@ -386,6 +381,11 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           } else {
             response = { ok: false, error: state === 'stopped' ? 'Действие остановлено' : denial || 'Действие отклонено',
               code: state === 'stopped' ? 'ABORTED' : denialCode || 'TOOL_DENIED' };
+          }
+          if (response.ok && tool?.commandError && (response.result?.timeout || response.result?.exit !== 0)) {
+            response.code = response.result.timeout ? 'COMMAND_TIMEOUT' : 'COMMAND_FAILED';
+            response.error = response.result.timeout ? 'Истёк timeout. Проверьте журнал перед повтором.' :
+              'Программа завершилась с кодом ' + response.result.exit + '. Проверьте stderr и terminal.output по jobId.';
           }
           const ms = performance.now() - start;
           let image = null;

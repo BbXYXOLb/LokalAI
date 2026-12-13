@@ -658,7 +658,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       let resolved = false;
       for (const task of run.tasks) {
         signal?.throwIfAborted();
-        if (task.status !== 'pending' && !(task.status === 'blocked' && task.blocker)) continue;
+        if (task.status !== 'pending' && !(task.status === 'blocked' && (task.blocker || task.progressStop?.cause === 'arguments'))) continue;
         if (!dependenciesDone(run, task)) {
           // Older releases persisted speculative denials before a producer could create its outputs.
           if (task.preflightBlocked) clearPreflight(task);

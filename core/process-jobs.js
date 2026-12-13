@@ -127,7 +127,44 @@ function createProcessJobs(root) {
     }
   }
 
-  return { run, describe, output, stop(id) {
+  // Docker owns the child process. Mirror its streams into the same scoped
+  // journal as host jobs without launching another process.
+  async function capture({ convId, workspaceId, onProcess, signal }, invoke) {
+    const id = randomUUID();
+    const state = { id, convId, workspaceId, startedAt: Date.now(), status: 'starting' };
+    const prefix = paths(id);
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    for (const stream of ['stdout', 'stderr']) fs.writeFileSync(prefix + '.' + stream, '', { flag: 'wx', mode: 0o600 });
+    const publish = () => {
+      fs.writeFileSync(prefix + '.json', JSON.stringify(state), { mode: 0o600 });
+      onProcess?.({ ...state });
+    };
+    const controller = new AbortController();
+    const execution = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    active.set(id, { state, stop(reason) { state.reason = reason; controller.abort(); } });
+    let remaining = 8 * 1024 ** 2;
+    try {
+      publish();
+      const result = await invoke((stream, bytes) => {
+        if (remaining) fs.appendFileSync(prefix + '.' + stream, bytes.subarray(0, remaining));
+        if (bytes.length > remaining) state.logTruncated = true;
+        remaining = Math.max(0, remaining - bytes.length);
+      }, execution);
+      state.exit = result.exit;
+      state.reason = result.reason;
+      return { ...result, jobId: id, logTruncated: !!state.logTruncated };
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+      return { jobId: id, exit: null, reason: state.reason, stdout: '', stderr: 'Команда остановлена' };
+    } finally {
+      active.delete(id);
+      state.status = state.exit === 0 ? 'done' : 'failed';
+      state.finishedAt = Date.now();
+      publish();
+    }
+  }
+
+  return { run, capture, describe, output, stop(id) {
     const job = active.get(id);
     job?.stop('cancelled');
     return !!job;

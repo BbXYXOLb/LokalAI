@@ -8,6 +8,7 @@ function createProgressGuard(task, { limit, recoveries, save }) {
   const seen = new Set([...(task.progressEvidence || []), ...(task.checkpoint || []).map(({ type, path, hash }) => fingerprint(type, path, hash))]);
   let stagnant = 0;
   let retries = 0;
+  let repairUsed = false;
   let round;
   let requested = false;
   function flush() {
@@ -16,6 +17,7 @@ function createProgressGuard(task, { limit, recoveries, save }) {
     const interrupted = ['model-error', 'reasoning-limit', 'repetition', 'aborted', 'invalid-call', 'length', 'empty'].includes(round.response);
     round.cause = round.fresh.length ? 'progress' : interrupted ? round.response :
       round.tools.some(t => t.outcome === 'permission') ? 'permission' :
+      round.tools.some(t => t.outcome === 'syntax') ? 'syntax' :
       round.tools.some(t => t.outcome === 'arguments') ? 'arguments' :
       round.tools.some(t => t.outcome === 'unavailable') ? 'unavailable' :
       round.tools.some(t => t.outcome === 'docker-create') ? 'docker-create' :
@@ -24,8 +26,13 @@ function createProgressGuard(task, { limit, recoveries, save }) {
       round.repeated.length ? 'repeated' : round.tools.length ? 'no-new-data' : 'no-action';
     const recovery = retries;
     if (round.fresh.length) {
+      repairUsed = false;
       stagnant = retries = 0;
       requested = false;
+    } else if (!interrupted && !repairUsed && round.tools.some(t => t.recoverable) &&
+        ['syntax', 'arguments'].includes(round.cause)) {
+      // One corrective turn per streak. A rejected request is never evidence.
+      repairUsed = round.repair = true;
     } else if (!interrupted) stagnant++;
     task.progressDiagnostics = [...(task.progressDiagnostics || []), {
       ...round, stagnant, limit, recovery,
@@ -47,8 +54,8 @@ function createProgressGuard(task, { limit, recoveries, save }) {
       return true;
     },
     request(details) { if (round) round.request = details; },
-    tool(name, outcome, code) {
-      if (round && round.tools.length < 24) round.tools.push({ name, outcome,
+    tool(name, outcome, code, recoverable, detail) {
+      if (round && round.tools.length < 24) round.tools.push({ name, outcome, ...(recoverable ? { recoverable: true } : {}), ...(detail ? { detail } : {}),
         ...(/^[A-Z_]{2,48}$/.test(code) ? { code } : {}) });
     },
     response(kind) { if (round) round.response = kind; },

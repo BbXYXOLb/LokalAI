@@ -535,3 +535,111 @@ test('Docker terminal reopens an existing stage after switching policy and repor
   assert.equal(failure.result?.exit, 7, JSON.stringify(failure));
   assert.doesNotMatch(failure.result.stdout, /unexpected/);
 });
+
+test('structured Docker calls distinguish schema, syntax, policy and denied network before launch', async t => {
+  const { parent, sandbox, permissions, convId } = fixture(t);
+  const id = newProject(permissions, convId, sandbox);
+  permissions.setTerminalPolicy(id, 'autonomous', 'sha256:' + 'c'.repeat(64), false);
+  const scope = permissions.scope(id);
+  const policyPath = path.join(parent, 'policy.json');
+  const registry = require('../core/tools').buildTools({ safety:{ blockedCommandPatterns:['shutdown'] } }, { scope });
+  const tools = () => createWorkspace({ emit() {}, getWindow: () => assert.fail('Unexpected approval'), policyPath })
+    .turn(convId).tools(registry, new AbortController().signal, scope, true, true, true);
+  const api = tools();
+  for (const [args, code] of [
+    [{ executable:'npm', args:'test' }, 'INVALID_TOOL_ARGUMENTS'],
+    [{ executable:'node', args:[42] }, 'INVALID_TOOL_ARGUMENTS'],
+    [{ cmd:'node', executable:'node' }, 'INVALID_TOOL_ARGUMENTS'],
+    [{ cmd:'node', timeout:0 }, 'INVALID_TOOL_ARGUMENTS'],
+    [{ cmd:'pwd; ls' }, 'COMMAND_SYNTAX'],
+    [{ executable:'node', args:['shutdown'] }, 'COMMAND_POLICY'],
+    [{ executable:'sudo' }, 'COMMAND_POLICY'],
+    [{ executable:'pwd', cwd:'..' }, 'COMMAND_POLICY'],
+  ]) {
+    const reply = await api.call('terminal.run', args);
+    assert.equal(reply.code, code, JSON.stringify(reply));
+    assert.equal(reply.recoverable, code !== 'COMMAND_POLICY');
+    if (reply.recoverable) assert.ok(registry.get('terminal.run').safeCommand(reply.example));
+  }
+  assert.equal((await api.call('terminal.http', { url:'https://pypi.org/' })).code, 'COMMAND_POLICY');
+  permissions.setTerminalPolicy(id, 'autonomous', 'sha256:' + 'c'.repeat(64), true);
+  for (const url of ['https://localhost/', 'http://pypi.org/', 'https://pypi.org:1234/', 'https://user@pypi.org/', 'https://pypi.org.attacker.invalid/']) {
+    assert.equal((await api.call('terminal.http', { url })).code, 'COMMAND_POLICY', url);
+  }
+  fs.writeFileSync(policyPath, JSON.stringify({ 'terminal.run':'deny' }));
+  assert.equal((await tools().call('terminal.build', { executable:'npm', args:['test'] })).code, 'TOOL_DENIED');
+});
+
+test('Docker terminal repairs a nightly.130 stage, executes literal argv, runs a script and reads the real log', {
+  skip: !process.env.LOKALAI_DEV_IMAGE,
+}, async t => {
+  const { parent, sandbox, permissions, convId, store } = fixture(t);
+  const id = newProject(permissions, convId, sandbox);
+  permissions.setTerminalPolicy(id, 'autonomous', process.env.LOKALAI_DEV_IMAGE, true);
+  const scope = permissions.scope(id);
+  fs.mkdirSync(path.join(scope.root, 'src'));
+  fs.writeFileSync(path.join(scope.root, 'src', 'probe.js'),
+    "console.log('log-start', process.getuid(), process.argv[2]); console.log('x'.repeat(70000)); console.log('log-end')");
+  const workspace = createWorkspace({ emit() {}, getWindow: () => assert.fail('Unexpected approval'),
+    policyPath:path.join(parent,'policy.json') });
+  const task = stage('repair', ['report.txt'], { goal:'Проверить программу и сохранить отчёт' });
+  let n = 0, jobId;
+  const service = createProjectOrchestration({ store, workspacePermissions:permissions, toolMode:workspace.mode,
+    providers:() => ({}), context:() => 32768,
+    tools:(cid, registry, signal, scope, unattended, observe) => workspace.turn(cid, observe).tools(registry, signal, scope, true, true, unattended),
+    model:{ local(messages, opts) {
+      if (!opts.tools) return { content:JSON.stringify({ tasks:[task] }) };
+      const call = (name, args) => ({ toolCalls:[{ id:'repair-' + n, name, arguments:args }] });
+      if (++n === 1) return call('terminal.run', { executable:'node', args:'--version' });
+      const reply = JSON.parse(messages.at(-1).content);
+      if (n === 2) {
+        assert.match(reply.error, /args/);
+        assert.equal(reply.recoverable, true);
+        return call('terminal.run', reply.example);
+      }
+      assert.equal(reply.ok, true, JSON.stringify(reply).slice(0, 400));
+      if (n === 3) {
+        assert.match(reply.result.stdout, /v\d+\./);
+        return call('terminal.script', { cwd:'src', path:'probe.js', args:['a && b | c'], timeout:90000 });
+      }
+      if (n === 4) {
+        jobId = reply.result.jobId;
+        assert.ok(jobId);
+        return call('terminal.output', { jobId, stream:'stdout', offset:0 });
+      }
+      if (n === 5) {
+        assert.match(reply.result.output, /log-start 65534 a && b \| c/);
+        return call('terminal.build', { executable:'node', args:['--check','src/probe.js'] });
+      }
+      if (n === 6) {
+        assert.equal(reply.result.exit, 0);
+        return call('fs.write', { path:'report.txt', content:'OK' });
+      }
+      return { content:'Готово' };
+    } } });
+  const run = await service.start({ convId, root:scope.root, workspaceId:id, goal:'Отчёт',
+    config:settings({ mode:'autonomous' }), providers:[] });
+  Object.assign(run.tasks[0], { status:'blocked', attempts:1, progressStop:{ cause:'arguments' }, stageCapabilities:{ dockerGrammar:2 } });
+  run.status = 'blocked';
+  store.saveOrchestration(run);
+  const result = await service.resume(convId);
+  assert.equal(result.status, 'done', JSON.stringify([result.errors,result.tasks[0].error,n]));
+  assert.equal(n, 7);
+  assert.equal(result.tasks[0].attempts, 2);
+  assert.ok(result.tasks[0].progressDiagnostics.some(r => r.repair && r.cause === 'arguments'));
+  const api = workspace.turn(convId).tools(require('../core/tools').buildTools({}, { scope }),
+    new AbortController().signal, scope, true, true, true);
+  const late = await api.call('terminal.output', { jobId, stream:'stdout', offset:70024 });
+  assert.match(late.result.output, /log-end/);
+  const timeout = await api.call('terminal.run', { executable:'node', args:['-e','setTimeout(()=>{}, 20000)'], timeout:500 });
+  assert.equal(timeout.code, 'COMMAND_TIMEOUT', JSON.stringify(timeout));
+  assert.equal(timeout.result.timeout, true);
+  const foreign = workspace.turn('other').tools(require('../core/tools').buildTools({}, { scope }),
+    new AbortController().signal, scope, true, true, true);
+  assert.equal((await foreign.call('terminal.output', { jobId, stream:'stdout' })).ok, false);
+  if (process.env.LOKALAI_FABRIC === 'docker') {
+    const get = await api.call('terminal.http', { url:'https://registry.npmjs.org/is-number/7.0.0' });
+    assert.equal(get.result?.exit, 0, JSON.stringify(get).slice(0,500));
+    assert.equal(JSON.parse(get.result.stdout).name, 'is-number');
+  }
+});

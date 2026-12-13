@@ -31,30 +31,34 @@ function createTerminalTools(opts = {}) {
     return str.slice(0, maxOutputChars) + '\n…(обрезано, всего ' + str.length + ' символов)';
   }
 
-  const checked = (args) => {
+  const dev = require('./dev-requests');
+  const inspectDev = (args, name) => dev.request(name, args, opts.scope, text => isBlocked(text, blockedPatterns));
+  const checked = (args, name = 'terminal.run') => {
     if (isBlocked(args?.cmd, blockedPatterns)) return null;
-    if (opts.scope?.terminalPolicy?.() !== 'autonomous') return safeCommand(args?.cmd, args?.cwd, opts.scope);
+    if (opts.scope?.terminalPolicy?.() !== 'autonomous') return name === 'terminal.run' ? safeCommand(args?.cmd, args?.cwd, opts.scope) : null;
     // Preserve only explicitly separate project operations. Container diagnostics
     // must never probe the host, including when the image is unavailable.
-    if (/^\s*(?:git(?:\.exe)?|findstr(?:\.exe)?|lokalai-(?:test|project))\s/i.test(args?.cmd)) {
+    if (name === 'terminal.run' && typeof args?.cmd === 'string' && Object.keys(args).every(k => ['cmd','cwd'].includes(k)) && /^\s*(?:git(?:\.exe)?|findstr(?:\.exe)?|lokalai-(?:test|project))\s/i.test(args?.cmd)) {
       const safe = safeCommand(args.cmd, args.cwd, opts.scope);
       if (safe?.git || safe?.findstr || safe?.isolatedTest) return safe;
     }
-    try { return require('./dev-sandbox').plan(args.cmd, args.cwd, opts.scope); }
-    catch { return null; }
+    const request = inspectDev(args, name);
+    return request.ok ? { ...request.plan, command: request.command } : null;
   };
 
-  const runCmd = (args, context) =>
+  const runCmd = (args, context, name = 'terminal.run') =>
     new Promise((resolve) => {
       const signal = opts.signal || context?.signal;
       signal?.throwIfAborted();
       const cmd = String((args && args.cmd) || '').trim();
-      const safe = context?.safeOnly ? checked(args) : null;
+      const safe = context?.safeOnly ? checked(args, name) : null;
       if (context?.safeOnly && (!safe || safe.key !== context.safeOnly)) throw new Error('Команда или её область изменилась после подтверждения');
       if (safe?.dev) {
-        resolve(require('./dev-sandbox').execute(opts.scope, cmd, safe.cwd, signal));
+        resolve(processJobs().capture({ ...context, signal, workspaceId: opts.scope.id }, (onOutput, execution) =>
+          require('./dev-sandbox').execute(opts.scope, safe.command, safe.cwd, execution, [], false, onOutput)));
         return;
       }
+      if (!safe && (name !== 'terminal.run' || args?.executable !== undefined)) throw new Error('Для структурированного запуска требуется согласованная изоляция Docker');
       if (!safe && ['autonomous','approved-only'].includes(opts.scope?.terminalPolicy?.())) throw new Error('Выполнение на хосте запрещено политикой проекта');
       if (safe?.sequence) {
         resolve((async () => {
@@ -111,11 +115,21 @@ function createTerminalTools(opts = {}) {
         { cwd, convId: context?.convId, workspaceId: opts.scope?.id, env: environment, windowsVerbatimArguments: !safe && process.platform === 'win32', signal, key, input: source, timeout: timeoutMs, preview: maxOutputChars, onProgress: context?.onProcess }));
     });
 
+  const docker = !!opts.scope?.devImage?.();
+  function dockerTool(name) {
+    return { name, description: (name === 'terminal.run' ? require('./dev-sandbox').description(opts.scope) : dev.descriptions[name]) +
+        ' Пример ' + JSON.stringify(dev.examples[name]),
+      inputSchema: dev.schemas[name], example: dev.examples[name],
+      safeCommand: args => checked(args, name),
+      commandError: args => inspectDev(args, name),
+      run: (args, context) => runCmd(args, context, name),
+    };
+  }
   return [
-    {
+    docker ? dockerTool('terminal.run') : {
       name: 'terminal.run',
-      description: opts.scope?.devImage?.() ? require('./dev-sandbox').description(opts.scope) :
-        'Выполнить одну команду в shell (cmd на Windows, bash в Linux-WSL). Команда одноразовая, не интерактивная. cwd по умолчанию — песочница.',
+      commandError: args => inspectDev(args, 'terminal.run'),
+      description: 'Выполнить одну команду в shell (cmd на Windows, bash в Linux-WSL). Команда одноразовая, не интерактивная. cwd по умолчанию — песочница.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -124,7 +138,7 @@ function createTerminalTools(opts = {}) {
         },
         required: ['cmd'],
       },
-      safeCommand: checked,
+      safeCommand: args => checked(args),
       run(args, context) {
         const blocked = isBlocked(args.cmd, blockedPatterns);
         if (blocked) throw new Error('команда заблокирована паттерном: ' + blocked);
@@ -148,6 +162,7 @@ function createTerminalTools(opts = {}) {
           output: Buffer.from(page.data, 'base64').toString('utf8') };
       },
     },
+    ...(docker ? ['terminal.build','terminal.script','terminal.http'].map(dockerTool) : []),
   ];
 }
 

@@ -470,27 +470,30 @@ function toolSet(run, task, signal, observed, manager, reads, store, toolChars, 
   if (scope.id && (scope.permissions().includes('terminal') || interactive && needsTerminal && scope.terminalPolicy() === 'confirm')) {
     const terminal = (live) => createTerminalTools({ sandboxRoot: root, scope: live, check: live.check, signal, maxOutputChars: 2000,
       blockedPatterns: config.getConfig().safety?.blockedCommandPatterns });
-    const [tool, outputTool] = terminal(scope);
+    const [tool, outputTool, ...specialized] = terminal(scope);
     registry.register({ ...outputTool, run(args, context) {
       current();
       const page = outputTool.run(args, context);
       if (page.output) evidence(outputTool.name, '.', [page.stream, page.output]);
       return page;
     } });
-    registry.register({
-      ...tool, restrictedToSafe: true,
-      safeCommand: args => terminal(current())[0].safeCommand(args),
-      description: scope.devImage?.() ? tool.description + ' Финальную сборку и экспорт выполняет оркестратор.' : 'Проверенные операции чтения, node --check, lokalai-test и предодобренные сборки и тесты lokalai-project. Для поиска используй fs.search, для правок — fs.edit.',
-      async run(args, context) {
-        const [live] = terminal(current());
-        const safe = live.safeCommand(args);
-        if (!safe || context?.safeOnly !== safe.key) throw new Error('В этапе разрешены только проверенные операции без исполнения кода проекта');
-        const result = await live.run(args, context);
-        if (result.exit === 0) observed({ type: 'terminal.run', path: 'terminal.run',
-          hash: createHash('sha256').update(JSON.stringify([safe.key, result.stdout, result.stderr])).digest('hex') });
-        return result;
-      },
-    });
+    for (const commandTool of [tool, ...specialized]) {
+      const liveTool = () => terminal(current()).find(t => t.name === commandTool.name);
+      registry.register({
+        ...commandTool, restrictedToSafe: true,
+        safeCommand: args => liveTool()?.safeCommand(args),
+        description: scope.devImage?.() ? commandTool.description + ' Финальную сборку и экспорт выполняет оркестратор.' : 'Проверенные операции чтения, node --check, lokalai-test и предодобренные сборки и тесты lokalai-project. Для поиска используй fs.search, для правок — fs.edit.',
+        async run(args, context) {
+          const live = liveTool();
+          const safe = live.safeCommand(args);
+          if (!safe || context?.safeOnly !== safe.key) throw new Error('В этапе разрешены только проверенные операции без исполнения кода проекта');
+          const result = await live.run(args, context);
+          if (result.exit === 0) observed({ type: commandTool.name, path: commandTool.name,
+            hash: createHash('sha256').update(JSON.stringify([safe.key, result.stdout, result.stderr])).digest('hex') });
+          return result;
+        },
+      });
+    }
   }
   return registry;
 }
@@ -845,14 +848,14 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       };
       if (task && (task.model !== 'local' || task.discovery || task.preliminary)) return null;
       let scope = access(run, workspacePermissions);
-      const terminalBlock = task?.status === 'blocked' && (task.blocker?.code === 'TERMINAL_SCOPE' ||
+      const terminalBlock = task?.status === 'blocked' && (task.progressStop?.cause === 'arguments' || task.blocker?.code === 'TERMINAL_SCOPE' ||
         task.diagnostic?.code === 'TERMINAL_SCOPE' || task.blocker?.tool === 'terminal.run' && task.blocker.code === 'APPROVAL_REQUIRED');
       if (scope.terminalPolicy?.() === 'autonomous' && (run.specification.development || terminalBlock) && task) {
         const problem = await dev.ready(scope, signal);
         if (problem) return problem;
         // A previous refusal belongs to the old terminal policy. Recheck all
         // prerequisites before making that stage runnable, only once per change.
-        if (terminalBlock && task.stageCapabilities?.dockerGrammar !== 2 &&
+        if (terminalBlock && task.stageCapabilities?.dockerGrammar !== 3 &&
             ['read', 'list', 'terminal'].every(p => scope.permissions().includes(p)) &&
             await toolMode('terminal.run') !== 'deny') {
           task.preflightBlocked = true;
@@ -1188,6 +1191,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       for (const name of registry.names()) {
         if (await toolMode(name) === 'deny' || (name.startsWith('system.') && scope.diagnosticsAllowed?.() === false)) denied.add(name);
       }
+      if (denied.has('terminal.run')) for (const name of ['terminal.script','terminal.build','terminal.http']) denied.add(name);
       const schemas = stageTools.openai().filter(t => !denied.has(t.function.name));
       const names = schemas.map(t => t.function.name);
       const command = run.config.testCommand.trim();
@@ -1216,10 +1220,10 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           approved?.isolatedTest && scope.commandAllowed(approved.key, approved.exact) && names.includes('terminal.run') ? command :
           command ? 'Проверку запускает оркестратор' : 'Итоговая команда не задана',
       };
-      if (dockerTerminal && task.attempts > 1 && task.stageCapabilities?.dockerGrammar !== 2) {
+      if (dockerTerminal && task.attempts > 1 && task.stageCapabilities?.dockerGrammar !== 3) {
         input.terminalUpdate = 'Обновлена среда Docker. Ориентируйся на текущие capabilities и схему terminal.run.';
       }
-      task.stageCapabilities = { tools: names, ...(dockerTerminal ? { dockerGrammar: 2 } : {}), ...capabilities, verification: capabilities.verification === command ? 'Согласованная изолированная команда' : capabilities.verification };
+      task.stageCapabilities = { tools: names, ...(dockerTerminal ? { dockerGrammar: 3 } : {}), ...capabilities, verification: capabilities.verification === command ? 'Согласованная изолированная команда' : capabilities.verification };
       const refused = new Map();
       async function invoke(name, args) {
         if (!names.includes(name) || skipped.includes(name)) return { ok: false, code: 'TOOL_UNAVAILABLE',
@@ -1269,13 +1273,15 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             tracker.retry();
           }
           if (info.kind === 'retry') tracker.retry();
-          if (info.kind === 'tool') guard.tool(info.name, info.code === 'INVALID_TOOL_ARGUMENTS' ? 'arguments' :
-            ['ACCESS_DENIED', 'PROJECT_SCOPE', 'APPROVAL_DENIED', 'TOOL_DENIED', 'TERMINAL_SCOPE', 'APPROVAL_REQUIRED'].includes(info.code) ? 'permission' :
+          if (info.kind === 'tool') guard.tool(info.name, info.code === 'INVALID_TOOL_ARGUMENTS' ? 'arguments' : info.code === 'COMMAND_SYNTAX' ? 'syntax' :
+            ['ACCESS_DENIED', 'COMMAND_POLICY', 'PROJECT_SCOPE', 'APPROVAL_DENIED', 'TOOL_DENIED', 'TERMINAL_SCOPE', 'APPROVAL_REQUIRED'].includes(info.code) ? 'permission' :
             info.code === 'TOOL_UNAVAILABLE' || !names.includes(info.name) ? 'unavailable' : !info.ok ? 'error' :
             info.result?.phase === 'create' ? 'docker-create' : info.result?.timeout ? 'timeout' :
             info.result?.reason === 'challenge' ? 'challenge' : info.result?.cached ? 'cached' :
             info.result?.exit != null && info.result.exit !== 0 ? 'failed-exit' :
-            info.result?.unchanged ? 'unchanged' : info.name === 'web.search' && info.result?.count === 0 ? 'empty' : 'success', info.code);
+            info.result?.unchanged ? 'unchanged' : info.name === 'web.search' && info.result?.count === 0 ? 'empty' : 'success', info.code,
+            info.recoverable, !info.ok && ['COMMAND_POLICY','COMMAND_SYNTAX','INVALID_TOOL_ARGUMENTS'].includes(info.code) ?
+              scrub(redact(info.result)).slice(0, 240) : undefined);
         },
         // The retry without thinking already addresses this cutoff. Do not start a semantic loop recovery for it.
         recoverReasoningStream: false,
@@ -1301,6 +1307,10 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           try {
             if (revision !== (run.updates?.length || 0)) throw changedInput();
             const recovery = guard.next();
+            if (task.progressDiagnostics?.at(-1)?.repair) {
+              tracker.retry();
+              options = { ...options, thinking: 'off' };
+            }
             skipped = [];
             if (recovery) {
               tracker.retry();

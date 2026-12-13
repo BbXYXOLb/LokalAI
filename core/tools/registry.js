@@ -24,13 +24,14 @@ function validateArgs(schema, args) {
       return 'нет обязательного аргумента: ' + r;
     }
   }
-  if (args == null || typeof args !== 'object') return 'аргументы должны быть объектом';
+  if (args == null || typeof args !== 'object' || Array.isArray(args)) return 'аргументы должны быть объектом';
   for (const k of Object.keys(args)) {
     const spec = props[k];
     if (!spec || !spec.type) continue; // лишние аргументы разрешены
     const v = args[k];
     const t = spec.type;
     if (t === 'string' && typeof v !== 'string') return 'аргумент «' + k + '»: ожидается string';
+    if (t === 'integer' && !Number.isSafeInteger(v)) return 'аргумент «' + k + '»: ожидается integer';
     if (t === 'number' && (typeof v !== 'number' || !isFinite(v))) return 'аргумент «' + k + '»: ожидается number';
     if (t === 'boolean' && typeof v !== 'boolean') return 'аргумент «' + k + '»: ожидается boolean';
     if (t === 'array' && !Array.isArray(v)) return 'аргумент «' + k + '»: ожидается array';
@@ -106,7 +107,11 @@ function createRegistry() {
       const t = map[name];
       if (!t) return { ok: false, error: 'неизвестный инструмент: ' + name };
       const verr = validateArgs(t.inputSchema, args);
-      if (verr) return { ok: false, code: 'INVALID_TOOL_ARGUMENTS', error: verr };
+      if (verr) return { ok: false, code: 'INVALID_TOOL_ARGUMENTS', error: verr, recoverable: true,
+        example: t.example || Object.fromEntries((t.inputSchema.required || []).map(field => {
+          const spec = t.inputSchema.properties?.[field] || {};
+          return [field, spec.enum?.[0] ?? ({ array: [], integer: spec.minimum ?? 1, number: 1, boolean: false, object: {} }[spec.type] ?? '<' + field + '>')];
+        })) };
       try {
         const result = await t.run(args || {}, context);
         return { ok: true, result };

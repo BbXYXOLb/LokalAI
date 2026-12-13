@@ -63,6 +63,7 @@ function report(error, phase, { convId, taskId } = {}) {
   const cancelInitiator = ['connect-timeout', 'idle-timeout', 'total-timeout', 'project-deadline', 'stage-pause', 'project-control', 'reasoning-guard', 'caller'].includes(err.cancelInitiator) ? err.cancelInitiator : null;
   const stalled = new Map([
     ['permission', 'Доступ к операции запрещён. Проверьте права проекта и инструмента.'],
+    ['syntax', 'Команда содержит неподдерживаемый синтаксис. Используйте executable и массив args.'],
     ['arguments', 'Модель передаёт аргументы, не соответствующие схеме инструмента.'],
     ['repeated', 'Повторные действия вернули уже известные данные.'],
     ['unavailable', 'Модель запрашивает недоступный инструмент. Проверьте права проекта и политику инструментов.'],

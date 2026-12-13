@@ -105,8 +105,16 @@ async function runIsolatedTest(docker, image, source, options = {}) {
       stderr: created.stderr || 'Docker не создал контейнер. Команда проекта не запускалась.', ms: Date.now() - began };
     if (options.development) {
       const args = ['--config', cfg, '--host', dockerEndpoint(), 'container', 'start', '--attach', '--interactive', name];
-      const result = await require('./dev-transport').attach(docker, args, { env, cwd: cfg, windowsHide: true, signal: options.signal, timeout: options.timeout }, options.development, options.online);
-      return { ...result, phase: 'run', ms: Date.now() - began };
+      const deadline = AbortSignal.timeout(options.timeout ?? 3600000);
+      const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+      try {
+        const result = await require('./dev-transport').attach(docker, args, { env, cwd: cfg, windowsHide: true, signal },
+          options.development, options.online, options.onOutput);
+        return { ...result, phase: 'run', ms: Date.now() - began };
+      } catch (error) {
+        if (!deadline.aborted || options.signal?.aborted) throw error;
+        return { exit: null, phase: 'run', timeout: true, reason: 'execution-timeout', stdout: '', stderr: 'Истёк timeout команды Docker' };
+      }
     }
     const result = await exec(['container', 'start', '--attach', '--interactive', name],
       { ...options, input: source });

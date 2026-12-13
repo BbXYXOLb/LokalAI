@@ -1095,7 +1095,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
       const details = element('details', 'project-progress-diagnostics');
       const caps = task.stageCapabilities;
       const reasons = { progress: 'новые данные', repeated: 'данные уже получены', unavailable: 'инструмент недоступен',
-        permission: 'не хватает разрешений', arguments: 'неверные аргументы',
+        permission: 'не хватает разрешений', arguments: 'неверные аргументы', syntax: 'синтаксис команды',
         'docker-create': 'Docker не создал контейнер', timeout: 'истекло время выполнения инструмента',
         'tool-error': 'ошибка инструмента', 'no-action': 'нет действия', 'no-new-data': 'нет новых данных',
         'reasoning-limit': 'исчерпан бюджет рассуждений', repetition: 'повтор внутри генерации', length: 'исчерпан лимит ответа',
@@ -1115,7 +1115,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
           ' · байты ' + round.request.maxReasoningBytes +
           (round.request.skipped.length ? ' · пропущены при смене стратегии ' + round.request.skipped.join(', ') : '') + '\n' : '') +
         [...round.fresh.map((type) => '+ ' + type), ...round.repeated.map((type) => '= ' + type),
-          ...round.tools.map(({ name, outcome, code }) => name + ' — ' + outcome + (code ? ' ' + code : ''))].join(' · ')).join('\n')));
+          ...round.tools.map(({ name, outcome, code, detail }) => name + ' — ' + outcome + (code ? ' ' + code : '') + (detail ? ' · ' + detail : ''))].join(' · ')).join('\n')));
       card.append(details);
     }
     const action = !active && ['blocked', 'paused'].includes(task.status) ? 'retry' :
