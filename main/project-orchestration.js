@@ -462,7 +462,12 @@ function toolSet(run, task, signal, observed, manager, reads, store, toolChars, 
       return reply;
     } });
   }
-  if (scope.id && (scope.permissions().includes('terminal') || interactive && scope.terminalPolicy() === 'confirm')) {
+  // A report-only stage must not receive a terminal just because another
+  // stage of the same project builds software.
+  const needsTerminal = task.criteria.some(executable) ||
+    task.files.some(file => !/\.(?:txt|md|rst|csv|pdf|xlsx?|docx?|pptx?|odt|html?)$/i.test(file)) ||
+    /\b(?:jdk|sdk|java|gradle|git|terminal|npm|python|cmake|build|compiler)\b|терминал|компиля|сборк/iu.test(task.title + ' ' + task.goal);
+  if (scope.id && (scope.permissions().includes('terminal') || interactive && needsTerminal && scope.terminalPolicy() === 'confirm')) {
     const terminal = (live) => createTerminalTools({ sandboxRoot: root, scope: live, check: live.check, signal, maxOutputChars: 2000,
       blockedPatterns: config.getConfig().safety?.blockedCommandPatterns });
     const [tool, outputTool] = terminal(scope);

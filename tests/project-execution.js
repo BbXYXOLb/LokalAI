@@ -210,7 +210,7 @@ test('отказ терминала и недоступный каталог JDK
   const workspaceId = newProject(permissions, convId, sandbox);
   const scope = permissions.scope(workspaceId);
   const root = scope.root;
-  const task = stage('inspect', ['tools.txt']);
+  const task = stage('inspect', ['tools.txt'], { goal: 'Проверь установленный JDK и запиши отчёт' });
   const owner = { isDestroyed: () => false, isVisible: () => true };
   const prompts = [];
   const workspace = createWorkspace({ emit() {}, getWindow: () => owner, policyPath: path.join(parent, 'policy.json'),
