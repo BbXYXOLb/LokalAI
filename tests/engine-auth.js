@@ -50,17 +50,19 @@ test('custom WSL launch, health, models, props and tool streaming use the effect
   let failLaunch = false;
   let processHandle;
   t.mock.method(require('node:child_process'), 'spawn', (file, args, options) => {
-    assert.equal(file, 'wsl');
     assert.equal(args[1], 'Ubuntu-24.04');
-        if (args.at(-1).startsWith('pid=')) {
+    if (args.at(-1).startsWith('pid=')) {
+      assert.equal(file, 'wsl');
       const probe = new EventEmitter();
       probe.stdout = new PassThrough();
       probe.stderr = new PassThrough();
       queueMicrotask(() => probe.emit('close', 3));
       return probe;
     }
-    assert.match(args.at(-1), /launch-fixture/);
-    assert.doesNotMatch(args.at(-1), /fixture-bearer/);
+    assert.equal(file, 'wsl.exe');
+    assert.deepEqual(args.slice(0, 6), ['-d', 'Ubuntu-24.04', '--cd', '~', '--exec', 'env']);
+    assert.equal(args.at(-1), '/home/user/launch-fixture');
+    assert.doesNotMatch(args.join(' '), /fixture-bearer/);
     launches++;
     const child = new EventEmitter();
     child.stdout = new PassThrough();

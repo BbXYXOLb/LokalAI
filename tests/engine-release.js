@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
-const { validate, effective, wslLaunch, wslStop } = require('../core/engine-profiles');
+const { validate, effective, wslLaunch, wslLaunchArgs, wslStop } = require('../core/engine-profiles');
 const { buildVersion } = require('../scripts/release-version');
 const { portOpen } = require('../core/engine');
 
@@ -99,4 +99,11 @@ test('WSL command runs the original script in foreground and returns its real ex
   assert.equal(result.stdout.trim(), folder + '|131072|аргумент с пробелами');
   assert.match(result.stderr, /ошибка запуска/);
   assert.match(fs.readFileSync(path.join(folder, 'lease', 'pid'), 'utf8'), /^\d+\n$/);
+  fs.writeFileSync(script, '#!/bin/sh\nprintf "%s|%s|%s\\n" "$PWD" "$PI2_CTX" "$1"\nexit 23\n', { mode: 0o700 });
+  fs.chmodSync(script, 0o700);
+  const args = wslLaunchArgs(profile, {}, 'fixture', path.join(folder, 'direct', 'pid'));
+  assert.deepEqual(args.slice(0, 5), ['-d', 'Ubuntu', '--cd', folder, '--exec']);
+  const direct = spawnSync(args[5], args.slice(6), { cwd: args[3], encoding: 'utf8', timeout: 5000 });
+  assert.equal(direct.status, 23);
+  assert.equal(direct.stdout.trim(), folder + '|131072|аргумент с пробелами');
 });

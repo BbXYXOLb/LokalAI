@@ -247,11 +247,13 @@ window.LokalVoice = (() => {
       button.onclick = async () => {
         button.disabled = true;
         try {
+          const installing = button.dataset.voiceEngine === 'install';
+          if (installing) ui('voice-engine-status').textContent = 'Скачиваем Whisper CPU и модель Base (около 145 МиБ)…';
           const result = await ipc('voice:engine', button.dataset.voiceEngine);
           const states = { stopped: 'остановлен', starting: 'запускается', running: 'процесс работает',
             stopping: 'останавливается', error: 'ошибка запуска' };
           if (!result.cancelled) ui('voice-engine-status').textContent = result.ok ?
-            'Whisper · ' + states[result.state] : result.error || 'Действие недоступно';
+            (installing ? 'Whisper установлен. Запустите STT и проверьте микрофон.' : 'Whisper · ' + states[result.state]) : result.error || 'Действие недоступно';
         } catch { ui('voice-engine-status').textContent = 'Не удалось изменить состояние Whisper'; }
         finally { button.disabled = false; }
       };

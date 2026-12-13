@@ -63,6 +63,11 @@ async function inspectAndroidImage(docker, image, signal) {
   `);
   const result = await runIsolatedTest(docker, image, source, { signal, timeout: 8000 });
   signal?.throwIfAborted();
+  if (result.phase === 'create' || result.timeout) {
+    return require('../task-blockers').blocker('docker', result.phase === 'create'
+      ? 'Docker не создал контейнер проверки. Проверьте ресурсы Docker Engine.'
+      : 'Проверка среды в контейнере не завершилась вовремя.', { component: 'Docker Engine' });
+  }
   let capabilities;
   try { capabilities = JSON.parse(result.stdout.trim()); } catch { /* Missing Node or unreadable image. */ }
   const missing = ['gradle', 'java', 'sdk'].filter((key) => capabilities?.[key] !== true);
@@ -74,7 +79,7 @@ async function inspectAndroidImage(docker, image, signal) {
   return null;
 }
 
-async function runIsolatedTest(docker, image, source, options) {
+async function runIsolatedTest(docker, image, source, options = {}) {
   const name = 'lokalai-test-' + randomUUID();
   const cfg = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalai-docker-'));
   const env = Object.fromEntries(Object.entries(process.env)
@@ -93,11 +98,13 @@ async function runIsolatedTest(docker, image, source, options) {
   const began = Date.now();
   try {
     options.signal?.throwIfAborted();
-    const created = await exec(containerArgs(name, image, options.runner, options.recipe), { signal: options.signal });
-    if (created.exit !== 0) return { ...created, ms: Date.now() - began };
+    // A cold Docker layer copy (notably vfs) is setup, independent of the command deadline.
+    const created = await exec(containerArgs(name, image, options.runner, options.recipe), { signal: options.signal, timeout: 60000 });
+    if (created.exit !== 0) return { ...created, phase: 'create',
+      stderr: created.stderr || 'Docker не создал контейнер. Команда проекта не запускалась.', ms: Date.now() - began };
     const result = await exec(['container', 'start', '--attach', '--interactive', name],
       { ...options, input: source });
-    return { ...result, ms: Date.now() - began };
+    return { ...result, phase: 'run', ms: Date.now() - began };
   } finally {
     try { await exec(['container', 'rm', '--force', '--volumes', name]); }
     finally { await fs.rm(cfg, { recursive: true, force: true }); }
