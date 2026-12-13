@@ -581,6 +581,7 @@ test('Docker terminal repairs a nightly.130 stage, executes literal argv, runs a
   fs.writeFileSync(path.join(scope.root, 'src', 'probe.js'),
     "console.log('log-start', process.getuid(), process.argv[2]); console.log('x'.repeat(70000)); console.log('log-end')");
   const workspace = createWorkspace({ emit() {}, getWindow: () => assert.fail('Unexpected approval'),
+    redactSecrets: text => text.replaceAll('fixture-key', '[скрыто]'),
     policyPath:path.join(parent,'policy.json') });
   const task = stage('repair', ['report.txt'], { goal:'Проверить программу и сохранить отчёт' });
   let n = 0, jobId;
@@ -638,8 +639,89 @@ test('Docker terminal repairs a nightly.130 stage, executes literal argv, runs a
     new AbortController().signal, scope, true, true, true);
   assert.equal((await foreign.call('terminal.output', { jobId, stream:'stdout' })).ok, false);
   if (process.env.LOKALAI_FABRIC === 'docker') {
-    const get = await api.call('terminal.http', { url:'https://registry.npmjs.org/is-number/7.0.0' });
+    const get = await api.call('terminal.http', { url:'https://registry.npmjs.org/is-number/7.0.0', cwd:'.', timeout:60000 });
     assert.equal(get.result?.exit, 0, JSON.stringify(get).slice(0,500));
     assert.equal(JSON.parse(get.result.stdout).name, 'is-number');
   }
+});
+
+test('события Docker без вывода безопасны при включённом скрытии ключей для всех команд', async t => {
+  const { parent, sandbox, permissions, convId } = fixture(t);
+  const id = newProject(permissions, convId, sandbox);
+  permissions.setTerminalPolicy(id, 'autonomous', 'sha256:' + 'c'.repeat(64), true);
+  const scope = permissions.scope(id);
+  const events = [];
+  const api = createWorkspace({ emit(type, payload) { if (type === 'process:changed') events.push(payload); },
+    redactSecrets: value => value.replaceAll('fixture-key', '[скрыто]'), policyPath: path.join(parent, 'policy.json') })
+    .turn(convId).tools(require('../core/tools').buildTools({}, { scope }), new AbortController().signal, scope, true, true, true);
+  const execute = t.mock.method(require('../core/tools/dev-sandbox'), 'execute', async () => ({ exit:0, stdout:'ok', stderr:'' }));
+  for (const [name,args] of Object.entries(require('../core/tools/dev-requests').examples)) {
+    const reply = await api.call(name, { ...args, cwd:'.', timeout:60000 });
+    assert.equal(reply.result?.exit, 0, JSON.stringify(reply));
+  }
+  assert.equal(execute.mock.callCount(), 4);
+  assert.equal(events.length, 8);
+  assert.ok(events.every(e => e.stdout === '' && e.stderr === ''));
+  const jobs = require('../core/process-jobs').createProcessJobs(path.join(parent,'logs'));
+  await assert.rejects(jobs.capture({ onProcess(){ throw new TypeError('telemetry'); } },
+    async () => { throw new Error('original'); }), /original/);
+});
+
+test('продолжение старого плана после сбоя Runtime, смена инструмента и защищённый файл этапа', async t => {
+  const { sandbox, permissions, convId, store } = fixture(t);
+  const id = newProject(permissions, convId, sandbox);
+  const root = permissions.scope(id).root;
+  const task = stage('work', ['report.txt']);
+  let plans = 0, step = 0, helper;
+  const service = createProjectOrchestration({ store, workspacePermissions:permissions, providers:()=>({}), context:()=>65536,
+    tools(_,registry) {
+      registry.get('fs.list').run = () => { throw new TypeError('fixture secret'); };
+      return registry;
+    },
+    model:{ local(messages,opts) {
+      if (!opts.tools) { plans++; return {content:JSON.stringify({tasks:[task]})}; }
+      const call = (name,args) => ({toolCalls:[{id:'call'+step,name,arguments:args}]});
+      if (++step === 1) return call('fs.list',{});
+      const reply = JSON.parse(messages.at(-1).content);
+      if (step === 2) {
+        assert.equal(reply.phase, 'runtime');
+        assert.doesNotMatch(reply.error,/fixture secret/);
+        assert.ok(!opts.tools.some(s => s.function.name === 'fs.list'));
+        return call('fs.write',{path:'tools/fetch.js',content:'unexpected'});
+      }
+      if (step === 3) {
+        assert.equal(reply.phase, 'policy');
+        helper = reply.alternatives[0] + 'helper.js';
+        return call('fs.write',{path:helper,content:'original'});
+      }
+      if (step === 4) {
+        assert.equal(reply.result.helper,true);
+        return call('fs.write',{path:helper,content:'overwrite'});
+      }
+      if (step === 5) {
+        assert.equal(reply.code,'PROJECT_SCOPE');
+        return call('fs.write',{path:'report.txt',content:'final'});
+      }
+      return {content:'Готово'};
+    } } });
+  const old = await service.start({convId,workspaceId:id,root,goal:'Подготовь отчёт',config:settings({noProgress:1,progressRetries:0}),providers:[]});
+  old.status = 'blocked';
+  Object.assign(old.tasks[0],{status:'blocked', attempts:2, tokens:2400, stageCapabilities:{dockerGrammar:3},
+    diagnostic:{reason:'action-cycle'}, checkpoint:[{type:'read',path:'input.txt',hash:'prior'}],
+    progressDiagnostics:[{tools:[{name:'terminal.http',outcome:'error',code:'TOOL_ERROR'}]}]});
+  store.saveOrchestration(old);
+  const run = await service.resume(convId);
+  assert.equal(run.status,'done',JSON.stringify([run.errors,step]));
+  const saved = store.getOrchestration(convId).tasks[0];
+  assert.equal(plans,1);
+  assert.equal(saved.attempts,3);
+  assert.equal(saved.tokens,2400);
+  assert.equal(saved.checkpoint[0].hash,'prior');
+  assert.ok(saved.progressDiagnostics.some(r => r.repair && r.cause === 'permission'));
+  assert.ok(saved.progressDiagnostics.some(r => r.request?.skipped.includes('fs.list')));
+  assert.equal(saved.progressDiagnostics.find(r=>r.cause==='runtime').stagnant,0);
+  assert.deepEqual(saved.artifacts,['report.txt']);
+  assert.ok(!fs.existsSync(path.join(root,'tools/fetch.js')));
+  assert.equal(fs.readFileSync(path.join(root,helper),'utf8'),'original');
+  assert.equal(fs.readFileSync(path.join(root,'report.txt'),'utf8'),'final');
 });

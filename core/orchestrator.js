@@ -343,6 +343,16 @@ function plannerPrompt(project, providerIds, hasTestCommand) {
   ].join('\n');
 }
 
+// Only reopen a legacy tool-failure loop once, on explicit recheck/resume.
+// Do not clear approval, security or budget blockers.
+function legacyToolStop(task) {
+  return task?.status === 'blocked' && !task.blocker && !task.runtimeRechecked &&
+    !task.stageCapabilities?.runtimeContract &&
+    (['PROJECT_NO_PROGRESS','SEMANTIC_LOOP'].includes(task.diagnostic?.code) ||
+      ['same-action-repeated','action-cycle','semantic-loop'].includes(task.diagnostic?.reason)) &&
+    task.progressDiagnostics?.slice(-6).some(r => r.tools?.some(t => t.outcome === 'error' && t.code === 'TOOL_ERROR'));
+}
+
 function taskInput(run, task) {
   return {
     goal: run.goal,
@@ -658,7 +668,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       let resolved = false;
       for (const task of run.tasks) {
         signal?.throwIfAborted();
-        if (task.status !== 'pending' && !(task.status === 'blocked' && (task.blocker || task.progressStop?.cause === 'arguments'))) continue;
+        if (task.status !== 'pending' && !(task.status === 'blocked' && (task.blocker || legacyToolStop(task) || task.progressStop?.cause === 'arguments'))) continue;
         if (!dependenciesDone(run, task)) {
           // Older releases persisted speculative denials before a producer could create its outputs.
           if (task.preflightBlocked) clearPreflight(task);
@@ -1010,4 +1020,4 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   return { get, current: convId => active.get(convId)?.agent || get(convId), agentTurn, start, resume, edit, modify, projectMessage, increaseBudget, setIntegrationCommand, setProgressLimits, recheck };
 }
 
-module.exports = { specification, checkCoverage, settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, projectIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };
+module.exports = { legacyToolStop, specification, checkCoverage, settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, projectIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };

@@ -49,13 +49,21 @@ function argumentIssue(tool, args) {
 }
 
 // The wire contract is additive. Legacy registry callers keep the original receipt.
+function toolFailure(error) {
+  if (error instanceof TypeError || error instanceof ReferenceError || error?.code === 'TOOL_RUNTIME_ERROR') {
+    return { ok: false, code: 'TOOL_RUNTIME_ERROR', error: 'Внутренний сбой инструмента (' + error.name +
+      '). Результат неизвестен. Проверь состояние другим инструментом, не повторяй действие.' };
+  }
+  return { ok: false, error: String(error?.message || error) };
+}
+
 function outcome(receipt) {
   const result = receipt.result;
   const failed = receipt.ok && (result?.timeout === true || typeof result?.exit === 'number' && result.exit !== 0);
   const ok = receipt.ok && !failed;
   const code = receipt.code || (ok ? 'OK' : failed ? result.timeout ? 'COMMAND_TIMEOUT' : 'COMMAND_FAILED' : 'TOOL_ERROR');
   const phase = ok ? 'completed' :
-    code === 'INVALID_TOOL_ARGUMENTS' ? 'validation' : code === 'COMMAND_SYNTAX' ? 'syntax' :
+    code === 'TOOL_RUNTIME_ERROR' ? 'runtime' : code === 'INVALID_TOOL_ARGUMENTS' ? 'validation' : code === 'COMMAND_SYNTAX' ? 'syntax' :
     /^(TOOL_UNAVAILABLE|INVALID_TOOL_SCHEMA|DOCKER_UNAVAILABLE)$/.test(code) ? 'availability' :
     /^(ACCESS_|APPROVAL_|COMMAND_POLICY|PROJECT_SCOPE|TERMINAL_SCOPE|TOOL_DENIED)/.test(code) ? 'policy' :
     /^(ABORTED|PROCESS_CANCELLED)$/.test(code) ? 'cancelled' : 'execution';
@@ -85,4 +93,4 @@ async function catalog(registry, mode, scope, unattended = false) {
   return { schemas, decisions, ...manifest(schemas) };
 }
 
-module.exports = { validateArgs, argumentIssue, outcome, catalog, manifest, digest };
+module.exports = { toolFailure, validateArgs, argumentIssue, outcome, catalog, manifest, digest };

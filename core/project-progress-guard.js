@@ -16,6 +16,7 @@ function createProgressGuard(task, { limit, recoveries, save }) {
     // Transport and stream repairs have their own bounded retry paths in createAgent.
     const interrupted = ['model-error', 'reasoning-limit', 'repetition', 'aborted', 'invalid-call', 'length', 'empty'].includes(round.response);
     round.cause = round.fresh.length ? 'progress' : interrupted ? round.response :
+      round.tools.length && round.tools.every(t => t.outcome === 'runtime') ? 'runtime' :
       round.tools.some(t => t.outcome === 'permission') ? 'permission' :
       round.tools.some(t => t.outcome === 'syntax') ? 'syntax' :
       round.tools.some(t => t.outcome === 'arguments') ? 'arguments' :
@@ -30,10 +31,10 @@ function createProgressGuard(task, { limit, recoveries, save }) {
       stagnant = retries = 0;
       requested = false;
     } else if (!interrupted && !repairUsed && round.tools.some(t => t.recoverable) &&
-        ['syntax', 'arguments'].includes(round.cause)) {
+        (['syntax', 'arguments'].includes(round.cause) || round.tools.some(t => t.code === 'PROJECT_SCOPE' && t.recoverable))) {
       // One corrective turn per streak. A rejected request is never evidence.
       repairUsed = round.repair = true;
-    } else if (!interrupted) stagnant++;
+    } else if (!interrupted && round.cause !== 'runtime') stagnant++;
     task.progressDiagnostics = [...(task.progressDiagnostics || []), {
       ...round, stagnant, limit, recovery,
     }].slice(-60);

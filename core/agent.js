@@ -32,7 +32,7 @@
 // выбрасывается наружу из run(): полный stack trace пишется в локальный
 // журнал data/errors.log (core/error-log.js, без секретов), ход
 // завершается reason='agent-error' (в r.error — текст ошибки).
-const { outcome } = require('./tools/contracts');
+const { outcome, toolFailure } = require('./tools/contracts');
 const loopguard = require('./loop-guard');
 const { sampling } = require('./generation');
 const { retrySampling, badToolBatch } = require('./generation-loop');
@@ -180,6 +180,7 @@ function createAgent(opts = {}) {
     const { refusalKey } = require('./task-blockers');
     const refusedApprovals = new Set();
     let pendingApproval;
+    const runtimeFailures = new Set();
     const strategies = opts.strategies && require('./agent-strategies').createStrategies(opts.strategies);
     const recoverStrategy = (origin, schemas) => {
       if (!strategies.consumeRecovery()) return false;
@@ -251,7 +252,7 @@ function createAgent(opts = {}) {
       // история растёт с каждым tool-результатом; при превышении бюджета
       // старые сообщения суммаризируются основной моделью.
       receiveUpdates();
-      const schemas = await tools.openai();
+      const schemas = (await tools.openai()).filter(s => !runtimeFailures.has(s.function.name));
       if (strategies?.needsRecovery() && !pendingApproval) {
         if (!recoverStrategy('tool-strategy', schemas)) {
           return finish(lastContent, 'semantic-loop', Object.assign(new Error('Безрезультатная стратегия повторилась после восстановления'), { code: 'SEMANTIC_LOOP' }));
@@ -443,11 +444,15 @@ function createAgent(opts = {}) {
         const started = Date.now();
         let call;
         try {
-          const exhausted = strategies?.reject(name, args);
-          call = exhausted ? { ok: false, code: 'EXHAUSTED_STRATEGY', error: 'Действие уже проверено: ' + exhausted.reason + '. Используйте другую стратегию.' } :
-            await tools.call(name, args);
+          if (runtimeFailures.has(name)) {
+            call = { ok: false, code: 'TOOL_UNAVAILABLE', error: 'После внутреннего сбоя этот инструмент отключён до возобновления. Проверь результат другим способом.' };
+          } else {
+            const exhausted = strategies?.reject(name, args);
+            call = exhausted ? { ok: false, code: 'EXHAUSTED_STRATEGY', error: 'Действие уже проверено: ' + exhausted.reason + '. Используйте другую стратегию.' } :
+              await tools.call(name, args);
+          }
         } catch (e) {
-          call = { ok: false, error: String((e && e.message) || e) };
+          call = toolFailure(e);
         }
         if (call.ok && call.result?.blocker &&
             ((name === 'android.readiness' && call.result.ready === false) || name === 'android.local_gradle')) {
@@ -460,9 +465,10 @@ function createAgent(opts = {}) {
           call = { ...call, ok: false, code: blocker.code, error: blocker.reason, blocker };
         }
         call = outcome(call);
-        strategies?.report(name, args, call);
+        if (call.phase === 'runtime') runtimeFailures.add(name);
+        else strategies?.report(name, args, call);
         if (!call.ok && call.recoverable) {
-          call = { ...call, repair: 'Исправь вызов по примеру, сохрани цель и свои пути. Не повторяй ошибочные аргументы.' };
+          call = { ...call, repair: call.phase === 'policy' ? 'Соблюдай область записи. Используй разрешённую альтернативу.' : 'Исправь вызов по примеру, сохрани цель и свои пути. Не повторяй ошибочные аргументы.' };
         }
         let content = JSON.stringify(call);
         if (content.length > maxToolResultChars) {
@@ -476,7 +482,7 @@ function createAgent(opts = {}) {
 
         // loop-guard: проверяем действие СО ВСЕМ РЕЗУЛЬТАТОМ (жесткие лимиты +
         // мягкий сигнал «результат не меняется»).
-        const v = generation?.repeatedActions === false ? { ok: true, reason: 'ok' } : guard.check({ tool: name, args }, call.result?.jobId
+        const v = call.phase === 'runtime' || generation?.repeatedActions === false ? { ok: true, reason: 'ok' } : guard.check({ tool: name, args }, call.result?.jobId
           ? { exit: call.result.exit, reason: call.result.reason, category: call.result.category,
             ...(call.result.exit === 0 || !call.result.category ? { stdout: call.result.stdout, stderr: call.result.stderr } : {}) }
           : call);

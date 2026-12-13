@@ -7,7 +7,7 @@
 //
 // call() никогда не бросает: возвращает { ok, result } или { ok: false, error }.
 // openai() — формат для /v1/chat/completions (function calling).
-const { validateArgs, argumentIssue } = require('./contracts');
+const { validateArgs, argumentIssue, toolFailure } = require('./contracts');
 
 function isTool(t) {
   return (
@@ -85,7 +85,8 @@ function createRegistry({ closed = false } = {}) {
         const result = await t.run(args || {}, context);
         return { ok: true, result };
       } catch (e) {
-        const result = { ok: false, error: String((e && e.message) || e) };
+        const result = toolFailure(e);
+        if (e?.code === 'PROJECT_SCOPE') Object.assign(result, { code: e.code, alternatives: e.alternatives, recoverable: !!e.alternatives?.length });
         if (e?.code === 'INPUT_BUDGET' || e?.code === 'INVALID_TOOL_ARGUMENTS') result.code = e.code;
         if (e?.blocker) Object.assign(result, { code: e.blocker.code, blocker: e.blocker });
         if (e?.code === 'ACCESS_DENIED') Object.assign(result, { code: e.code, path: e.path, operation: e.operation, grantable: e.grantable, workspaceCode: e.workspaceCode });
