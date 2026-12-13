@@ -990,6 +990,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
       : plan.status === 'planning' ? '' : ' · Этапы не запускались') + ' · Планировщик ' +
       (plan.plannerUsed || plan.config.planner) + (plannerFallback ? ' · Выбран ' + (plan.plannerRequested || plan.config.planner) + ' · ' + plannerFallback : '') + (plan.stopReason === 'time-limit' ? ' · Достигнут лимит времени' : '') + (typeof lastError === 'string' ? ' · ' + lastError : '')
     : 'В этом диалоге пока нет плана';
+  if (plan?.buildArtifacts?.length) $('#orchestration-progress').textContent += ' · Артефакты сборки — ' + plan.buildArtifacts.join(', ');
   const number = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
   const local = $('#orchestration-budget');
   local.hidden = !budget;

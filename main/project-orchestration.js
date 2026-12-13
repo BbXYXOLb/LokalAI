@@ -551,11 +551,11 @@ function checkedTestTool(scope, cmd, signal, outputs = []) {
       async run() {
         const launcher = task !== 'wrapper' && task && hasWrapper(scope) ? './gradlew' : 'gradle';
         return dev.execute(scope, task ? launcher + ' --console=plain --rerun-tasks ' + task : cmd, '.', signal,
-          task === 'wrapper' ? dev.wrapper : outputs);
+          task === 'wrapper' ? dev.wrapper : outputs, task === 'build' && !outputs.length);
       },
     };
   }
-  if (scope.terminalPolicy?.() === 'approved-only' && (gradleTask(cmd) || localGradleTask(cmd))) {
+  if ((scope.terminalPolicy?.() === 'approved-only' && gradleTask(cmd)) || (['approved-only','autonomous'].includes(scope.terminalPolicy?.()) && localGradleTask(cmd))) {
     throw blocked(blocker('approval', 'Строгий режим не допускает локальные скрипты. Выберите изолированную проверку.'));
   }
   if (gradleTask(cmd)) return gradleTool(scope, cmd);
@@ -585,6 +585,7 @@ async function checkReadiness(scope, command, { android = false, skipPendingFile
     return blocker('approval', 'В проекте отсутствует разрешение терминала', { component, permission: 'terminal' });
   }
   if (scope.terminalPolicy?.() === 'autonomous' && (gradleTask(command) || devChecks.has(command))) return dev.ready(scope, signal);
+  if (scope.terminalPolicy?.() === 'approved-only' && (gradleTask(command) || localGradleTask(command))) return blocker('approval', 'Строгий режим не допускает запуск локальных скриптов.');
   if (scope.terminalPolicy?.() === 'autonomous' && localGradleTask(command)) return blocker('approval', 'Локальная сборка требует режима с подтверждением.');
   if (gradleTask(command)) {
     try { gradleTool(scope, command); return null; }
@@ -758,13 +759,15 @@ const { requestAccess } = require('./project-permissions');
 function createProjectOrchestration({ confirmProject, store, model, tools, providers, changed, context, toolMode = async () => 'allow', reasoningSupport = () => false, workspacePermissions, failure, redact = (value) => value }) {
   async function runVerification(run, scope, cmd, signal, observe) {
     const task = localGradleTask(cmd);
-    if (gradleTask(cmd) && await toolMode('terminal.run') === 'deny') throw blocked(blocker('approval', 'Терминал запрещён политикой', { permission: 'terminal.run' }));
+    if ((gradleTask(cmd) || devChecks.has(cmd)) && await toolMode('terminal.run') === 'deny') throw blocked(blocker('approval', 'Терминал запрещён политикой', { permission: 'terminal.run' }));
     const tool = checkedTestTool(scope, cmd, signal, run.specification.buildOutputs);
     const registry = createRegistry().register(tool);
     // Only the exact verifier selected in settings may ask for a one-time manual approval.
     const unattended = run.config.mode === 'autonomous' && !task && !gradleTask(cmd);
-    return tools(run.convId, registry, signal, scope, unattended, observe).call(tool.name,
+    const response = await tools(run.convId, registry, signal, scope, unattended, observe).call(tool.name,
       gradleTask(cmd) ? {} : task ? { task, mode: cmd.split(' ')[2] || 'auto' } : { cmd, cwd: scope.root });
+    if (response.ok && response.result?.artifacts?.length && gradleTask(cmd) !== 'wrapper') run.buildArtifacts = response.result.artifacts;
+    return response;
   }
 
   async function local(run, messages, options, save) {
@@ -817,9 +820,20 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
 
   return createOrchestrator({
     store, changed, failure,
-    async prepare(run, task, signal, probes) {
+    async prepare(run, task, signal, probes, save) {
+      const confirm = async (...args) => {
+        const previous = run.activity;
+        run.activity = { kind: 'approval', at: Date.now(), name: task?.title };
+        save();
+        try { return await confirmProject(...args); }
+        finally { run.activity = previous; save(); }
+      };
       if (task && (task.model !== 'local' || task.discovery || task.preliminary)) return null;
       let scope = access(run, workspacePermissions);
+      if (scope.terminalPolicy?.() === 'autonomous' && run.specification.development && task) {
+        const problem = await dev.ready(scope, signal);
+        if (problem) return problem;
+      }
       if (!run.config.testCommand && scope.devImage?.()) {
         const files = run.tasks.flatMap(t => t.files);
         const needs = [...required(run), ...run.tasks.flatMap(t => required(run, t))];
@@ -835,7 +849,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       if (missing) return missing;
       if (confirmProject && scope.id && task) {
         for (const file of task.artifacts) {
-          const denied = await requestAccess(workspacePermissions, run, file, 'write', file, signal, confirmProject);
+          const denied = await requestAccess(workspacePermissions, run, file, 'write', file, signal, confirm);
           if (denied) return denied;
         }
         scope = access(run, workspacePermissions);
@@ -852,7 +866,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         };
       }
       if (confirmProject && scope.id && !scope.permissions().includes('terminal')) {
-        const denied = await requestAccess(workspacePermissions, run, '.', 'terminal', command, signal, confirmProject);
+        const denied = await requestAccess(workspacePermissions, run, '.', 'terminal', command, signal, confirm);
         if (denied) return denied;
         scope = access(run, workspacePermissions);
       }
@@ -1185,7 +1199,11 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           for (const operation of parts) {
             if (access(run, workspacePermissions).permissions().includes(operation)) continue;
             const problem = refused.get(operation) || await requestAccess(workspacePermissions, run, '.', operation,
-              'terminal.run · ' + scrub(redact(args.cmd)).slice(0, 500), signal, confirmProject);
+              'terminal.run · ' + scrub(redact(args.cmd)).slice(0, 500), signal, async (...params) => {
+                tracker.update('approval', name);
+                try { return await confirmProject(...params); }
+                finally { tracker.update('tool', name); }
+              });
             if (problem) {
               refused.set(operation, problem);
               return { ok: false, error: problem.reason, code: problem.code, blocker: { ...problem, alternatives } };

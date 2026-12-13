@@ -383,13 +383,69 @@ test('Fabric 1.21.1 project with Java 21, real Fabric Loader API, Gradle and JAR
     } } });
   assert.equal(fs.readdirSync(scope.root).length, 0);
   await service.start({ convId, root: scope.root, workspaceId: id,
-    goal: 'Разработай мод Fabric 1.21.1 на Java 21\n\nАртефакты\nbuild/libs/example.jar',
+    goal: 'Разработай мод Fabric 1.21.1 на Java 21' + (isolated ? '' : '\n\nАртефакты\nbuild/libs/example.jar'),
     config: settings({ mode: 'autonomous', testCommand: isolated ? '' : 'lokalai-gradle build' }), providers: [] });
   const run = await service.resume(convId);
   assert.equal(run.status, 'done', JSON.stringify([run.integration, run.tasks.map(t => [t.error,t.verificationError,t.blocker]),prompts]));
+  if (isolated) assert.deepEqual(run.buildArtifacts, ['build/libs/example.jar']);
   assert.deepEqual(prompts, isolated ? [] : ['build.gradle','build.gradle','build.gradle']);
   const jar = path.join(path.dirname(require('../core/tools/jdk').jdks()[0].java), process.platform === 'win32' ? 'jar.exe' : 'jar');
   const entries = execFileSync(jar, ['tf','build/libs/example.jar'], { cwd: scope.root, encoding: 'utf8' });
   assert.match(entries, /fabric\.mod\.json/);
   assert.match(entries, /demo\/Example\.class/);
+});
+
+test('ожидание согласия приостанавливает лимит времени и продолжает этап без перепланирования', async t => {
+  const { sandbox, permissions, store, convId, parent } = fixture(t);
+  const id = newProject(permissions, convId, sandbox);
+  const scope = permissions.scope(id);
+  const task = stage('init', ['result.txt'], { goal: 'Запусти диагностику JDK и запиши отчёт' });
+  let plans = 0, requests = 0, prompts = 0;
+  const workspace = createWorkspace({ emit() {}, getWindow: () => assert.fail('Unexpected tool dialog'), policyPath: path.join(parent, 'policy.json') });
+  const service = createProjectOrchestration({ store, workspacePermissions: permissions, toolMode: workspace.mode,
+    confirmProject: async () => {
+      prompts++;
+      const waiting = store.getOrchestration(convId);
+      assert.equal(waiting.tasks[0].activity.kind, 'approval');
+      assert.ok(waiting.approvalSince);
+      await new Promise(resolve => setTimeout(resolve, 1250));
+      return { response: 1 };
+    }, providers: () => ({}), context: () => 32768,
+    tools: (cid, registry, signal, scope, unattended, observe) => workspace.turn(cid, observe).tools(registry, signal, scope, true, true, unattended),
+    model: { local(messages, opts) {
+      if (!opts.tools) { plans++; return { content: JSON.stringify({ tasks: [task] }) }; }
+      requests++;
+      if (requests === 1) return { toolCalls: [{ id: 'tool-1', name: 'terminal.run', arguments: { cmd: 'where node' } }] };
+      if (requests === 2) {
+        assert.equal(JSON.parse(messages.at(-1).content).ok, true);
+        return { toolCalls: [{ id: 'tool-2', name: 'fs.write', arguments: { path: 'result.txt', content: 'ok' } }] };
+      }
+      return { content: 'Готово' };
+    } } });
+  const run = await service.start({ convId, root: scope.root, workspaceId: id, goal: 'Отчёт',
+    config: settings({ mode: 'autonomous' }), providers: [] });
+  run.backgroundDeadlineAt = Date.now() + 1000;
+  store.saveOrchestration(run);
+  const done = await service.resume(convId);
+  assert.equal(done.status, 'done', JSON.stringify([done.errors,done.stopReason]));
+  assert.deepEqual([plans, prompts, requests, done.tasks[0].attempts, done.errors.length], [1,1,3,1,0]);
+});
+
+test('npm and pip dependencies run inside the same disposable container with their child processes', {
+  skip: process.env.LOKALAI_FABRIC !== 'docker',
+}, async t => {
+  const { sandbox, permissions, convId } = fixture(t);
+  const id = newProject(permissions, convId, sandbox);
+  permissions.setTerminalPolicy(id, 'autonomous', process.env.LOKALAI_DEV_IMAGE, true);
+  const scope = permissions.scope(id);
+  fs.writeFileSync(path.join(scope.root, 'package.json'), JSON.stringify({ name: 'sample', version: '1.0.0',
+    scripts: { test: 'node check.js' }, dependencies: { 'is-number': '7.0.0' } }));
+  fs.writeFileSync(path.join(scope.root, 'check.js'), "require('assert')(require('is-number')(42));console.log('npm-child-ok')");
+  fs.writeFileSync(path.join(scope.root, 'check.py'), "import six; print('python-ok')");
+  const result = await require('../core/tools/dev-sandbox').execute(scope,
+    'npm install --no-audit --no-fund && npm test && python -m pip install --user six==1.17.0 && python check.py', '.');
+  assert.equal(result.exit, 0, result.stderr.slice(-1000));
+  assert.match(result.stdout, /npm-child-ok/);
+  assert.match(result.stdout, /python-ok/);
+  assert.equal(fs.existsSync(path.join(scope.root, 'node_modules')), false);
 });

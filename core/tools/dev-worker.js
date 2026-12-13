@@ -23,6 +23,7 @@ function worker() {
     if (head.length) socket.unshift(head);
   });
   const lines = require('node:readline').createInterface({ input: process.stdin });
+  lines.on('close', () => process.exit(1));
   let started = false;
   lines.on('line', line => {
     const frame = JSON.parse(line);
@@ -40,7 +41,7 @@ function worker() {
     } else if (op === 'data') socket.write(Buffer.from(data, 'base64'));
     else socket.end();
   });
-  async function run({ files, commands, cwd, outputs }) {
+  async function run({ files, commands, cwd, outputs, collectJars }) {
     const root = '/tmp/project';
     fs.mkdirSync(root);
     for (const [file, content] of files) {
@@ -63,6 +64,11 @@ function worker() {
         child.on('close', code => resolve(code ?? 1));
       });
       if (exit) break;
+    }
+    if (!exit && collectJars && fs.existsSync(root + '/build/libs')) {
+      for (const name of fs.readdirSync(root + '/build/libs')) {
+        if (/^[a-zA-Z0-9_][a-zA-Z0-9._+-]{0,150}\.jar$/.test(name)) outputs.push('build/libs/' + name);
+      }
     }
     if (!exit) for (const file of outputs) {
       const dest = root + '/' + file;

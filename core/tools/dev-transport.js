@@ -49,7 +49,8 @@ function attach(docker, args, options, payload, online) {
       if (op === 'stdout' || op === 'stderr') {
         result[op] = (result[op] + Buffer.from(id, 'base64').toString('utf8')).slice(-64000);
       } else if (op === 'file') {
-        if (!payload.outputs.includes(id) || (bytes += data.length) > 64 * 1024 ** 2) throw new Error('Недопустимый артефакт');
+        const jar = payload.collectJars && typeof id === 'string' && /^build\/libs\/[a-zA-Z0-9_][a-zA-Z0-9._+-]{0,150}\.jar$/.test(id);
+        if ((!payload.outputs.includes(id) && !jar) || !data?.length || (bytes += data.length) > 64 * 1024 ** 2 || files.size > 64) throw new Error('Недопустимый артефакт');
         if (!files.has(id)) files.set(id, []);
         files.get(id).push(Buffer.from(data, 'base64'));
       } else if (op === 'done' && Number.isInteger(id)) result.exit = id;
@@ -69,6 +70,8 @@ function attach(docker, args, options, payload, online) {
         socket.on('close', () => { sockets.delete(id); if (!child.stdin.destroyed) send('end', id); });
       } else if (op === 'data' && sockets.has(id)) {
         const socket = sockets.get(id);
+        traffic += data.length;
+        if (limit()) return;
         if (socket.writableLength > 4 * 1024 ** 2) return socket.destroy();
         socket.write(Buffer.from(data, 'base64'));
       } else if (op === 'end') sockets.get(id)?.destroy();

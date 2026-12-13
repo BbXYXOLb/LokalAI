@@ -12,21 +12,17 @@ function dockerEndpoint(platform = process.platform) {
 }
 
 function containerArgs(name, image, runner = 'node', recipe) {
-  const command = recipe ? ['--entrypoint=node', image, '--eval', bootstrap(recipe)] : runner === 'python' ? ['--entrypoint=python', image, '-I', '-B', '-'] :
+  const development = runner === 'development';
+  const command = development ? ['--entrypoint=node', image, '--eval', '(' + require('./dev-worker').worker.toString() + ')()'] : recipe ? ['--entrypoint=node', image, '--eval', bootstrap(recipe)] : runner === 'python' ? ['--entrypoint=python', image, '-I', '-B', '-'] :
     ['--entrypoint=node', image, '--input-type=commonjs', '-'];
   const android = recipe?.startsWith('android-');
-  if (runner === 'development') {
-    const base = containerArgs(name, image, 'node').slice(0, -4);
-    return [...base.map(v => v.replace('256m','6g').replace('limit=64','limit=512').replace('cpus=1','cpus=2')),
-      '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=4g,mode=1777', '--entrypoint=node', image, '--eval', '(' + require('./dev-worker').worker.toString() + ')()'];
-  }
-  const memory = android ? '4g' : '256m';
-  const tmp = android ? '2g' : '64m';
+  const memory = development ? '6g' : android ? '4g' : '256m';
+  const tmp = development ? '4g' : android ? '2g' : '64m';
   return ['container', 'create', '--name', name, '--pull=never', '--interactive',
     '--platform=linux', '--no-healthcheck', '--network=none', '--ipc=private', '--read-only', '--log-driver=none',
-    '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=64',
-    '--memory=' + memory, '--memory-swap=' + memory, '--cpus=' + (android ? 2 : 1), '--user=65534:65534',
-    '--workdir=/', ...(recipe ? ['--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=' + tmp + ',mode=1777'] : []), ...command];
+    '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=' + (development ? 512 : 64),
+    '--memory=' + memory, '--memory-swap=' + memory, '--cpus=' + (android || development ? 2 : 1), '--user=65534:65534',
+    '--workdir=/', ...(recipe || development ? ['--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=' + tmp + ',mode=1777'] : []), ...command];
 }
 
 async function inspectImage(docker, image, signal) {

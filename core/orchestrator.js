@@ -362,8 +362,21 @@ function taskInput(run, task) {
 function createOrchestrator({ store, plan, execute, verify, baseline, revalidate, integrate, prepare, failure = (error) => ({ message: String(error.message), code: error.code }), changed = () => {} }) {
   const active = new Map();
   const settled = task => task.status === 'done' || task.status === 'skipped';
+  const deadlines = new WeakMap();
   const save = (run) => {
     run.lastActivityAt = Date.now();
+    const clock = deadlines.get(run);
+    if (clock) {
+      const waiting = run.activity?.kind === 'approval' || run.tasks.some(t => t.activity?.kind === 'approval');
+      if (waiting && !run.approvalSince) {
+        run.approvalSince = run.lastActivityAt;
+        clearTimeout(clock.timer);
+      } else if (!waiting && run.approvalSince) {
+        run.backgroundDeadlineAt += Math.max(0, run.lastActivityAt - run.approvalSince);
+        delete run.approvalSince;
+        clock.arm();
+      }
+    }
     store.saveOrchestration(run);
     changed(run.convId);
   };
@@ -521,7 +534,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         if (error.blocker) task.blocker = error.blocker;
         task.diagnostic = failure(error, phase, run);
         task.error = task.diagnostic.message;
-        run.errors.push({ task: task.id, error: task.error, at: Date.now() });
+        if (!awaitingApproval(error.code)) run.errors.push({ task: task.id, error: task.error, at: Date.now() });
         if (run.errors.length > 100) run.errors.shift();
         task.status = !error.blocker && !awaitingApproval(error.code) && !['ACCESS_DENIED', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'PROJECT_NO_PROGRESS', 'SEMANTIC_LOOP'].includes(error.code) && !['llm-error', 'same-action-repeated', 'action-cycle', 'generation-loop'].includes(error.stopReason) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
       }
@@ -541,7 +554,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   async function checkBlocked(run, task, signal, probes) {
     if (!prepare) return null;
     try {
-      return await prepare(run, task, signal, probes);
+      return await prepare(run, task, signal, probes, () => save(run));
     } catch (error) {
       signal?.throwIfAborted();
       return error.blocker || require('./task-blockers').blocker('approval',
@@ -631,13 +644,27 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     const autonomous = run.config.mode === 'autonomous';
     const deadlineAt = autonomous && (run.backgroundDeadlineAt ?? Date.now() + (run.config.wallMinutes ?? defaults.wallMinutes) * 60000);
     const remaining = deadlineAt ? deadlineAt - Date.now() : 0;
-    const deadline = autonomous ? (remaining <= 0 ? AbortSignal.abort() : AbortSignal.timeout(remaining)) : null;
-    if (deadline) signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const controller = new AbortController();
+    const deadline = autonomous ? controller.signal : null;
+    if (deadline) {
+      signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      const expire = () => controller.abort(new DOMException('Лимит времени проекта', 'TimeoutError'));
+      const clock = { arm() {
+        clearTimeout(clock.timer);
+        const left = run.backgroundDeadlineAt - Date.now();
+        if (left <= 0) expire();
+        else clock.timer = setTimeout(expire, left);
+      } };
+      deadlines.set(run, clock);
+      if (remaining <= 0 && !run.approvalSince) expire();
+    }
     active.set(convId, { run, jobs: running });
     try {
       if (autonomous) {
         run.backgroundActive = true;
-        run.backgroundDeadlineAt = deadlineAt;
+        run.backgroundDeadlineAt = deadlineAt + (run.approvalSince ? Math.max(0, Date.now() - run.approvalSince) : 0);
+        delete run.approvalSince;
+        deadlines.get(run).arm();
         delete run.stopReason;
         save(run);
       }
@@ -762,6 +789,9 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       active.delete(convId);
       stopClock(run);
       delete run.backgroundActive;
+      clearTimeout(deadlines.get(run)?.timer);
+      deadlines.delete(run);
+      delete run.approvalSince;
       delete run.backgroundDeadlineAt;
       if (deadline?.aborted) run.stopReason = 'time-limit';
       run.status = !signal?.aborted && run.tasks.some(task => !task.preliminary) && run.tasks.every(settled) &&

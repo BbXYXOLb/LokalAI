@@ -272,7 +272,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           if (selected !== 'deny') {
             if (name === 'fs.edit' && scope?.id && scope.permissions().includes('edit') &&
                 !(await readPolicy())[name]) selected = 'allow';
-            if (restricted) selected = safe && (scope.commandAllowed(safe.key, safe.exact) ||
+            if (restricted) selected = safe && (scope.commandAllowed(safe.key, safe.exact || terminalPolicy === 'approved-only') ||
                 (safe.diagnostic && terminalPolicy !== 'approved-only' && scope.diagnosticsAllowed?.() !== false) ||
                 (terminalPolicy === 'autonomous' && (safe.dev || safe.git || safe.findstr))) ? 'allow' : 'confirm';
             if (scope?.diagnosticsAllowed?.() === false && (name.startsWith('system.') || safe?.diagnostic)) selected = 'deny';

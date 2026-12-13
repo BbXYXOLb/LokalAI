@@ -1,6 +1,7 @@
 'use strict';
 
 function stageState(task) {
+  if (task.activity?.kind === 'approval' && ['running','verifying'].includes(task.status)) return 'approval';
   if (task.status === 'pending' && task.attempts) return 'retrying';
   if (task.status === 'running' && task.attempts > 1) return 'retrying';
   if (task.status === 'blocked' && task.diagnostic?.code?.startsWith('APPROVAL')) return 'approval';

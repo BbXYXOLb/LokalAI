@@ -45,7 +45,10 @@ function which(input) {
 }
 
 function trustedExecutable(name) {
-  if (['java', 'javac'].includes(name)) return jdks().filter((jdk,index) => index === 0 && jdk.trusted)[0]?.[name] || null;
+  if (['java', 'javac'].includes(name)) {
+    const jdk = jdks()[0];
+    return jdk?.trusted ? jdk[name] : null;
+  }
   if (!Object.hasOwn(flags, name)) return null;
   const windows = process.platform === 'win32';
   const base = process.env.ProgramW6432 || process.env.ProgramFiles || 'C:/Program Files';
@@ -108,9 +111,12 @@ function runVersion(input, signal) {
   });
 }
 
-function environment() {
+function environment(_, { scope } = {}) {
   const { sdk, studio, adb, gradle } = require('./android').discover();
   return {
+    ...(scope?.devImage?.() ? { execution: { platform: 'linux', isolation: 'Docker', network: scope.devOnline() ? 'registries' : 'offline',
+      tools: ['Java 21','javac','Gradle 8.10.2','Node 22','npm','Python 3.12','pip','git','gcc','make'],
+      instructions: 'Поля jdks и platform описывают хост. В контейнере используй команды по имени. Объединяй установку и запуск через &&.' } } : {}),
     jdks: jdks().slice(0, 5), androidSdk: sdk, studio, adb,
     gradle: gradle || !!(process.env.GRADLE_HOME && path.isAbsolute(process.env.GRADLE_HOME) &&
       fs.existsSync(path.join(process.env.GRADLE_HOME, 'bin', process.platform === 'win32' ? 'gradle.bat' : 'gradle'))),

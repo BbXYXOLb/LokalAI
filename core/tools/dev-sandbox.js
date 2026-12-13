@@ -4,7 +4,7 @@ const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs');
 const { execFile } = require('node:child_process');
-const { randomUUID, createHash } = require('node:crypto');
+const { createHash } = require('node:crypto');
 const { dockerEndpoint, inspectImage, runIsolatedTest } = require('./isolated-test');
 const { dockerExecutable } = require('./safe-terminal');
 const { readCheckedFile } = require('../workspace-permissions');
@@ -96,24 +96,30 @@ async function ready(scope, signal) {
   const issue = await inspectImage(dockerExecutable(process.platform), image, signal);
   return issue && problem(issue.reason);
 }
-async function execute(scope, cmd, cwd, signal, outputs = []) {
+async function execute(scope, cmd, cwd, signal, outputs = [], collectJars = false) {
   const image = scope.devImage?.();
   const checked = plan(cmd, cwd, scope);
   if (!checked) throw blocked(problem('Недоступно изолированное выполнение команды'));
   const issue = await ready(scope, signal);
   if (issue) throw blocked(issue);
-  const payload = { files: sources(scope), commands: commands(cmd), cwd: path.relative(scope.root, checked.cwd).split(path.sep).join('/'), outputs };
+  signal?.throwIfAborted();
+  if (scope.devImage() !== image || plan(cmd, cwd, scope)?.key !== checked.key) throw blocked(problem('Права проекта изменились'));
+  const payload = { collectJars, files: sources(scope), commands: commands(cmd), cwd: path.relative(scope.root, checked.cwd).split(path.sep).join('/'), outputs };
   const result = await runIsolatedTest(dockerExecutable(process.platform), image, null, {
     development: payload, online: scope.devOnline(), signal, timeout: 3600000,
+  }).catch(error => {
+    signal?.throwIfAborted();
+    throw blocked(problem('Контейнер не запущен или прерван. ' + error.message.slice(0, 300)));
   });
   signal?.throwIfAborted();
   if (result.phase === 'create') throw blocked(problem(result.stderr));
+  if (result.exit === 0 && collectJars) outputs = [...result.files.keys()];
   if (result.exit === 0 && outputs.length) {
     if (scope.devImage() !== image) throw blocked(problem('Разрешение среды отозвано'));
     const write = require('./fs').createFsTools({ sandboxRoot: scope.root, check: scope.check }).find(t => t.name === 'fs.write');
     for (const file of outputs) {
       const chunks = result.files.get(file);
-      if (!chunks || !/^[\p{L}\p{N}_. /-]+$/u.test(file) || (!wrapper.includes(file) && !/\.(?:jar|war|class|zip|wasm)$/i.test(file))) {
+      if (!chunks || !/^[\p{L}\p{N}_. +/-]+$/u.test(file) || file.split('/').some(part => !part || part.startsWith('.')) || (!wrapper.includes(file) && !/\.(?:jar|war|class|zip|wasm)$/i.test(file))) {
         throw new Error('Не получен допустимый артефакт сборки ' + file);
       }
       const bytes = Buffer.concat(chunks);
@@ -122,6 +128,7 @@ async function execute(scope, cmd, cwd, signal, outputs = []) {
       write.run({ path: file, content: bytes });
     }
   }
+  if (!result.exit) result.artifacts = outputs;
   delete result.files;
   return result;
 }
