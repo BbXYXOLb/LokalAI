@@ -260,3 +260,136 @@ test('смена привязки и строгая политика не поз
   }), /Привязка/);
   assert.throws(() => scope.check('.', 'terminal'));
 });
+
+test('Java version diagnostics, strict and autonomous policies survive restart without changing sharing or deletion', async t => {
+  const { parent, sandbox, permissions, convId } = fixture(t);
+  const id = newProject(permissions, convId, sandbox);
+  const scope = permissions.scope(id);
+  const workspace = createWorkspace({ emit() {}, getWindow: () => assert.fail('Unexpected approval'),
+    policyPath: path.join(parent, 'policy.json') });
+  const tools = workspace.turn(convId).tools(require('../core/tools').buildTools({}, { scope }),
+    new AbortController().signal, scope, true, true, false);
+  for (const cmd of ['java -version','javac --version']) {
+    const reply = await tools.call('terminal.run', { cmd });
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    if (process.env.LOKALAI_GRADLE_LIVE === '1') assert.equal(reply.result.exit, 0);
+  }
+  assert.ok(!scope.permissions().includes('terminal'));
+  permissions.setTerminalPolicy(id, 'approved-only');
+  assert.equal((await tools.call('terminal.run', { cmd: 'java -version' })).code, 'TERMINAL_SCOPE');
+  assert.throws(() => permissions.setTerminalPolicy(id, 'autonomous'));
+  const image = 'sha256:' + 'b'.repeat(64);
+  permissions.setTerminalPolicy(id, 'autonomous', image, false);
+  const restored = createWorkspacePermissions(path.join(parent, 'permissions.json')).scope(id);
+  assert.equal(restored.devImage(), image);
+  assert.equal(restored.terminalPolicy(), 'autonomous');
+  assert.ok(!restored.permissions().some(p => ['delete','share'].includes(p)));
+  for (const cmd of ['sudo reboot', 'powershell Remove-Item ..', 'docker run ubuntu', 'cmd.exe /c whoami']) {
+    assert.equal((await tools.call('terminal.run', { cmd })).ok, false);
+  }
+  assert.equal((await tools.call('terminal.run', { cmd: 'node hello.js', cwd: '..' })).ok, false);
+  permissions.setTerminalPolicy(id, 'confirm');
+  assert.equal(scope.devImage(), null);
+});
+
+test('project snapshots exclude credentials and links, proxy cannot target private services', t => {
+  const { sandbox, permissions, convId } = fixture(t);
+  const scope = permissions.scope(newProject(permissions, convId, sandbox));
+  const { sources } = require('../core/tools/dev-sandbox');
+  const { destination } = require('../core/tools/dev-transport');
+  for (const file of ['.env', 'key.pem', 'secret.json', 'Main.java']) fs.writeFileSync(path.join(scope.root, file), 'data');
+  assert.deepEqual(sources(scope).map(([name]) => name), ['Main.java']);
+  fs.writeFileSync(path.join(scope.root, 'config.json'), 'password=abcdef');
+  assert.throws(() => sources(scope));
+  for (const host of ['127.0.0.1:443','registry.npmjs.org:80','registry.npmjs.org.example.com:443','github.com@localhost:443']) assert.equal(destination(host), null);
+  assert.equal(destination('registry.npmjs.org:443'), 'registry.npmjs.org');
+});
+
+test('real child is non-root, offline and cannot read host credentials or modify host files', {
+  skip: !process.env.LOKALAI_DEV_IMAGE,
+}, async t => {
+  const { sandbox, permissions, convId, parent } = fixture(t);
+  const id = newProject(permissions, convId, sandbox);
+  const scope = permissions.scope(id);
+  permissions.setTerminalPolicy(id, 'autonomous', process.env.LOKALAI_DEV_IMAGE, false);
+  fs.writeFileSync(path.join(scope.root, '.env'), 'private');
+  fs.writeFileSync(path.join(scope.root, 'probe.js'), `
+    const cp = require('child_process');
+    cp.execFileSync(process.execPath, ['child.js'], {stdio:'inherit'});
+  `);
+  fs.writeFileSync(path.join(scope.root, 'child.js'), `
+    const fs = require('fs'), assert = require('assert');
+    assert.equal(process.getuid(), 65534);
+    assert.deepEqual(fs.readdirSync('/sys/class/net'), ['lo']);
+    assert.ok(!fs.existsSync('/var/run/docker.sock'));
+    assert.ok(!fs.existsSync('.env'));
+    assert.ok(!fs.existsSync(${JSON.stringify(scope.root)}));
+    assert.ok(!process.env.LOKALAI_DEV_IMAGE);
+    assert.throws(() => fs.writeFileSync('/etc/host-change', 'x'));
+    fs.writeFileSync('probe.js', 'changed');
+    console.log('isolated');
+  `);
+  const workspace = createWorkspace({ emit() {}, getWindow: () => assert.fail('Unexpected approval'),
+    policyPath: path.join(parent, 'policy.json') });
+  const tools = workspace.turn(convId).tools(require('../core/tools').buildTools({}, { scope }),
+    new AbortController().signal, scope, true, true, true);
+  const result = await tools.call('terminal.run', { cmd: 'node probe.js' });
+  assert.equal(result.result?.exit, 0, JSON.stringify(result));
+  assert.match(result.result.stdout, /isolated/);
+  assert.match(fs.readFileSync(path.join(scope.root,'probe.js'),'utf8'), /child_process/);
+});
+
+test('Fabric 1.21.1 project with Java 21, real Fabric Loader API, Gradle and JAR', {
+  skip: !process.env.LOKALAI_FABRIC,
+}, async t => {
+  const isolated = process.env.LOKALAI_FABRIC === 'docker';
+  const { parent, sandbox, permissions, store, convId } = fixture(t);
+  const id = newProject(permissions, convId, sandbox);
+  const scope = permissions.scope(id);
+  if (isolated) permissions.setTerminalPolicy(id, 'autonomous', process.env.LOKALAI_DEV_IMAGE, true);
+  else permissions.set(id, { list: true, read: true, create: true, edit: true, terminal: true, git: true });
+  const files = {
+    'settings.gradle': "rootProject.name = 'example'",
+    'build.gradle': `plugins { id 'java' }
+      java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+      repositories { maven { url = 'https://maven.fabricmc.net/' } }
+      dependencies { compileOnly 'net.fabricmc:fabric-loader:0.16.10@jar' }`,
+    'src/main/resources/fabric.mod.json': JSON.stringify({ schemaVersion: 1, id: 'example', version: '1.0.0',
+      entrypoints: { main: ['demo.Example'] }, depends: { fabricloader: '>=0.16.10', minecraft: '1.21.1', java: '>=21' } }),
+    'src/main/java/demo/Example.java': 'package demo; public final class Example implements net.fabricmc.api.ModInitializer { public void onInitialize() { System.out.println("Fabric loaded"); } }',
+  };
+  const task = stage('implementation', Object.keys(files));
+  task.criteria.push({ type: 'compile' }, { type: 'build' });
+  if (!isolated) task.criteria.push({ type: 'wrapper' });
+  const actions = [['terminal.run', { cmd: 'java -version' }],
+    ...Object.entries(files).map(([path,content]) => ['fs.write', { path, content }])];
+  const owner = { isDestroyed: () => false, isVisible: () => true };
+  const prompts = [];
+  const workspace = createWorkspace({ emit() {}, getWindow: () => owner, policyPath: path.join(parent, 'policy.json'),
+    dialog: { async showMessageBox(_, options) { prompts.push(options.message); return { response: isolated ? 0 : 1 }; } } });
+  const service = createProjectOrchestration({ store, workspacePermissions: permissions, toolMode: workspace.mode,
+    confirmProject: workspace.confirm, providers: () => ({}), context: () => 131072,
+    tools: (cid, registry, signal, scope, unattended) => workspace.turn(cid).tools(registry, signal, scope, true, true, unattended),
+    model: { local(messages, opts) {
+      if (!opts.tools) return { content: JSON.stringify({ tasks: [task] }) };
+      const last = messages.at(-1);
+      if (last.role === 'tool') {
+        const response = JSON.parse(last.content);
+        assert.equal(response.ok, true, last.content);
+        if (response.result.exit !== undefined) assert.match(response.result.stdout, /21\./);
+      }
+      const action = actions.shift();
+      return action ? { toolCalls: [{ id: 'action-' + actions.length, name: action[0], arguments: action[1] }] } : { content: 'Проверить сборку' };
+    } } });
+  assert.equal(fs.readdirSync(scope.root).length, 0);
+  await service.start({ convId, root: scope.root, workspaceId: id,
+    goal: 'Разработай мод Fabric 1.21.1 на Java 21\n\nАртефакты\nbuild/libs/example.jar',
+    config: settings({ mode: 'autonomous', testCommand: isolated ? '' : 'lokalai-gradle build' }), providers: [] });
+  const run = await service.resume(convId);
+  assert.equal(run.status, 'done', JSON.stringify([run.integration, run.tasks.map(t => [t.error,t.verificationError,t.blocker]),prompts]));
+  assert.deepEqual(prompts, isolated ? [] : ['build.gradle','build.gradle','build.gradle']);
+  const jar = path.join(path.dirname(require('../core/tools/jdk').jdks()[0].java), process.platform === 'win32' ? 'jar.exe' : 'jar');
+  const entries = execFileSync(jar, ['tf','build/libs/example.jar'], { cwd: scope.root, encoding: 'utf8' });
+  assert.match(entries, /fabric\.mod\.json/);
+  assert.match(entries, /demo\/Example\.class/);
+});

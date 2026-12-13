@@ -775,7 +775,27 @@ function registerIpc() {
         }
       }
       if (input.action === 'terminal-policy') {
-        projectPermissions.setTerminalPolicy(input.id, input.policy);
+        if (input.policy === 'autonomous') {
+          const scope = projectPermissions.scope(input.id);
+          if (!scope || remoteConversation(convId) || currentAbort || runningProject) return { ...projectState(), ok: false, error: 'Дождитесь остановки задачи в локальном чате' };
+          const answer = await workspace.confirm({
+            type: 'warning', title: 'Автономный проект', message: 'Разрешить автономную разработку в ' + scope.root + '?',
+            detail: 'Будут выданы права чтения, просмотра, создания, изменения, Git и терминала этой папки. Для проекта используйте отдельную папку без секретов. Эти права сохраняются до отзыва в настройках. Docker загрузит среду из официальных образов Gradle, Node и Python. Скрипты запускаются в одноразовом Linux-контейнере со снимком проекта.\n\nСеть разрешает передачу данных, включая данные проекта, по соединениям с указанными серверами на порт 443. Включайте только для доверенного кода.\n' +
+              [...require('../core/tools/dev-transport').registries].join(', '),
+            buttons: ['Отмена', 'Разрешить без сети', 'Разрешить с загрузкой зависимостей'], defaultId: 0, cancelId: 0, noLink: true,
+          });
+          if (![1,2].includes(answer.response)) return projectState();
+          try {
+            const image = await require('../core/tools/dev-sandbox').provision();
+            if (currentAbort || runningProject || !projectPermissions.list().some(p => p.id === input.id && p.available)) throw new Error('Состояние проекта изменилось');
+            projectPermissions.setTerminalPolicy(input.id, input.policy, image, answer.response === 2);
+          } catch (error) {
+            return { ...projectState(), ok: false, error: 'Изоляция недоступна. Режим не изменён. ' + (error.blocker?.reason || error.message) };
+          }
+        } else {
+          if (projectPermissions.chat(activeProjectTurn ?? runningProject?.convId).active === input.id) currentAbort?.abort();
+          projectPermissions.setTerminalPolicy(input.id, input.policy);
+        }
       }
       if (input.action === 'approve-command') {
         const scope = projectPermissions.scope(input.id);

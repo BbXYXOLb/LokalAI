@@ -266,15 +266,15 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             if (!saved[name] && autonomousProject && scope?.permissions().includes('create') && name === 'document.create') selected = 'allow';
           }
           const restricted = (config.isManagedInstall() || hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
-          const approvedOnly = restricted && scope?.terminalPolicy?.() === 'approved-only' &&
-            (autonomousProject || (await readPolicy())[AUTOMATION_KEY] === true);
+          const terminalPolicy = scope?.terminalPolicy?.();
+          const approvedOnly = restricted && ['approved-only','autonomous'].includes(terminalPolicy);
           const safe = !signal.aborted && selected !== 'deny' && restricted && scope?.id ? tool?.safeCommand?.(args) : null;
           if (selected !== 'deny') {
             if (name === 'fs.edit' && scope?.id && scope.permissions().includes('edit') &&
                 !(await readPolicy())[name]) selected = 'allow';
             if (restricted) selected = safe && (scope.commandAllowed(safe.key, safe.exact) ||
-                (safe.diagnostic && scope.diagnosticsAllowed?.() !== false &&
-                  (unattended || approvedOnly || (await readPolicy())[AUTOMATION_KEY] === true))) ? 'allow' : 'confirm';
+                (safe.diagnostic && terminalPolicy !== 'approved-only' && scope.diagnosticsAllowed?.() !== false) ||
+                (terminalPolicy === 'autonomous' && (safe.dev || safe.git || safe.findstr))) ? 'allow' : 'confirm';
             if (scope?.diagnosticsAllowed?.() === false && (name.startsWith('system.') || safe?.diagnostic)) selected = 'deny';
             if (scope?.id && ['fs.delete', 'fs.move'].includes(name)) selected = 'confirm';
           }

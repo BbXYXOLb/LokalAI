@@ -45,7 +45,7 @@ function which(input) {
 }
 
 function trustedExecutable(name) {
-  if (['java', 'javac'].includes(name)) return jdks().find(j => j.trusted)?.[name] || null;
+  if (['java', 'javac'].includes(name)) return jdks().filter((jdk,index) => index === 0 && jdk.trusted)[0]?.[name] || null;
   if (!Object.hasOwn(flags, name)) return null;
   const windows = process.platform === 'win32';
   const base = process.env.ProgramW6432 || process.env.ProgramFiles || 'C:/Program Files';
@@ -81,6 +81,20 @@ function trustedExecutable(name) {
 function runVersion(input, signal) {
   const name = programName(input);
   const executable = trustedExecutable(name);
+  if (!executable && ['java','javac'].includes(name)) {
+    const jdk = jdks()[0];
+    if (jdk) {
+      // A configured JDK can be user-writable. Never execute it for diagnostics.
+      try {
+        const file = path.join(jdk.home, 'release');
+        const stat = fs.lstatSync(file);
+        if (stat.isFile() && stat.nlink === 1 && stat.size <= 32768) {
+          const version = /^JAVA_VERSION="([0-9a-zA-Z.+_-]{1,60})"/m.exec(fs.readFileSync(file, 'utf8'))?.[1];
+          if (version) return Promise.resolve({ available: true, program: name, version: name + ' ' + version, source: 'JDK release' });
+        }
+      } catch { /* Missing version metadata. */ }
+    }
+  }
   if (!executable) return Promise.resolve({ available: false, program: name, locations: which(input) });
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     ['SYSTEMROOT', 'WINDIR'].includes(key.toUpperCase())));

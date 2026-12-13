@@ -39,6 +39,7 @@ jobs:
           $env:GRADLE_HOME = Join-Path $env:RUNNER_TEMP 'gradle-8.10.2'
           $env:GRADLE_USER_HOME = Join-Path $env:RUNNER_TEMP 'lokalai-gradle-test'
           $env:LOKALAI_GRADLE_LIVE = '1'
+          $env:LOKALAI_FABRIC = 'windows'
           Remove-Item Env:JAVA_HOME -ErrorAction SilentlyContinue
           node --test tests/project-execution.js 2>&1 | Tee-Object -FilePath windows-gradle.log
           if ($LASTEXITCODE -ne 0) {
@@ -156,6 +157,28 @@ jobs:
           npx playwright install chromium
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run test:browser-attachments
+  sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      - name: Verify isolation and build Fabric 1.21.1 without prompts
+        shell: bash
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          image=$(node -e "require('./core/tools/dev-sandbox').provision().then(console.log)")
+          export LOKALAI_DEV_IMAGE="$image" LOKALAI_FABRIC=docker
+          node --test tests/project-execution.js 2>&1 | tee /tmp/dev-tests.log || {
+            python3 -c "print('::error::'+open('/tmp/dev-tests.log').read()[-5500:].replace('%','%25').replace(chr(10),'%0A'))"
+            exit 1
+          }
+
   package:
     if: github.event_name != 'pull_request'
     runs-on: windows-latest
@@ -246,7 +269,7 @@ jobs:
     if: github.event_name != 'pull_request'
     concurrency:
       group: windows-release-${{ needs.package.outputs.tag }}
-    needs: [build, package]
+    needs: [build, package, sandbox]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -32,6 +32,8 @@ function required(run, task) {
 }
 
 function commandChecks(cmd) {
+  if (/^(npm ci && )?npm run build$/.test(cmd)) return ['build','compile'];
+  if (/^((npm ci && )?npm test|python -m (unittest discover|pytest)|node --test)$/.test(cmd)) return ['test'];
   const gradle = gradleTask(cmd);
   if (gradle) return { classes: ['compile'], build: ['compile','build','test'], test: ['compile','test'],
     run: ['compile','launch'], wrapper: ['wrapper'] }[gradle];

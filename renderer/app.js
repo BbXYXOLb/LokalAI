@@ -1368,12 +1368,16 @@ async function refreshProjectPermissions(input) {
     reset.onclick = () => run(() => refreshProjectPermissions({ action: 'trust-commands', id: dir.id, enabled: false }));
     const terminalLabel = element('label', '', 'Терминал в автономном режиме');
     const terminalPolicy = options([
-      ['confirm', 'Подтверждать непредодобренные команды'],
-      ['approved-only', 'Только предодобренные безопасные команды'],
+      ['confirm', 'С подтверждением'],
+      ['approved-only', 'Строгий · только предодобренные команды'],
+      ['autonomous', 'Автономный проект · Docker'],
     ], dir.terminalPolicy || 'confirm', 'Терминал в автономном режиме');
-    terminalPolicy.onchange = () => run(() => refreshProjectPermissions({
-      action: 'terminal-policy', id: dir.id, policy: terminalPolicy.value,
-    }));
+    terminalPolicy.onchange = () => run(async () => {
+      terminalPolicy.disabled = true;
+      if (terminalPolicy.value === 'autonomous') notify('После согласия Docker подготовит среду разработки. Первая загрузка может занять несколько минут.');
+      try { await refreshProjectPermissions({ action: 'terminal-policy', id: dir.id, policy: terminalPolicy.value }); }
+      finally { terminalPolicy.disabled = false; }
+    });
     const diagnosticsLabel = element('label', '', 'Разрешить диагностику окружения');
     const diagnostics = element('input');
     diagnostics.type = 'checkbox';
@@ -1382,6 +1386,9 @@ async function refreshProjectPermissions(input) {
     diagnosticsLabel.append(diagnostics);
     card.append(diagnosticsLabel);
     terminalLabel.append(terminalPolicy);
+    if (dir.terminalPolicy === 'autonomous') terminalLabel.append(element('small', 'muted',
+      'Одноразовый Linux-контейнер · ' + (dir.devOnline ? 'загрузка из разрешённых репозиториев' : 'без сети') +
+      '. Установка зависимостей и запуск в одной команде через &&. Для смены доступа выберите режим заново.'));
     const commandLabel = element('label', '', 'Команда для предодобрения');
     const command = element('input');
     command.placeholder = 'node --check src/app.js';

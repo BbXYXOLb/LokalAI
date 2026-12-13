@@ -98,7 +98,8 @@ function filesFor(scope, cwd, raw, recursive) {
 
 function dockerExecutable(platform) {
   const candidates = platform === 'win32' ?
-    [path.join(process.env.ProgramW6432 || 'C:/Program Files', 'Docker/Docker/resources/bin/docker.exe')] :
+    [path.join(process.env.ProgramW6432 || 'C:/Program Files', 'Docker/Docker/resources/bin/docker.exe'),
+      ...(process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, 'Programs/DockerDesktop/resources/bin/docker.exe')] : [])] :
     ['/usr/bin/docker', '/usr/local/bin/docker'];
   return candidates.find((candidate) => path.isAbsolute(candidate) && fs.existsSync(candidate));
 }
@@ -118,7 +119,8 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
   if (!tokens?.length) return null;
   const [name, ...args] = tokens;
   try {
-    const cwd = scope.check(rawCwd || '.', 'terminal');
+    const javaProbe = /^(java|javac)(?:\.exe)?$/i.test(name) && args.length === 1 && ['--version','-version'].includes(args[0]);
+    const cwd = scope.check(rawCwd || '.', javaProbe && scope.diagnosticsAllowed?.() ? 'list' : 'terminal');
     if (!fs.statSync(cwd).isDirectory()) return null;
     let executable;
     let argv;
@@ -135,7 +137,7 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       programName(args[0]);
       diagnostic = true;
       probe = { type: 'which', program: args[0] };
-    } else if (versionProbe) {
+    } else if (versionProbe || javaProbe) {
       diagnostic = true;
       probe = { type: 'version', program: verb };
     } else if (platform === 'win32' && /^(?:findstr)(?:\.exe)?$/i.test(name)) {

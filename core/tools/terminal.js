@@ -31,7 +31,14 @@ function createTerminalTools(opts = {}) {
     return str.slice(0, maxOutputChars) + '\n…(обрезано, всего ' + str.length + ' символов)';
   }
 
-  const checked = (args) => isBlocked(args?.cmd, blockedPatterns) ? null : safeCommand(args?.cmd, args?.cwd, opts.scope);
+  const checked = (args) => {
+    if (isBlocked(args?.cmd, blockedPatterns)) return null;
+    const safe = safeCommand(args?.cmd, args?.cwd, opts.scope);
+    if (opts.scope?.terminalPolicy?.() !== 'autonomous' || safe?.git || safe?.findstr || safe?.isolatedTest ||
+        (safe?.diagnostic && !/^java(c)?(\.exe)? /i.test(args.cmd))) return safe;
+    try { return require('./dev-sandbox').plan(args.cmd, args.cwd, opts.scope); }
+    catch { return null; }
+  };
 
   const runCmd = (args, context) =>
     new Promise((resolve) => {
@@ -40,6 +47,11 @@ function createTerminalTools(opts = {}) {
       const cmd = String((args && args.cmd) || '').trim();
       const safe = context?.safeOnly ? checked(args) : null;
       if (context?.safeOnly && (!safe || safe.key !== context.safeOnly)) throw new Error('Команда или её область изменилась после подтверждения');
+      if (safe?.dev) {
+        resolve(require('./dev-sandbox').execute(opts.scope, cmd, safe.cwd, signal));
+        return;
+      }
+      if (!safe && ['autonomous','approved-only'].includes(opts.scope?.terminalPolicy?.())) throw new Error('Выполнение на хосте запрещено политикой проекта');
       if (safe?.sequence) {
         resolve((async () => {
           const output = { stdout: '', stderr: '', exit: 0 };

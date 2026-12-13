@@ -480,7 +480,7 @@ function toolSet(run, task, signal, observed, manager, reads, store, toolChars, 
     registry.register({
       ...tool, restrictedToSafe: true,
       safeCommand: args => terminal(current())[0].safeCommand(args),
-      description: 'Проверенные операции чтения, node --check, lokalai-test и предодобренные сборки и тесты lokalai-project. Для поиска используй fs.search, для правок — fs.edit.',
+      description: scope.devImage?.() ? 'Linux Docker без папок хоста. Java 21, Gradle, Python, pip, npm, Node, Git, gcc, make. Цепочка через && в одном вызове, например npm ci && npm test. Снимок временный, сохраняй исходники через fs.write/fs.edit. Финальную сборку и экспорт выполняет оркестратор.' : 'Проверенные операции чтения, node --check, lokalai-test и предодобренные сборки и тесты lokalai-project. Для поиска используй fs.search, для правок — fs.edit.',
       async run(args, context) {
         const [live] = terminal(current());
         const safe = live.safeCommand(args);
@@ -540,7 +540,24 @@ function checkGradleEvidence(result, obligations) {
   }
 }
 
-function checkedTestTool(scope, cmd, signal) {
+const dev = require('../core/tools/dev-sandbox');
+const devChecks = new Set(['npm test','npm run build','npm ci && npm test','npm ci && npm run build','python -m unittest discover','python -m pytest','node --test']);
+function checkedTestTool(scope, cmd, signal, outputs = []) {
+  if (scope.terminalPolicy?.() === 'autonomous' && (gradleTask(cmd) || devChecks.has(cmd))) {
+    const task = gradleTask(cmd);
+    return {
+      name: task ? 'build.gradle' : 'project.test', projectPolicy: () => scope.terminalPolicy() === 'autonomous',
+      description: 'Изолированная проверка в Docker', inputSchema: { type: 'object', properties: {} },
+      async run() {
+        const launcher = task !== 'wrapper' && task && hasWrapper(scope) ? './gradlew' : 'gradle';
+        return dev.execute(scope, task ? launcher + ' --console=plain --rerun-tasks ' + task : cmd, '.', signal,
+          task === 'wrapper' ? dev.wrapper : outputs);
+      },
+    };
+  }
+  if (scope.terminalPolicy?.() === 'approved-only' && (gradleTask(cmd) || localGradleTask(cmd))) {
+    throw blocked(blocker('approval', 'Строгий режим не допускает локальные скрипты. Выберите изолированную проверку.'));
+  }
   if (gradleTask(cmd)) return gradleTool(scope, cmd);
   if (localGradleTask(cmd)) {
     const problem = localBuildProblem(scope);
@@ -567,6 +584,8 @@ async function checkReadiness(scope, command, { android = false, skipPendingFile
   if (!scope?.id || !scope.permissions().includes('terminal')) {
     return blocker('approval', 'В проекте отсутствует разрешение терминала', { component, permission: 'terminal' });
   }
+  if (scope.terminalPolicy?.() === 'autonomous' && (gradleTask(command) || devChecks.has(command))) return dev.ready(scope, signal);
+  if (scope.terminalPolicy?.() === 'autonomous' && localGradleTask(command)) return blocker('approval', 'Локальная сборка требует режима с подтверждением.');
   if (gradleTask(command)) {
     try { gradleTool(scope, command); return null; }
     catch (error) { return error.blocker || blocker('test', 'Проверьте JDK, Gradle и доступ к файлам Wrapper'); }
@@ -740,7 +759,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
   async function runVerification(run, scope, cmd, signal, observe) {
     const task = localGradleTask(cmd);
     if (gradleTask(cmd) && await toolMode('terminal.run') === 'deny') throw blocked(blocker('approval', 'Терминал запрещён политикой', { permission: 'terminal.run' }));
-    const tool = checkedTestTool(scope, cmd, signal);
+    const tool = checkedTestTool(scope, cmd, signal, run.specification.buildOutputs);
     const registry = createRegistry().register(tool);
     // Only the exact verifier selected in settings may ask for a one-time manual approval.
     const unattended = run.config.mode === 'autonomous' && !task && !gradleTask(cmd);
@@ -800,9 +819,20 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
     store, changed, failure,
     async prepare(run, task, signal, probes) {
       if (task && (task.model !== 'local' || task.discovery || task.preliminary)) return null;
+      let scope = access(run, workspacePermissions);
+      if (!run.config.testCommand && scope.devImage?.()) {
+        const files = run.tasks.flatMap(t => t.files);
+        const needs = [...required(run), ...run.tasks.flatMap(t => required(run, t))];
+        if (needs.length) {
+          if (files.some(f => /\.gradle(\.kts)?$|\.(?:java|kt)$/.test(f))) {
+            run.config.testCommand = 'lokalai-gradle ' + (needs.includes('launch') && !needs.includes('build') ? 'run' : 'build');
+          } else if (files.includes('package.json')) {
+            run.config.testCommand = (files.includes('package-lock.json') ? 'npm ci && ' : '') + (needs.includes('build') ? 'npm run build' : 'npm test');
+          } else if (files.some(f => f.endsWith('.py'))) run.config.testCommand = 'python -m unittest discover';
+        }
+      }
       const missing = missingCheck(run, task);
       if (missing) return missing;
-      let scope = access(run, workspacePermissions);
       if (confirmProject && scope.id && task) {
         for (const file of task.artifacts) {
           const denied = await requestAccess(workspacePermissions, run, file, 'write', file, signal, confirmProject);
@@ -953,7 +983,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         scope = access(run, workspacePermissions);
         data = { files: inventory(scope), memory: memory(scope) };
       } catch (error) { throw Object.assign(error, { phase: 'workspace', operation: 'project.inventory' }); }
-      const prompt = plannerPrompt(path.basename(scope.root), run.providers, !!run.config.testCommand.trim()) +
+      const prompt = plannerPrompt(path.basename(scope.root), run.providers, !!run.config.testCommand.trim() || !!scope.devImage?.()) +
         '\nЭтапы могут читать, просматривать и искать файлы во всей разрешённой папке. Объявляй в files только входы проверки и в artifacts только файлы, которые будут записаны.\n' +
         JSON.stringify({ goal: run.goal, constraints: run.constraints, updates: run.updates, maxTasks: run.config.maxTasks });
       const continuation = discovery ? '\nОбследование завершено. Верни только новые исполняемые этапы без discovery и ссылок на завершённые ID. Существующие ID: ' +
@@ -1001,7 +1031,16 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           if (response.finishReason === 'length') throw Object.assign(new Error('Ответ планировщика обрезан'), { stopReason: 'length' });
           try {
             const limits = discovery ? { ...run.config, maxTasks: run.config.maxTasks - run.tasks.length } : run.config;
-            const candidate = validatePlan(previous, limits, run.providers, scope.root);
+            const auto = scope.devImage?.() && !limits.testCommand;
+            const candidate = validatePlan(previous, auto ? { ...limits, testCommand: 'auto' } : limits, run.providers, scope.root);
+            if (auto && candidate.tasks.some(t => t.criteria.some(c => c.type === 'test'))) {
+              const files = candidate.tasks.flatMap(t => t.files);
+              const verify = files.some(f => /\.gradle(\.kts)?$|\.(?:java|kt)$/.test(f)) ? 'lokalai-gradle build' :
+                files.includes('package.json') ? (files.includes('package-lock.json') ? 'npm ci && npm test' : 'npm test') :
+                files.some(f => f.endsWith('.py')) ? 'python -m unittest discover' : null;
+              if (!verify) throw new Error('Для тестов укажите поддерживаемую проверку проекта');
+              run.config.testCommand = verify;
+            }
             checkCoverage(run, candidate.tasks, !!discovery);
             if (discovery && (candidate.tasks.some((task) => task.discovery || run.tasks.some(({ id }) => id === task.id)) ||
                 !candidate.tasks.some(({ model }) => model === 'local'))) {
@@ -1118,16 +1157,19 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         }[isolated.recipe] } : null;
       const capabilities = {
         denied: [...denied], permissions,
-        terminal: names.includes('terminal.run') ? permissions.includes('terminal') ? 'Только безопасные команды и согласованные проверки без сети' : 'Можно запросить право терминала для проверенных команд' :
+        terminalPolicy: scope.terminalPolicy?.(),
+        terminal: scope.devImage?.() && names.includes('terminal.run') ?
+          'Изолированный Linux. Java 21, Gradle 8.10.2, Python, pip, npm, node, git, gcc, make. Для установки и запуска используй &&. Сеть: ' +
+          (scope.devOnline() ? 'только репозитории пакетов' : 'выключена') : names.includes('terminal.run') ? permissions.includes('terminal') ? 'Только безопасные команды и согласованные проверки без сети' : 'Можно запросить право терминала для проверенных команд' :
           task.discovery ? 'Обследование только чтением' : !scope.id ? 'Нужна привязка рабочей папки' : 'Проверьте разрешение terminal и политику инструментов',
         git: names.includes('terminal.run') && permissions.includes('git') ? 'Через terminal.run доступны git init и git rev-parse HEAD после согласования' : 'Недоступен',
         web: names.includes('web.search') || names.includes('web.read') ? 'Используй доступные web.* для документации' :
           task.discovery ? 'Только чтение файлов' : !scope.id ? 'Нет привязки' : !workspacePermissions.canShare(run.convId) ?
             'Нет права share для всех папок чата' : config.getConfig().web?.enabled === false ? 'Веб отключён' : 'Запрещено политикой',
         ...(gradleTask(command) || localGradleTask(command) || androidBuild || /gradle|\.(java|kt)\b/i.test([run.goal,...task.files].join(' ')) ?
-          { gradle: gradleTask(command) ? command + ' с подтверждением' : androidBuild ? 'android.gradle с androidBuild' :
+          { gradle: gradleTask(command) ? command + (scope.devImage?.() ? ' в Docker' : ' с подтверждением') : androidBuild ? 'android.gradle с androidBuild' :
             localGradleTask(command) ? 'Локальная проверка Android' : 'Для JVM выберите lokalai-gradle build' } : {}),
-        verification: gradleTask(command) ? 'Оркестратор запускает Gradle после подтверждения' : localGradleTask(command) ? 'Локальный Gradle Wrapper запускает оркестратор с подтверждением' :
+        verification: scope.devImage?.() && command ? 'В Docker оркестратором: ' + command : gradleTask(command) ? 'Оркестратор запускает Gradle после подтверждения' : localGradleTask(command) ? 'Локальный Gradle Wrapper запускает оркестратор с подтверждением' :
           approved?.isolatedTest && scope.commandAllowed(approved.key, approved.exact) && names.includes('terminal.run') ? command :
           command ? 'Проверку запускает оркестратор' : 'Итоговая команда не задана',
       };
@@ -1137,7 +1179,8 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         if (!names.includes(name) || skipped.includes(name)) return { ok: false, code: 'TOOL_UNAVAILABLE',
           error: 'Инструмент недоступен на этапе. Выбери функцию из переданного набора.' };
         const alternatives = ['system.environment','system.which','system.version','fs.read','fs.edit'].filter(n => names.includes(n) && n !== name);
-        if (confirmProject && name === 'terminal.run' && scope.id && typeof args?.cmd === 'string') {
+        if (confirmProject && name === 'terminal.run' && scope.id && typeof args?.cmd === 'string' &&
+            !registry.get(name)?.safeCommand?.(args)?.diagnostic && scope.terminalPolicy() === 'confirm') {
           const parts = /^git(?:\.exe)?\s/i.test(args.cmd.trim()) ? ['terminal','git'] : ['terminal'];
           for (const operation of parts) {
             if (access(run, workspacePermissions).permissions().includes(operation)) continue;

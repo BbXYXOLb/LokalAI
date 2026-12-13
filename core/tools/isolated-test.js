@@ -15,6 +15,11 @@ function containerArgs(name, image, runner = 'node', recipe) {
   const command = recipe ? ['--entrypoint=node', image, '--eval', bootstrap(recipe)] : runner === 'python' ? ['--entrypoint=python', image, '-I', '-B', '-'] :
     ['--entrypoint=node', image, '--input-type=commonjs', '-'];
   const android = recipe?.startsWith('android-');
+  if (runner === 'development') {
+    const base = containerArgs(name, image, 'node').slice(0, -4);
+    return [...base.map(v => v.replace('256m','6g').replace('limit=64','limit=512').replace('cpus=1','cpus=2')),
+      '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=4g,mode=1777', '--entrypoint=node', image, '--eval', '(' + require('./dev-worker').worker.toString() + ')()'];
+  }
   const memory = android ? '4g' : '256m';
   const tmp = android ? '2g' : '64m';
   return ['container', 'create', '--name', name, '--pull=never', '--interactive',
@@ -99,9 +104,14 @@ async function runIsolatedTest(docker, image, source, options = {}) {
   try {
     options.signal?.throwIfAborted();
     // A cold Docker layer copy (notably vfs) is setup, independent of the command deadline.
-    const created = await exec(containerArgs(name, image, options.runner, options.recipe), { signal: options.signal, timeout: 60000 });
+    const created = await exec(containerArgs(name, image, options.development ? 'development' : options.runner, options.recipe), { signal: options.signal, timeout: 60000 });
     if (created.exit !== 0) return { ...created, phase: 'create',
       stderr: created.stderr || 'Docker не создал контейнер. Команда проекта не запускалась.', ms: Date.now() - began };
+    if (options.development) {
+      const args = ['--config', cfg, '--host', dockerEndpoint(), 'container', 'start', '--attach', '--interactive', name];
+      const result = await require('./dev-transport').attach(docker, args, { env, cwd: cfg, windowsHide: true, signal: options.signal, timeout: options.timeout }, options.development, options.online);
+      return { ...result, phase: 'run', ms: Date.now() - began };
+    }
     const result = await exec(['container', 'start', '--attach', '--interactive', name],
       { ...options, input: source });
     return { ...result, phase: 'run', ms: Date.now() - began };

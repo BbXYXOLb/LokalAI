@@ -106,9 +106,21 @@ function createWorkspacePermissions(file) {
     session.delete(id);
     commandSession.delete(id);
   }
-  function setTerminalPolicy(id, policy) {
-    if (!get(id) || !['confirm', 'approved-only'].includes(policy)) throw new Error('Недопустимая политика терминала');
-    update(() => { get(id).terminalPolicy = policy; });
+  function setTerminalPolicy(id, policy, image, online = false) {
+    if (!get(id) || !['confirm', 'approved-only', 'autonomous'].includes(policy) ||
+        (policy === 'autonomous' && !/^sha256:[a-f0-9]{64}$/.test(image))) throw new Error('Недопустимая политика терминала');
+    update(() => {
+      const project = get(id);
+      project.terminalPolicy = policy;
+      if (policy === 'autonomous') {
+        project.devImage = image;
+        project.devOnline = online === true;
+        for (const name of ['read','list','create','edit','terminal','git']) project.permissions[name] = true;
+      } else {
+        delete project.devImage;
+        delete project.devOnline;
+      }
+    });
   }
   function setAndroidPolicy(id, value, section) {
     const reject = (code) => { throw Object.assign(new Error(code), { code }); };
@@ -194,6 +206,8 @@ function createWorkspacePermissions(file) {
       id, root, check,
       androidPolicy: () => get(id)?.androidPolicy || {},
       diagnosticsAllowed: () => get(id)?.diagnosticsAllowed !== false,
+      devImage: () => get(id)?.terminalPolicy === 'autonomous' && /^sha256:[a-f0-9]{64}$/.test(get(id).devImage) ? get(id).devImage : null,
+      devOnline: () => get(id)?.terminalPolicy === 'autonomous' && get(id).devOnline === true,
       terminalPolicy: () => get(id)?.terminalPolicy || 'confirm',
       commandAllowed(key, exact = false) {
         const project = get(id);

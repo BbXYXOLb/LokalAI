@@ -1,0 +1,128 @@
+'use strict';
+
+const path = require('node:path');
+const os = require('node:os');
+const fs = require('node:fs');
+const { execFile } = require('node:child_process');
+const { randomUUID, createHash } = require('node:crypto');
+const { dockerEndpoint, inspectImage, runIsolatedTest } = require('./isolated-test');
+const { dockerExecutable } = require('./safe-terminal');
+const { readCheckedFile } = require('../workspace-permissions');
+const { blocker, blocked } = require('../task-blockers');
+
+// Docker gets only this Dockerfile on stdin. No project build context, mounts,
+// host registry credentials, user Docker context, ports or daemon socket.
+const recipe = `FROM gradle:8.10.2-jdk21 AS jvm
+FROM python:3.12-bookworm AS python
+FROM node:22-bookworm
+COPY --from=python /usr/local/ /usr/local/
+COPY --from=jvm /opt/java/openjdk /opt/java/openjdk
+COPY --from=jvm /opt/gradle /opt/gradle
+ENV JAVA_HOME=/opt/java/openjdk PATH=/opt/java/openjdk/bin:/opt/gradle/bin:/usr/local/bin:/usr/bin:/bin
+RUN java -version && gradle --version && node -v && npm -v && git --version && python -m pip --version
+`;
+const problem = reason => ({ ...blocker('docker', reason, { component: 'Linux Docker Engine' }),
+  action: 'Проверьте Docker Desktop в режиме Linux и повторно включите «Автономный проект». Команды на компьютере не запускались.' });
+async function provision(signal) {
+  const docker = dockerExecutable(process.platform);
+  if (!docker) throw blocked(problem('Не найден Docker CLI'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lokalai-image-'));
+  const invoke = (args, input = '') => new Promise((resolve, reject) => {
+    const child = execFile(docker, ['--config', dir, '--host', dockerEndpoint(), ...args], {
+      cwd: dir, windowsHide: true, signal, timeout: 1800000, maxBuffer: 8 * 1024 ** 2,
+      env: Object.fromEntries(Object.entries(process.env).filter(([k]) => ['SYSTEMROOT','WINDIR'].includes(k.toUpperCase()))),
+    }, (err, stdout, stderr) => err ? reject(blocked(problem('Docker не подготовил изоляцию. ' + stderr.slice(-400)))) : resolve(stdout.trim()));
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+  });
+  try {
+    if (await invoke(['info','--format','{{.OSType}}']) !== 'linux') throw blocked(problem('Для изоляции нужен Linux Docker Engine'));
+    const image = await invoke(['build','--quiet','-'], recipe);
+    if (!/^sha256:[a-f0-9]{64}$/.test(image)) throw blocked(problem('Не получен ID среды разработки'));
+    const issue = await inspectImage(docker, image, signal);
+    if (issue) throw blocked(problem(issue.reason));
+    return image;
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+const wrapper = ['gradlew','gradlew.bat','gradle/wrapper/gradle-wrapper.jar','gradle/wrapper/gradle-wrapper.properties'];
+const excluded = /^(?:\.|node_modules$|build$|dist$|target$|out$|venv$|local\.properties$|gradle\.properties\.local$|.*(?:secret|credential|password|token|keystore)|.*\.(?:pem|key|pfx|p12|jks|db|sqlite|kdbx|env|der)$)/i;
+function sources(scope) {
+  const files = [];
+  let size = 0, count = 0;
+  function walk(dir, depth) {
+    if (depth > 32) throw new Error('Вложенность снимка превышает 32 уровня');
+    const entries = fs.opendirSync(scope.check(dir || '.', 'list'));
+    try {
+      for (let item; (item = entries.readSync());) {
+        if (++count > 10000) throw new Error('Снимок проекта превышает 10 000 элементов');
+        if (excluded.test(item.name) || /[\\:\x00-\x1f]/.test(item.name)) continue;
+        const file = dir ? dir + '/' + item.name : item.name;
+        if (item.isDirectory()) walk(file, depth + 1);
+        else if (item.isFile()) {
+          const content = readCheckedFile(scope.check, file, Math.min(16 * 1024 ** 2, 48 * 1024 ** 2 - size));
+          size += content.length;
+          if (/-----BEGIN [^\n]*PRIVATE KEY-----|(?:password|api[_-]?key|token|secret)\s*[:=]\s*["']?[^\s]{5}/i.test(content.toString('utf8'))) {
+            throw new Error('Файл с возможным секретом запрещён в снимке. Исключите его из проекта.');
+          }
+          files.push([file, content.toString('base64')]);
+        }
+      }
+    } finally { entries.closeSync(); }
+  }
+  walk('', 0);
+  return files;
+}
+function commands(cmd) {
+  if (typeof cmd !== 'string' || cmd.length > 2000 || /[\0\r\n]/.test(cmd)) return null;
+  const list = cmd.split(/\s*&&\s*/).map(s => s.trim().split(/\s+/));
+  if (list.length > 8) return null;
+  for (const args of list) {
+    if (!/^(?:java|javac|jar|gradle|(?:\.\/)?gradlew(?:\.bat)?|node|npm|npx|python3?|pip3?|pytest|git|make|gcc|g\+\+|cmake|cargo|go|\.\/[\w./-]+)$/.test(args[0])) return null;
+    if (/^(?:\.\/)?gradlew(?:\.bat)?$/.test(args[0])) args[0] = './gradlew';
+  }
+  return list;
+}
+function plan(cmd, cwd, scope) {
+  const list = commands(cmd);
+  const image = scope.devImage?.();
+  if (!list || !image || !['list','read','terminal'].every(p => scope.permissions().includes(p))) return null;
+  const location = scope.check(cwd || '.', 'terminal');
+  if (list.some(([bin]) => bin === 'git')) scope.check(location, 'git');
+  return { dev: true, cwd: location, key: createHash('sha256').update(JSON.stringify([scope.id,image,location,list])).digest('hex') };
+}
+async function ready(scope, signal) {
+  const image = scope.devImage?.();
+  if (!image) return problem('Нет согласованной среды проекта');
+  const issue = await inspectImage(dockerExecutable(process.platform), image, signal);
+  return issue && problem(issue.reason);
+}
+async function execute(scope, cmd, cwd, signal, outputs = []) {
+  const image = scope.devImage?.();
+  const checked = plan(cmd, cwd, scope);
+  if (!checked) throw blocked(problem('Недоступно изолированное выполнение команды'));
+  const issue = await ready(scope, signal);
+  if (issue) throw blocked(issue);
+  const payload = { files: sources(scope), commands: commands(cmd), cwd: path.relative(scope.root, checked.cwd).split(path.sep).join('/'), outputs };
+  const result = await runIsolatedTest(dockerExecutable(process.platform), image, null, {
+    development: payload, online: scope.devOnline(), signal, timeout: 3600000,
+  });
+  signal?.throwIfAborted();
+  if (result.phase === 'create') throw blocked(problem(result.stderr));
+  if (result.exit === 0 && outputs.length) {
+    if (scope.devImage() !== image) throw blocked(problem('Разрешение среды отозвано'));
+    const write = require('./fs').createFsTools({ sandboxRoot: scope.root, check: scope.check }).find(t => t.name === 'fs.write');
+    for (const file of outputs) {
+      const chunks = result.files.get(file);
+      if (!chunks || !/^[\p{L}\p{N}_. /-]+$/u.test(file) || (!wrapper.includes(file) && !/\.(?:jar|war|class|zip|wasm)$/i.test(file))) {
+        throw new Error('Не получен допустимый артефакт сборки ' + file);
+      }
+      const bytes = Buffer.concat(chunks);
+      if (/\.(jar|zip|war)$/i.test(file) && bytes.readUInt32LE(0) !== 0x04034b50) throw new Error('Некорректный архив сборки');
+      if (wrapper.includes(file) && fs.existsSync(scope.check(file, 'create'))) throw new Error('Wrapper уже существует');
+      write.run({ path: file, content: bytes });
+    }
+  }
+  delete result.files;
+  return result;
+}
+module.exports = { provision, wrapper, sources, commands, plan, ready, execute };
