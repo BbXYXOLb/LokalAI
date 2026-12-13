@@ -106,6 +106,16 @@ function createStore(file) {
   const readOrchestration = db.prepare('SELECT state FROM orchestration WHERE conv_id = ?');
   const writeOrchestration = db.prepare(`INSERT INTO orchestration (conv_id, state) VALUES (?, ?)
     ON CONFLICT(conv_id) DO UPDATE SET state = excluded.state`);
+  db.exec(`CREATE TABLE IF NOT EXISTS task_dataset_rows (
+    conv_id INTEGER NOT NULL, owner TEXT NOT NULL, dataset TEXT NOT NULL, row_key TEXT NOT NULL,
+    payload TEXT NOT NULL, PRIMARY KEY (conv_id, owner, dataset, row_key)
+  )`);
+  const selectDatasetRow = db.prepare('SELECT payload FROM task_dataset_rows WHERE conv_id=? AND owner=? AND dataset=? AND row_key=?');
+  const putDatasetRow = db.prepare(`INSERT INTO task_dataset_rows VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(conv_id, owner, dataset, row_key) DO UPDATE SET payload=excluded.payload`);
+  const countDataset = db.prepare('SELECT count(*) AS total FROM task_dataset_rows WHERE conv_id=? AND owner=? AND dataset=?');
+  const pageDataset = db.prepare(`SELECT row_key, payload FROM task_dataset_rows WHERE conv_id=? AND owner=? AND dataset=?
+    AND (row_key > ? OR ? IS NULL) AND instr(lower(payload), lower(?)) > 0 ORDER BY row_key LIMIT ?`);
   const api = {
     file: typeof file === 'string' && file !== ':memory:' ? path.resolve(file) : ':memory:',
     close() {
@@ -128,6 +138,38 @@ function createStore(file) {
     },
     saveOrchestration(run) {
       writeOrchestration.run(run.convId, JSON.stringify(run));
+    },
+
+    mergeDataset(convId, owner, dataset, rows) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (!api.getConversation(convId)) throw new Error('Диалог набора данных закрыт');
+        let added = 0;
+        let updated = 0;
+        for (const [key, values] of rows) {
+          const old = selectDatasetRow.get(convId, owner, dataset, key)?.payload;
+          const payload = JSON.stringify({ ...(old ? JSON.parse(old) : {}), ...values });
+          if (payload === old) continue;
+          putDatasetRow.run(convId, owner, dataset, key, payload);
+          if (old) updated++; else added++;
+        }
+        const { total } = countDataset.get(convId, owner, dataset);
+        db.exec('COMMIT');
+        return { dataset, total, added, updated };
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    listDatasets(convId, owner) {
+      return db.prepare(`SELECT dataset, count(*) AS total FROM task_dataset_rows
+        WHERE conv_id=? AND owner=? GROUP BY dataset ORDER BY dataset LIMIT 100`).all(convId, owner);
+    },
+    readDataset(convId, owner, dataset, after, query, limit) {
+      const rows = pageDataset.all(convId, owner, dataset, after, after, query, limit + 1);
+      const page = rows.slice(0, limit);
+      return { dataset, total: countDataset.get(convId, owner, dataset).total,
+        rows: page.map(({ payload }) => JSON.parse(payload)), next: rows.length > limit ? page.at(-1).row_key : null };
     },
 
     // --- conversations ------------------------------------------------
@@ -160,6 +202,7 @@ function createStore(file) {
     deleteConversation(id) {
       db.prepare('DELETE FROM messages WHERE conv_id = ?').run(id);
       db.prepare('DELETE FROM orchestration WHERE conv_id = ?').run(id);
+      db.prepare('DELETE FROM task_dataset_rows WHERE conv_id = ?').run(id);
       db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
     },
 

@@ -11,11 +11,11 @@ window.TaskProgress = (() => {
     preparing: 'Подготовка запроса', generation: 'Модель генерирует ответ', analysis: 'Анализ результата', tool: 'Выполняется инструмент',
     build: 'Ожидание сборки или тестов', external: 'Ожидание внешней модели', approval: 'Ожидание подтверждения',
     retry: 'Повторная попытка', emulator: 'Ожидание Android Emulator',
-    'model-error': 'Ошибка запроса к модели', verification: 'Проверяются критерии',
+    'model-error': 'Ошибка запроса к модели', continuation: 'Планирование после обследования', verification: 'Проверяются критерии',
   };
   const checks = {
     exists: 'Файл существует', changed: 'Файл изменён', contains: 'Проверка содержимого',
-    json: 'Проверка JSON', javascript: 'Проверка JavaScript', advice: 'Получена рекомендация', test: 'Тесты',
+    discovery: 'Рабочая директория обследована', json: 'Проверка JSON', javascript: 'Проверка JavaScript', advice: 'Получена рекомендация', test: 'Тесты',
   };
 
   function node(tag, label, className) {
@@ -93,7 +93,9 @@ window.TaskProgress = (() => {
           stage.title + ' · ' + action(stage.activity)));
       }
     } else if (progress.activity) base.append(node('p', action(progress.activity)));
-    if (progress.stages.length) base.append(node('p', 'Завершено ' + progress.completed + ' · Осталось ' + (progress.stages.length - progress.completed)));
+    const total = progress.total ?? progress.stages.length;
+    if (total) base.append(node('p', 'Завершено ' + progress.completed + ' · Осталось ' + (total - progress.completed)));
+    else if (progress.stages.length) base.append(node('p', 'Обследование · основные этапы ещё не определены'));
     if (progress.startedAt) {
       const elapsed = node('p', 'В работе ' + clock(progress.elapsedMs));
       if (['running', 'planning'].includes(progress.status)) {
