@@ -116,3 +116,18 @@ test('планировщик и этапы используют одни пра�
     assert.equal(fs.readFileSync(path.join(root,task.artifacts[0]),'utf8'),task.artifacts[0]);
   }
 });
+
+test('регистрация папки без права terminal не обещает запуск процесса в обычном проекте', async t => {
+  const { projectCatalog } = require('../main/project-orchestration');
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),'la-policy-'));
+  t.after(() => fs.rmSync(root,{recursive:true,force:true}));
+  const manager = createWorkspacePermissions(path.join(root,'policy.json'));
+  const workspaceId = manager.add(root);
+  manager.bind(1,workspaceId);
+  const run = { id:'preview', convId:1, workspaceId, config:settings({mode:'project'}) };
+  const names = async () => (await projectCatalog(run,manager,{},null,async ()=>'allow',true)).names;
+  assert.ok(!(await names()).includes('terminal.run'));
+  manager.set(workspaceId,{read:true,list:true,terminal:true});
+  assert.ok((await names()).includes('terminal.run'));
+  assert.ok(!(await names()).includes('web.search'));
+});

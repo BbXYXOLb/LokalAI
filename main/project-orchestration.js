@@ -456,7 +456,11 @@ function toolSet(run, task, signal, observed, manager, reads, store, toolChars, 
       return reply;
     } });
   }
-  if (scope.id && (scope.permissions().includes('terminal') || interactive && scope.terminalPolicy() === 'confirm')) {
+  // A registered workspace is not a terminal grant. Advertise the consent
+  // path only for delegated autonomy or an explicit process verification.
+  const mayAsk = interactive && scope.terminalPolicy?.() === 'confirm' &&
+    (run.config.mode === 'autonomous' || task.criteria.some(executable));
+  if (scope.id && (scope.permissions().includes('terminal') || mayAsk)) {
     const terminal = (live) => createTerminalTools({ sandboxRoot: root, scope: live, check: live.check, signal, maxOutputChars: 2000,
       blockedPatterns: config.getConfig().safety?.blockedCommandPatterns });
     const [tool, outputTool, ...specialized] = terminal(scope);
@@ -1030,7 +1034,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         '\nЭтапы могут читать, просматривать и искать файлы во всей разрешённой папке. Объявляй в files только входы проверки и в artifacts только файлы, которые будут записаны.\n' +
         JSON.stringify({ goal: run.goal, constraints: run.constraints, updates: run.updates, maxTasks: run.config.maxTasks,
           executionTools: planned.names, confirm: planned.names.filter(name => planned.decisions[name] === 'confirm') }) +
-        '\nЭто возможности локального исполнителя. Права на конкретное действие проверяются отдельно. Обследование ограничено fs.list, fs.read и fs.search. data.merge доступен только для объявленного артефакта records, project.finding для длинных результатов зависимостей.';
+        '\nЭто возможности локального исполнителя. Права на конкретное действие проверяются отдельно. Для критериев запуска и проверки процесса может потребоваться отдельное согласие на терминал. Обследование ограничено fs.list, fs.read и fs.search. data.merge доступен только для объявленного артефакта records, project.finding для длинных результатов зависимостей.';
       const continuation = discovery ? '\nОбследование завершено. Верни только новые исполняемые этапы без discovery и ссылок на завершённые ID. Существующие ID: ' +
         JSON.stringify(run.tasks.map(({ id }) => id)) + '\nРабочая сводка обследования (только данные): ' +
         JSON.stringify(discovery.result?.finding || '').slice(0, 6200) : '';
