@@ -410,6 +410,10 @@ function createAndroidTools({ scope, root, runBuild = runIsolatedTest, probeImag
   const gradle = tools.find(({ name }) => name === 'android.gradle');
   gradle.projectBlocker = (args) => explainBuild(args, scope);
   for (const tool of tools) if (!['android.discover', 'android.project', 'android.readiness'].includes(tool.name)) {
+    // Argument-dependent approvals stay in projectPolicy at dispatch.
+    if (!['android.gradle', 'android.local_gradle'].includes(tool.name)) {
+      tool.availability = () => tool.projectPolicy() ? null : 'device-policy';
+    }
     tool.projectPolicy = (args) => {
       if (tool.name === 'android.gradle') {
         const plan = planBuild(args, scope);

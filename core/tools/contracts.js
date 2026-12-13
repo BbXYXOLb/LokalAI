@@ -1,0 +1,88 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+
+// No coercion, mutation, network references or shared schema IDs between MCP servers.
+let ajv;
+const validators = new WeakMap();
+
+const schemaError = 'Недопустимая схема инструмента';
+function validateArgs(schema, args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return 'аргументы должны быть объектом';
+  if (schema == null || schema === true) return null;
+  try {
+    let check = validators.get(schema);
+    if (!check) {
+      ajv ??= new (require('ajv'))({ ownProperties: true, strict: false, addUsedSchema: false });
+      check = ajv.compile(schema);
+      if (check.$async) return schemaError;
+      validators.set(schema, check);
+    }
+    if (check(args)) return null;
+    const { keyword, instancePath, params, message } = check.errors[0];
+    const reason = {
+      required: 'нет обязательного аргумента ' + params.missingProperty,
+      additionalProperties: 'неизвестное поле ' + params.additionalProperty,
+      type: 'ожидается ' + params.type,
+      enum: 'допустимые значения ' + JSON.stringify(params.allowedValues),
+      oneOf: 'нужен ровно один из вариантов схемы',
+      minimum: 'минимум ' + params.limit,
+      maximum: 'максимум ' + params.limit,
+    }[keyword] || message;
+    return (instancePath || '/') + ' — ' + reason;
+  } catch {
+    return schemaError;
+  }
+}
+
+function argumentIssue(tool, args) {
+  const schema = tool.inputSchema;
+  const error = validateArgs(schema, args);
+  if (!error) return null;
+  const invalid = error === schemaError;
+  if (invalid) return { ok: false, code: 'INVALID_TOOL_SCHEMA', error, recoverable: false };
+  return { ok: false, error, code: 'INVALID_TOOL_ARGUMENTS',
+    recoverable: true, example: tool.example || Object.fromEntries((schema?.required || []).map(field => {
+      const spec = schema.properties?.[field] || {};
+      return [field, spec.enum?.[0] ?? ({ array: [], integer: spec.minimum ?? 1, number: 1, boolean: false, object: {} }[spec.type] ?? '<' + field + '>')];
+    })) };
+}
+
+// The wire contract is additive. Legacy registry callers keep the original receipt.
+function outcome(receipt) {
+  const result = receipt.result;
+  const failed = receipt.ok && (result?.timeout === true || typeof result?.exit === 'number' && result.exit !== 0);
+  const ok = receipt.ok && !failed;
+  const code = receipt.code || (ok ? 'OK' : failed ? result.timeout ? 'COMMAND_TIMEOUT' : 'COMMAND_FAILED' : 'TOOL_ERROR');
+  const phase = ok ? 'completed' :
+    code === 'INVALID_TOOL_ARGUMENTS' ? 'validation' : code === 'COMMAND_SYNTAX' ? 'syntax' :
+    /^(TOOL_UNAVAILABLE|INVALID_TOOL_SCHEMA|DOCKER_UNAVAILABLE)$/.test(code) ? 'availability' :
+    /^(ACCESS_|APPROVAL_|COMMAND_POLICY|PROJECT_SCOPE|TERMINAL_SCOPE|TOOL_DENIED)/.test(code) ? 'policy' :
+    /^(ABORTED|PROCESS_CANCELLED)$/.test(code) ? 'cancelled' : 'execution';
+  return { ...receipt, ok, code, phase, recoverable: !!receipt.recoverable,
+    ...(!ok && !receipt.error ? { error: result?.timeout ? 'Истекло время операции' : 'Код выхода ' + result?.exit } : {}) };
+}
+
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+function manifest(schemas) {
+  return { version: 1, appVersion: require('../../package.json').version, names: schemas.map(s => s.function.name), hash: digest(schemas) };
+}
+
+// Schema visibility is a ceiling. Paths, arguments and consent are checked again at dispatch.
+async function catalog(registry, mode, scope, unattended = false) {
+  const decisions = Object.create(null);
+  const schemas = [];
+  for (const schema of registry.openai()) {
+    const name = schema.function.name;
+    const tool = registry.get(name);
+    const policy = await mode(name, { tool, scope, unattended, autonomousProject: unattended, scopedSandbox: scope?.sandbox });
+    let reason = policy === 'deny' ? 'policy' : tool.availability?.();
+    if (name.startsWith('system.') && scope?.diagnosticsAllowed?.() === false) reason = 'diagnostics';
+    if (tool.parent && await mode(tool.parent) === 'deny') reason = 'parent-policy';
+    decisions[name] = reason || (policy === 'confirm' ? 'confirm' : 'conditional');
+    if (!reason) schemas.push(schema);
+  }
+  return { schemas, decisions, ...manifest(schemas) };
+}
+
+module.exports = { validateArgs, argumentIssue, outcome, catalog, manifest, digest };

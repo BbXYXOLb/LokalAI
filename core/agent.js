@@ -32,6 +32,7 @@
 // выбрасывается наружу из run(): полный stack trace пишется в локальный
 // журнал data/errors.log (core/error-log.js, без секретов), ход
 // завершается reason='agent-error' (в r.error — текст ошибки).
+const { outcome } = require('./tools/contracts');
 const loopguard = require('./loop-guard');
 const { sampling } = require('./generation');
 const { retrySampling, badToolBatch } = require('./generation-loop');
@@ -250,7 +251,7 @@ function createAgent(opts = {}) {
       // история растёт с каждым tool-результатом; при превышении бюджета
       // старые сообщения суммаризируются основной моделью.
       receiveUpdates();
-      const schemas = tools.openai();
+      const schemas = await tools.openai();
       if (strategies?.needsRecovery() && !pendingApproval) {
         if (!recoverStrategy('tool-strategy', schemas)) {
           return finish(lastContent, 'semantic-loop', Object.assign(new Error('Безрезультатная стратегия повторилась после восстановления'), { code: 'SEMANTIC_LOOP' }));
@@ -295,7 +296,9 @@ function createAgent(opts = {}) {
           res = await llm.chatComplete(request, {
             ...retrySampling(generation ? sampling(generation) : { temperature: opts.temperature ?? 0.2 }, loopAttempt),
             ...(withoutThinking ? { thinking: 'off' } : {}),
-            tools: schemas, signal, maxTokens: maxAgentTokens,
+            tools: schemas, signal,
+            ...(opts.onCatalog ? { onCatalog: opts.onCatalog } : {}),
+            maxTokens: maxAgentTokens,
           });
           accumulateUsage(usage, res.usage);
           if (res.aborted) break;
@@ -443,7 +446,6 @@ function createAgent(opts = {}) {
           const exhausted = strategies?.reject(name, args);
           call = exhausted ? { ok: false, code: 'EXHAUSTED_STRATEGY', error: 'Действие уже проверено: ' + exhausted.reason + '. Используйте другую стратегию.' } :
             await tools.call(name, args);
-          strategies?.report(name, args, call);
         } catch (e) {
           call = { ok: false, error: String((e && e.message) || e) };
         }
@@ -457,6 +459,8 @@ function createAgent(opts = {}) {
             action: 'Проверьте журнал перед повторным запуском.', autoRecover: false };
           call = { ...call, ok: false, code: blocker.code, error: blocker.reason, blocker };
         }
+        call = outcome(call);
+        strategies?.report(name, args, call);
         if (!call.ok && call.recoverable) {
           call = { ...call, repair: 'Исправь вызов по примеру, сохрани цель и свои пути. Не повторяй ошибочные аргументы.' };
         }
@@ -464,7 +468,7 @@ function createAgent(opts = {}) {
         if (content.length > maxToolResultChars) {
           const result = call.result;
           const preview = (value) => typeof value === 'string' ? truncateForModel(value, Math.floor(maxToolResultChars / 5)) : undefined;
-          content = JSON.stringify({ ok: call.ok, code: call.code, error: preview(call.error), truncated: true, example: call.example, recoverable: call.recoverable,
+          content = JSON.stringify({ ok: call.ok, phase: call.phase, code: call.code, error: preview(call.error), truncated: true, example: call.example, recoverable: call.recoverable,
             ...(result?.jobId ? { result: { jobId: result.jobId, exit: result.exit, category: result.category, logTruncated: result.logTruncated,
               reason: result.reason, stdout: preview(result.stdout), stderr: preview(result.stderr) } } :
               { preview: preview(content) }) });
@@ -485,8 +489,8 @@ function createAgent(opts = {}) {
           name,
           args,
           ok: call.ok,
-          code: call.code, recoverable: call.recoverable,
-          result: call.ok ? call.result : call.error,
+          code: call.code, phase: call.phase, recoverable: call.recoverable,
+          result: call.result ?? call.error,
           guard: v,
           ms: Date.now() - started,
           limit: maxAgentSteps,

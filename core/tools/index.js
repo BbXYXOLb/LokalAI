@@ -26,7 +26,7 @@ function buildTools(cfg, opts = {}) {
   const projectsDir = opts.scope?.root || config.resolvePath(paths.projectsDir || 'data/projects');
   const profileDir = config.resolvePath(paths.browserProfile || 'data/browser');
 
-  const registry = registryMod.createRegistry();
+  const registry = registryMod.createRegistry({ closed: true });
 
   const browser = opts.scope ? { tools: [] } : browserTools.createBrowserTools({
     profileDir, protect, sandboxRoot, allowedReadPaths: (safety.allowedReadPaths || []).map(config.resolvePath),

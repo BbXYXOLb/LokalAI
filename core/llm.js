@@ -94,6 +94,15 @@ function completionRequest(messages, opts, stream) {
   if (opts.maxTokens != null) body.max_tokens = opts.maxTokens;
   if (opts.stop) body.stop = opts.stop;
   if (opts.tools) body.tools = target || useOllama ? opts.tools.map(encodeTool) : opts.tools;
+  if (opts.onCatalog) {
+    const { manifest, digest } = require('./tools/contracts');
+    const sent = body.tools || [];
+    const offered = opts.structuredCatalog || sent.map(t => ({ ...t,
+      function: { ...t.function, name: original.get(t.function.name) || t.function.name } }));
+    opts.onCatalog({ ...manifest(offered), adapter: target ? 'provider' : !useOllama ? 'llama' :
+      opts.structuredOllama ? 'ollama-json' : sent.length ? 'ollama-native' : 'ollama-text',
+      modelHash: digest(body.model || ''), wireHash: digest(opts.structuredCatalog || sent) });
+  }
   if (useOllama && !body.model) throw new Error('Выберите загруженную модель Ollama в настройках');
   if (target && new URL(target.url).hostname === 'api.deepseek.com') body.thinking = { type: 'disabled' };
   return {
@@ -507,16 +516,21 @@ async function withOllama(send, messages, options) {
   for (;;) {
     const native = !!requested && caps?.tools === true;
     const structured = !!requested && !native && config.structuredTools === true;
+    if (requested && options.requireTools && !native && !structured) {
+      throw Object.assign(new Error('Для этапа нужны инструменты. Выберите совместимую модель или включите структурированный JSON.'), { code: 'TOOLS_UNSUPPORTED' });
+    }
     const wire = !native && !structured ? textHistory(messages, caps?.vision !== true) :
       caps?.vision === true ? messages : messages.map((message) => Array.isArray(message.content) ?
         { ...message, content: message.content.filter((part) => part?.type === 'text').map((part) => part.text).join('\n') } : message);
     const prepared = structured ? structuredTools.prepare(wire, requested) : null;
+    if (prepared) await checkInput(prepared.messages, { ...options, tools: undefined });
     const thinking = caps?.thinking === true && ['on', 'off'].includes(options.thinking)
       ? (options.thinking === 'off' ? 'none' : 'medium') : null;
     try {
       const result = await send(prepared?.messages || wire, { ...options, model,
         tools: native ? requested : undefined, ollamaThinking: thinking,
-        structuredOllama: structured, ...(structured ? { onDelta: undefined } : {}) });
+        structuredOllama: structured,
+        structuredCatalog: prepared?.available.map(fn => ({ type: 'function', function: fn })), ...(structured ? { onDelta: undefined } : {}) });
       if (!structured) return result;
       if (result.aborted || ['length', 'repetition', 'reasoning-limit'].includes(result.finishReason)) return { ...result, content: '', toolCalls: null };
       const parsed = structuredTools.parse(result.content, prepared.available);
