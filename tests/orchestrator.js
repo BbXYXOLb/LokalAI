@@ -240,7 +240,7 @@ test('LectureNotes на макете: локальный резервный пл
     assert.equal(all.status, 'done');
     assert.deepEqual(executed, [...ids.slice(0, -1), 'tests', ...ids.slice(-1)]);
     assert.equal(all.tasks.find(({ id }) => id === 'ocr').attempts, 2);
-    assert.equal(all.tasks.find(({ id }) => id === 'ffmpeg').attempts, 2);
+    assert.equal(all.tasks.find(({ id }) => id === 'ffmpeg').attempts, 1);
     assert.ok(reports.some(({ phase }) => phase === 'stage-verification'));
     assert.equal(terminalRuns, 3); // Includes the final test after all artifacts exist.
     assert.ok(all.tasks.find(({ id }) => id === 'tests').result.checks.some(({ type }) => type === 'test'));
@@ -282,16 +282,19 @@ test('Progress Guard прекращает уникальное длинное р
     } },
   });
   try {
-    await service.start({ convId, goal: 'Проект', config: settings({ project: 'guard', noProgress: 1, attempts: 2 }), providers: [] });
+    await service.start({ convId, goal: 'Проект', config: settings({ project: 'guard', noProgress: 1, progressRetries: 0, attempts: 2 }), providers: [] });
     const result = await service.resume(convId);
     assert.equal(result.status, 'blocked');
-    assert.equal(result.tasks[0].attempts, 2);
+    assert.equal(result.tasks[0].attempts, 1);
+    assert.equal(calls, 1);
+    assert.equal(result.tasks[0].diagnostic.code, 'PROJECT_NO_PROGRESS');
+    await service.resume(convId);
+    assert.equal(calls, 1);
+    service.modify(convId, 'broken', 'retry');
+    await service.resume(convId);
     assert.equal(calls, 2);
     assert.deepEqual(thinkModes, ['auto', 'off']);
     assert.deepEqual(reasoningBudgets, [384, 0]);
-    assert.match(result.tasks[0].error, /Лимит/);
-    await service.resume(convId);
-    assert.equal(calls, 2);
   } finally {
     store.close();
     cfg.paths.projectsDir = previous;
@@ -358,7 +361,7 @@ test('повторное чтение с тем же SHA-256 не возвращ
     } },
   });
   await service.start({ convId, root, workspaceId, goal: 'Прочитай и обнови файл',
-    config: settings({ attempts: 1, noProgress: 2 }), providers: [] });
+    config: settings({ attempts: 1, noProgress: 2, progressRetries: 0 }), providers: [] });
   const run = await service.resume(convId);
   assert.equal(run.status, 'blocked');
   assert.equal(calls, 3);
@@ -390,9 +393,9 @@ test('увеличение бюджета продолжает сохранён�
         }
         const { task } = JSON.parse(messages.find(({ role }) => role === 'user').content);
         calls.push(task.id);
-        if (messages.at(-1).role === 'tool') return { content: 'Готово', usage: { total_tokens: task.id === 'first' ? 4999 : 500 } };
+        if (messages.at(-1).role === 'tool') return { content: 'Готово', usage: { total_tokens: task.id === 'first' ? 5499 : 500 } };
         return { toolCalls: [{ id: task.id, name: 'fs.write', arguments: { path: task.artifacts[0], content: task.id } }],
-          usage: { total_tokens: task.id === 'first' ? 6000 : 500 } };
+          usage: { total_tokens: task.id === 'first' ? 5500 : 500 } };
       },
       async external() {
         return { content: JSON.stringify({ finding: 'review', nextStep: 'continue' }), usage: { total_tokens: 50000 } };
@@ -541,13 +544,10 @@ test('зависимый этап получает контракт, а итог
   assert.match(missing.integration.error, /app\.js/);
   assert.ok(missing.tasks.every(({ status }) => status === 'done'));
   fs.writeFileSync(path.join(root, 'app.js'), '// added by the user\n');
-  const untested = await service.resume(convId);
-  assert.equal(untested.integration.code, 'INTEGRATION_TEST_REQUIRED');
-  service.setIntegrationCommand(convId, 'npm test');
   const done = await service.resume(convId);
   assert.equal(done.status, 'done');
-  assert.equal(done.integration.commandChecked, true);
-  assert.equal(checks, 1);
+  assert.equal(done.integration.commandChecked, false);
+  assert.equal(checks, 0);
   assert.equal(requests, 4);
 });
 
@@ -624,7 +624,7 @@ test('техническое задание на 100000 символов сох�
   assert.equal(fs.readFileSync(path.join(root, 'long.txt'), 'utf8'), 'Готово');
 });
 
-test('DeepSeek repairs a rejected Android plan and local discovery waits for explicit write scope', async (t) => {
+test('DeepSeek repairs a rejected Android plan and local discovery continues with validated write scope', async (t) => {
   const root = fs.mkdtempSync(path.join(tempRoot, 'lokalai-android-repair-'));
   const permissions = require('../core/workspace-permissions').createWorkspacePermissions(path.join(root, '.permissions.json'));
   const workspaceId = permissions.add(root);
@@ -654,6 +654,11 @@ test('DeepSeek repairs a rejected Android plan and local discovery waits for exp
         return { content: JSON.stringify({ tasks: [discovery] }) };
       },
       async local(messages, opts) {
+        if (!opts.tools) {
+          assert.match(messages[0].content, /Обследование завершено/);
+          assert.match(messages[0].content, /Предлагаю исправить/);
+          return { content: JSON.stringify({ tasks: [{ ...repair, dependencies: [] }] }) };
+        }
         const input = JSON.parse(messages.find(({ role }) => role === 'user').content);
         const names = opts.tools.map(({ function: tool }) => tool.name);
         if (input.task.id === 'inspect') {
@@ -678,12 +683,11 @@ test('DeepSeek repairs a rejected Android plan and local discovery waits for exp
   assert.equal(attempts, 2);
   assert.equal(start.planningAttempts[0].value, JSON.stringify(file));
   assert.equal(start.planningAttempts[0].field, 'tasks[0].artifacts[0]');
-  const reviewed = await service.resume(convId);
-  assert.equal(reviewed.integration.code, 'PLAN_REVIEW_REQUIRED');
-  assert.match(reviewed.tasks[0].result.finding, /AndroidManifest/);
   assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), '<manifest/>');
-  service.edit(convId, { tasks: [discovery, repair] });
   const finished = await service.resume(convId);
+  assert.equal(finished.status, 'done');
+  assert.match(finished.tasks[0].result.finding, /AndroidManifest/);
+  assert.deepEqual(finished.tasks[1].dependencies, ['inspect']);
   assert.equal(finished.tasks[1].status, 'done');
   assert.match(fs.readFileSync(path.join(root, file), 'utf8'), /example.demo/);
 });
@@ -728,4 +732,244 @@ test('baseline distinguishes absent input from a new artifact and reports a rela
   assert.ok(!JSON.stringify(diagnostic).includes(root));
   assert.equal(report(Object.assign(new Error('secret contents'), { code: 'ENOENT', operation: 'baseline.read',
     projectFile: 'config/api_key.txt' }), 'stage-start').path, 'config/[скрыто]');
+});
+
+test('preflight waits for producers and recovers a persisted speculative denial', async (t) => {
+  const root = fs.mkdtempSync(path.join(tempRoot, 'lokalai-dependent-preflight-'));
+  const database = path.join(root, 'state.sqlite');
+  let store = createStore(database);
+  t.after(() => { store.close(); fs.rmSync(root, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  const created = path.join(root, 'producer.txt');
+  const checks = [];
+  const open = () => createOrchestrator({
+    store, plan: () => ({ tasks: [step('producer'), step('consumer', ['producer'])] }),
+    async prepare(_run, task) {
+      if (!task) return null;
+      checks.push(task.id);
+      if (task.id === 'consumer' && !fs.existsSync(created)) throw new Error('Вход ещё не создан');
+      return null;
+    },
+    baseline: () => ({}), verify: () => ({ checks: [] }), revalidate() {},
+    execute(_run, task) {
+      if (task.id === 'producer') fs.writeFileSync(created, 'Готово');
+      else assert.equal(fs.readFileSync(created, 'utf8'), 'Готово');
+      return {};
+    },
+  });
+  const run = await open().start({ convId, root, goal: 'Обнови проект', config: settings({ mode: 'autonomous' }), providers: [] });
+  Object.assign(run.tasks[1], { status: 'blocked', preflightBlocked: true, error: 'Старая ошибка', blocker: { code: 'APPROVAL_REQUIRED' } });
+  store.saveOrchestration(run);
+  store.close();
+  store = createStore(database);
+  const resumed = await open().resume(convId);
+  assert.equal(resumed.status, 'done');
+  assert.equal(resumed.tasks[1].error, null);
+  assert.equal(resumed.tasks[1].attempts, 1);
+  assert.equal(checks.filter((id) => id === 'consumer').length, 1);
+  assert.deepEqual(resumed.tasks.map(({ status }) => status), ['done', 'done']);
+});
+
+test('повтор после отказа в проверке сохраняет выполненную работу и исходную ошибку LLM', async () => {
+  const store = createStore(':memory:');
+  const convId = store.createConversation();
+  let executions = 0;
+  let verifications = 0;
+  const flow = createOrchestrator({
+    store, failure: report, plan: () => ({ tasks: [step('first')] }),
+    baseline: () => ({}), revalidate() {},
+    execute() {
+      if (++executions === 1) {
+        throw Object.assign(new Error('Upstream error'), {
+          code: 'LLM_HTTP_ERROR', httpStatus: 503, stopReason: 'llm-error', checkpoint: { tokens: 120 },
+        });
+      }
+      return { progress: true, tokens: 20 };
+    },
+    verify() {
+      if (++verifications === 1) throw Object.assign(new Error('Denied'), { code: 'APPROVAL_REQUIRED' });
+      return { checks: [] };
+    },
+  });
+  await flow.start({ convId, goal: 'Восстанови проект', config: settings({ mode: 'project', attempts: 3 }), providers: [] });
+  let run = await flow.resume(convId);
+  assert.equal(run.tasks[0].diagnostic.httpStatus, 503);
+  assert.equal(run.tasks[0].status, 'blocked');
+  assert.equal(executions, 1);
+  flow.modify(convId, 'first', 'retry');
+  run = await flow.resume(convId);
+  assert.equal(run.tasks[0].diagnostic.code, 'APPROVAL_REQUIRED');
+  flow.modify(convId, 'first', 'retry');
+  run = await flow.resume(convId);
+  assert.equal(run.tasks[0].status, 'done');
+  assert.equal(run.tasks[0].diagnostic, undefined);
+  assert.equal(run.tasks[0].tokens, 140);
+  assert.equal(executions, 2);
+  assert.equal(verifications, 2);
+});
+
+test('пустой доверенный проект проходит обследование и создаёт артефакт без Gradle и терминала', async (t) => {
+  const parent = fs.mkdtempSync(path.join(tempRoot, 'lokalai-empty-project-'));
+  const root = path.join(parent, 'project');
+  fs.mkdirSync(root);
+  const permissions = require('../core/workspace-permissions').createWorkspacePermissions(path.join(parent, 'permissions.json'));
+  const workspaceId = permissions.add(root);
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(parent, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, workspaceId);
+  permissions.set(workspaceId, { read: true, list: true, create: true });
+  const discovery = step('inspect', [], { discovery: true, files: [], artifacts: [], criteria: [{ type: 'discovery' }] });
+  const artifact = step('report', [], { files: ['companies.json'], artifacts: ['companies.json'], criteria: [{ type: 'json', path: 'companies.json' }] });
+  let calls = 0;
+  let unknownProgress;
+  const service = createProjectOrchestration({
+    store, workspacePermissions: permissions, tools: (_, registry) => registry,
+    context: () => 131072, providers: () => ({ maxProviderRequests: 0, providers: [] }),
+    model: { async local(messages, opts) {
+      if (!opts.tools) {
+        if (++calls === 1) return { content: JSON.stringify({ tasks: [discovery] }) };
+        const saved = store.getOrchestration(convId);
+        unknownProgress = require('../core/task-progress').progressSnapshot(saved).percent;
+        if (calls === 2) return { content: JSON.stringify({ tasks: [{ ...artifact, artifacts: ['../escape.json'] }] }) };
+        assert.match(messages[0].content, /tasks\[0\]\.artifacts\[0\]/);
+        return { content: JSON.stringify({ tasks: [artifact] }) };
+      }
+      assert.ok(!opts.tools.some(({ function: tool }) => tool.name === 'web.search'));
+      const input = JSON.parse(messages.find(({ role }) => role === 'user').content);
+      if (messages.at(-1).role === 'tool') return { content: input.task.id === 'inspect' ? 'Папка пуста. Создать companies.json.' : 'Таблица сохранена.' };
+      return { toolCalls: [input.task.id === 'inspect'
+        ? { id: 'list', name: 'fs.list', arguments: { path: '.' } }
+        : { id: 'write', name: 'fs.write', arguments: { path: 'companies.json', content: '[{"name":"Fixture"}]' } }] };
+    } },
+  });
+  await service.start({ convId, workspaceId, root, goal: 'Создай реестр компаний', config: settings({ mode: 'autonomous' }), providers: [] });
+  const result = await service.resume(convId);
+  assert.equal(unknownProgress, null);
+  assert.equal(result.status, 'done');
+  assert.equal(calls, 3);
+  assert.equal(result.integration.commandChecked, false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'companies.json'), 'utf8')), [{ name: 'Fixture' }]);
+  assert.equal(fs.existsSync(path.join(parent, 'escape.json')), false);
+});
+
+test('этап меняет стратегию после промежуточного текста и выполняет 120 инструментальных действий', async (t) => {
+  const parent = fs.mkdtempSync(path.join(tempRoot, 'lokalai-long-stage-'));
+  const root = path.join(parent, 'project');
+  fs.mkdirSync(root);
+  for (let i = 0; i < 120; i++) fs.writeFileSync(path.join(root, 'input-' + i + '.txt'), 'result ' + i);
+  const permissions = require('../core/workspace-permissions').createWorkspacePermissions(path.join(parent, 'permissions.json'));
+  const workspaceId = permissions.add(root);
+  const store = createStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(parent, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, workspaceId);
+  permissions.set(workspaceId, { read: true, list: true, create: true });
+  const task = step('report');
+  let reads = 0;
+  let next = 0;
+  let changedStrategy = false;
+  const service = createProjectOrchestration({
+    store, workspacePermissions: permissions, tools: (_, registry) => registry,
+    context: () => 131072, providers: () => ({}),
+    model: { async local(messages, opts) {
+      if (!opts.tools) return { content: JSON.stringify({ tasks: [task] }) };
+      if (next++ === 0) return { content: 'Сначала изучу входные файлы.' };
+      if (next === 2) {
+        changedStrategy = messages.at(-1).content.includes('Не повторяй');
+        assert.equal(opts.thinking, 'off');
+      }
+      if (reads < 120) {
+        const i = reads++;
+        return { toolCalls: [{ id: 'read-' + i, name: 'fs.read', arguments: { path: 'input-' + i + '.txt' } }] };
+      }
+      if (next === 122) return { toolCalls: [{ id: 'save', name: 'fs.write', arguments: { path: 'report.txt', content: '120 записей' } }] };
+      return { content: '## Отчёт\n\n- Прочитано 120 файлов.' };
+    } },
+  });
+  await service.start({ convId, workspaceId, root, goal: 'Проверь файлы и подготовь отчёт', config: settings({
+    mode: 'autonomous', steps: 140, tokenBudget: 3000000, noProgress: 1, progressRetries: 1,
+  }), providers: [] });
+  const run = await service.resume(convId);
+  assert.equal(run.status, 'done', JSON.stringify([run.tasks[0].diagnostic, run.tasks[0].progressDiagnostics?.at(-1), reads]));
+  assert.equal(changedStrategy, true);
+  assert.equal(reads, 120);
+  assert.equal(run.tasks[0].progressQueries, 123);
+  assert.equal(run.tasks[0].progressDiagnostics.at(-1).response, 'verified-text');
+  assert.match(run.tasks[0].result.finding, /^## Отчёт/);
+  assert.equal(fs.readFileSync(path.join(root, 'report.txt'), 'utf8'), '120 записей');
+});
+
+test('сохранённые лимиты применяются только к незавершённым этапам приостановленного плана', async (t) => {
+  const store = createStore(':memory:');
+  t.after(() => store.close());
+  const convId = store.createConversation();
+  const flow = createOrchestrator({
+    store, plan: () => ({ tasks: [step('first'), step('next', ['first'])] }),
+    baseline: () => ({}), execute() {}, verify() {}, revalidate() {},
+  });
+  const plan = await flow.start({ convId, goal: 'Проверка лимитов', config: settings(), providers: [] });
+  plan.tasks[0].status = 'done';
+  store.saveOrchestration(plan);
+  flow.setProgressLimits(convId, { steps: 140, noProgress: 6, progressRetries: 2 });
+  const updated = flow.get(convId);
+  assert.deepEqual(updated.tasks.map(({ steps }) => steps), [12, 140]);
+  assert.equal(updated.config.noProgress, 6);
+  assert.equal(updated.config.progressRetries, 2);
+});
+
+test('партии сохраняются перед сбоем второго источника, 198 из примерно 200 проходят объективную проверку', async (t) => {
+  const parent = fs.mkdtempSync(path.join(tempRoot, 'lokalai-durable-results-'));
+  const root = path.join(parent, 'project');
+  fs.mkdirSync(root);
+  const permissions = require('../core/workspace-permissions').createWorkspacePermissions(path.join(parent, 'permissions.json'));
+  const workspaceId = permissions.add(root);
+  const db = path.join(parent, 'state.sqlite');
+  let store = createStore(db);
+  t.after(() => { store.close(); fs.rmSync(parent, { force: true, recursive: true }); });
+  const convId = store.createConversation();
+  permissions.bind(convId, workspaceId);
+  permissions.set(workspaceId, { read: true, list: true, create: true, edit: true });
+  const file = 'companies.json';
+  const criterion = { type: 'records', path: file, key: 'id', target: 200, quantity: 'approximate', tolerance: 2, required: ['name'] };
+  const task = step('research', [], { files: [file], artifacts: [file], criteria: [criterion] });
+  const batch = (start, count) => Array.from({ length: count }, (_, n) => ({ id: start + n, name: 'Организация ' + (start + n) }));
+  let request = 0;
+  let finalization = false;
+  const reopen = () => createProjectOrchestration({
+    store, workspacePermissions: permissions, tools: (_, registry) => registry,
+    context: () => 131072, providers: () => ({}),
+    model: { async local(messages, options) {
+      if (!options.tools) return { content: JSON.stringify({ tasks: [task] }) };
+      request++;
+      if (request === 2) throw Object.assign(new Error('Источник недоступен'), { code: 'LLM_HTTP_ERROR' });
+      if (request === 3) {
+        const input = JSON.parse(messages.find(({ role }) => role === 'user').content);
+        assert.equal(input.records[0].complete, 120);
+      }
+      if (request === 4) {
+        finalization = messages.at(-1).content.includes('Количественные критерии по сохранённым данным выполнены');
+        return { content: 'Проверены 198 записей.' };
+      }
+      return { toolCalls: [{ id: 'merge-' + request, name: 'data.merge', arguments: {
+        path: file, records: request === 1 ? batch(0, 120) : [...batch(119, 1), ...batch(120, 78)],
+      } }] };
+    } },
+  });
+  const initial = reopen();
+  await initial.start({ convId, workspaceId, root, goal: 'Собери около 200 организаций', config: settings({ mode: 'autonomous' }), providers: [] });
+  assert.equal((await initial.resume(convId)).status, 'blocked');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, file))).length, 120);
+  store.close();
+  store = createStore(db);
+  const restored = reopen();
+  restored.modify(convId, 'research', 'retry');
+  const result = await restored.resume(convId);
+  assert.equal(result.status, 'done', JSON.stringify(result.tasks[0].diagnostic));
+  assert.equal(finalization, true);
+  assert.equal(result.tasks[0].recordMetrics[file].total, 198);
+  const records = JSON.parse(fs.readFileSync(path.join(root, file)));
+  assert.equal(records.length, 198);
+  const { evaluateRecords } = require('../core/project-records');
+  assert.equal(evaluateRecords(records, { ...criterion, quantity: 'exact' }).ok, false);
 });

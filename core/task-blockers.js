@@ -8,6 +8,7 @@ const instructions = {
   missingImage: ['DOCKER_IMAGE_MISSING', 'Проверьте, что согласованный ID присутствует в локальном Docker Engine.', 'project-permissions'],
   incompatible: ['DOCKER_IMAGE_INCOMPATIBLE', 'Подготовьте Linux-образ с инструментами сборки, SDK и кэшем нужных зависимостей.', 'project-permissions'],
   size: ['ANDROID_PROJECT_INPUT', 'Выберите точный список допустимых файлов проекта и повторно согласуйте команду.', 'project-permissions'],
+  gradleDependencies: ['GRADLE_DEPENDENCIES', 'Проверьте доступ к репозиториям Gradle и согласуйте режим auto или online. Исходники менять не требуется.', 'project-plan'],
   androidLocalToolchain: ['ANDROID_LOCAL_TOOLCHAIN', 'Укажите установленный JDK и Android SDK в окружении LokalAI.', 'project-permissions'],
   androidLocalWrapper: ['ANDROID_LOCAL_WRAPPER', 'Проверьте Gradle Wrapper в корне проекта и права чтения на его файлы.', 'project-permissions'],
   test: ['INTEGRATION_TEST_REQUIRED', 'Настройте команду итоговой проверки. Для Android можно явно выбрать локальный Gradle Wrapper с ручным подтверждением.', 'project-plan'],

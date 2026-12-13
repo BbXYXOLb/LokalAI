@@ -94,6 +94,15 @@ jobs:
           $env:LOKALAI_UPDATE_FROM = Join-Path $env:RUNNER_TEMP 'lokalai-v030'
           Expand-Archive -LiteralPath $archive -DestinationPath $env:LOKALAI_UPDATE_FROM
           node tests/app-update-electron.cjs
+      - name: Verify published Nightly 106 to 109 in Electron
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $env:LOKALAI_NIGHTLY_PACKAGES = $env:RUNNER_TEMP
+          foreach ($version in '0.4.0-nightly.106', '0.4.0-nightly.109') {
+            Invoke-WebRequest "https://github.com/BbXYXOLb/LokalAI/releases/download/v$version/LokalAI-Update-win-x64.json.gz" -OutFile (Join-Path $env:RUNNER_TEMP "$version.gz") -MaximumRetryCount 2
+          }
+          node tests/app-update-electron.cjs
       - name: Install with bundled Node and a clean PATH
         shell: powershell
         run: |

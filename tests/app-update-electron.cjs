@@ -14,7 +14,15 @@ const { createWorkspacePermissions } = require('../core/workspace-permissions');
 
 async function main() {
   const previous = process.env.LOKALAI_UPDATE_FROM;
-  if (!previous) throw new Error('Set LOKALAI_UPDATE_FROM to a checkout of the previous release');
+  const published = process.env.LOKALAI_NIGHTLY_PACKAGES;
+  const from = published ? '0.4.0-nightly.106' : '0.3.0';
+  const to = published ? '0.4.0-nightly.109' : require('../package.json').version;
+  async function publishedPackage(version, sha) {
+    const bytes = await fs.readFile(path.join(published, version + '.gz'));
+    assert.equal(require('node:crypto').createHash('sha256').update(bytes).digest('hex'), sha);
+    return bytes;
+  }
+  if (!previous && !published) throw new Error('Set LOKALAI_UPDATE_FROM to a checkout of the previous release');
   const current = path.resolve(__dirname, '..');
   const fixture = await fs.mkdtemp(path.join(realpathSync.native(os.tmpdir()), 'lokalai-update-electron-'));
   const localAppData = path.join(fixture, 'LocalAppData');
@@ -55,7 +63,10 @@ async function main() {
     await once(server, 'listening');
     await fs.mkdir(path.dirname(root), { recursive: true });
     await fs.mkdir(project);
-    await fs.cp(previous, root, { recursive: true });
+    if (published) {
+      unpack(await publishedPackage(from, '5cc3e075797054469d98fac33fa007a81a56e128dad8bc4fd981af8755618a6d'), root);
+      await fs.cp(path.join(current, 'config'), path.join(root, 'config'), { recursive: true });
+    } else await fs.cp(previous, root, { recursive: true });
     await fs.symlink(path.join(current, 'node_modules'), path.join(root, 'node_modules'), 'junction');
     const configFile = path.join(root, 'config', 'config.json');
     const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
@@ -63,7 +74,7 @@ async function main() {
     config.orchestration = { mode: 'autonomous', project: 'old-project' };
     await fs.writeFile(configFile, JSON.stringify(config));
     window = await launch();
-    assert.equal((await window.evaluate(() => window.api.invoke('app:ready'))).version, '0.3.0');
+    assert.equal((await window.evaluate(() => window.api.invoke('app:ready'))).version, from);
     const convId = await window.evaluate(async () => {
       const entry = await window.api.invoke('conversations:new');
       await window.api.invoke('conversations:title', { id: entry.current, title: 'Сохраняемый диалог' });
@@ -78,8 +89,13 @@ async function main() {
     const bundle = path.join(fixture, 'update.gz');
     const loc = layout(root);
     const stage = path.join(loc.home, 'stage-1');
-    pack(current, bundle);
-    unpack(await fs.readFile(bundle), stage);
+    if (published) {
+      unpack(await publishedPackage(to, '15aa768ed18080e9f56009abb3653ce7eee182575537def12884536e59e37a01'), stage);
+      assert.ok(require('../main/app-updates').lockMatches(root, stage));
+    } else {
+      pack(current, bundle);
+      unpack(await fs.readFile(bundle), stage);
+    }
     await apply(root, stage, sqlite, async () => {
       window = await launch();
       const state = await window.evaluate(async () => ({
@@ -87,7 +103,7 @@ async function main() {
         conversations: await window.api.invoke('conversations:list'),
         memory: await window.api.invoke('memory:list'),
       }));
-      assert.equal(state.app.version, require('../package.json').version);
+      assert.equal(state.app.version, to);
       assert.equal(state.app.modelId, 'retained-local-model');
       assert.ok(state.conversations.items.some(({ title }) => title === 'Сохраняемый диалог'));
       assert.ok(state.memory.some(({ text }) => text === 'Сохраняемая запись памяти'));
@@ -111,7 +127,7 @@ async function main() {
       assert.ok(history.history.some(({ role, content }) => role === 'user' && content === 'Привет'));
       return true;
     });
-    assert.equal(JSON.parse(await fs.readFile(path.join(loc.previous, 'package.json'), 'utf8')).version, '0.3.0');
+    assert.equal(JSON.parse(await fs.readFile(path.join(loc.previous, 'package.json'), 'utf8')).version, from);
     console.log('APP UPDATE ELECTRON PASS');
   } finally {
     if (electron) await close(window);
