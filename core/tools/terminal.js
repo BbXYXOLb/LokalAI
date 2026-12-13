@@ -2,7 +2,7 @@
 // Терминал: одноразовые команды через child_process (ARCHITECTURE.md §8).
 // Интерактивные сессии (node-pty) — позже; здесь только run(cmd) → {stdout,stderr,exit}.
 const path = require('path');
-const { exec, execFile } = require('child_process');
+const { processJobs } = require('../process-jobs');
 const { safeCommand, runLiteralSearch } = require('./safe-terminal');
 const { runVersion, which } = require('./system');
 const { snapshot } = require('./isolated-project');
@@ -20,7 +20,7 @@ function isBlocked(cmd, patterns) {
 
 function createTerminalTools(opts = {}) {
   const sandboxRoot = opts.sandboxRoot || 'data/projects';
-  const timeoutMs = opts.timeoutMs || 60000;
+  const timeoutMs = opts.timeoutMs || 3600000;
   const maxOutputChars = opts.maxOutputChars || 20000;
   const blockedPatterns = opts.blockedPatterns || [];
   const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/bash';
@@ -31,15 +31,35 @@ function createTerminalTools(opts = {}) {
     return str.slice(0, maxOutputChars) + '\n…(обрезано, всего ' + str.length + ' символов)';
   }
 
-  const checked = (args) => isBlocked(args?.cmd, blockedPatterns) ? null : safeCommand(args?.cmd, args?.cwd, opts.scope);
+  const dev = require('./dev-requests');
+  const inspectDev = (args, name) => dev.request(name, args, opts.scope, text => isBlocked(text, blockedPatterns));
+  const checked = (args, name = 'terminal.run') => {
+    if (isBlocked(args?.cmd, blockedPatterns)) return null;
+    if (opts.scope?.terminalPolicy?.() !== 'autonomous') return name === 'terminal.run' ? safeCommand(args?.cmd, args?.cwd, opts.scope) : null;
+    // Preserve only explicitly separate project operations. Container diagnostics
+    // must never probe the host, including when the image is unavailable.
+    if (name === 'terminal.run' && typeof args?.cmd === 'string' && Object.keys(args).every(k => ['cmd','cwd'].includes(k)) && /^\s*(?:git(?:\.exe)?|findstr(?:\.exe)?|lokalai-(?:test|project))\s/i.test(args?.cmd)) {
+      const safe = safeCommand(args.cmd, args.cwd, opts.scope);
+      if (safe?.git || safe?.findstr || safe?.isolatedTest) return safe;
+    }
+    const request = inspectDev(args, name);
+    return request.ok ? { ...request.plan, command: request.command } : null;
+  };
 
-  const runCmd = (args, context) =>
+  const runCmd = (args, context, name = 'terminal.run') =>
     new Promise((resolve) => {
       const signal = opts.signal || context?.signal;
       signal?.throwIfAborted();
       const cmd = String((args && args.cmd) || '').trim();
-      const safe = context?.safeOnly ? checked(args) : null;
+      const safe = context?.safeOnly ? checked(args, name) : null;
       if (context?.safeOnly && (!safe || safe.key !== context.safeOnly)) throw new Error('Команда или её область изменилась после подтверждения');
+      if (safe?.dev) {
+        resolve(processJobs().capture({ ...context, signal, workspaceId: opts.scope.id }, (onOutput, execution) =>
+          require('./dev-sandbox').execute(opts.scope, safe.command, safe.cwd, execution, [], false, onOutput)));
+        return;
+      }
+      if (!safe && (name !== 'terminal.run' || args?.executable !== undefined)) throw new Error('Для структурированного запуска требуется согласованная изоляция Docker');
+      if (!safe && ['autonomous','approved-only'].includes(opts.scope?.terminalPolicy?.())) throw new Error('Выполнение на хосте запрещено политикой проекта');
       if (safe?.sequence) {
         resolve((async () => {
           const output = { stdout: '', stderr: '', exit: 0 };
@@ -89,46 +109,27 @@ function createTerminalTools(opts = {}) {
       } : safe?.syntaxFile ? Object.fromEntries(Object.entries(process.env)
         .filter(([name]) => ['SYSTEMROOT', 'WINDIR'].includes(name.toUpperCase()))) : undefined;
       const source = safe?.syntaxFile ? readCheckedFile(opts.scope.check, safe.syntaxFile, 1024 * 1024) : null;
-      const options = {
-        cwd,
-        ...(safe ? { env: environment } : { shell }),
-        timeout: timeoutMs,
-        maxBuffer: 8 * 1024 * 1024,
-        windowsHide: true,
-        ...(signal ? { signal } : {}),
-      };
-      const finished = (error, stdout, stderr) => {
-        if (error) {
-          const timedOut = error.killed || /timeout/i.test(String(error.message));
-          if (timedOut) {
-            resolve({ stdout: trimOutput(stdout), stderr: trimOutput(stderr), exit: null, ms: Date.now() - t0, timeout: true });
-            return;
-          }
-          resolve({
-            stdout: trimOutput(stdout),
-            stderr: trimOutput(stderr),
-            exit: error.code != null ? Number(error.code) : 1,
-            ms: Date.now() - t0,
-          });
-          return;
-        }
-        resolve({ stdout: trimOutput(stdout), stderr: trimOutput(stderr), exit: 0, ms: Date.now() - t0 });
-      };
-      if (safe) {
-        const child = execFile(safe.executable, safe.argv, options, finished);
-        if (source) {
-          child.stdin.on('error', () => { /* The process exit reports failed startup or syntax validation. */ });
-          child.stdin.end(source);
-        }
-      }
-      else exec(cmd, options, finished);
+      const key = JSON.stringify([process.platform === 'win32' ? cwd.toLowerCase() : cwd, cmd]);
+      resolve(processJobs().run(safe ? safe.executable : shell,
+        safe ? safe.argv : [process.platform === 'win32' ? '/d' : '-c', ...(process.platform === 'win32' ? ['/s', '/c'] : []), process.platform === 'win32' ? '"' + cmd + '"' : cmd],
+        { cwd, convId: context?.convId, workspaceId: opts.scope?.id, env: environment, windowsVerbatimArguments: !safe && process.platform === 'win32', signal, key, input: source, timeout: timeoutMs, preview: maxOutputChars, onProgress: context?.onProcess }));
     });
 
+  const docker = !!opts.scope?.devImage?.();
+  function dockerTool(name) {
+    return { name, description: (name === 'terminal.run' ? require('./dev-sandbox').description(opts.scope) : dev.descriptions[name]) +
+        ' Пример ' + JSON.stringify(dev.examples[name]),
+      inputSchema: dev.schemas[name], example: dev.examples[name],
+      safeCommand: args => checked(args, name),
+      commandError: args => inspectDev(args, name),
+      run: (args, context) => runCmd(args, context, name),
+    };
+  }
   return [
-    {
+    docker ? dockerTool('terminal.run') : {
       name: 'terminal.run',
-      description:
-        'Выполнить одну команду в shell (cmd на Windows, bash в Linux-WSL). Команда одноразовая, не интерактивная. cwd по умолчанию — песочница.',
+      commandError: args => inspectDev(args, 'terminal.run'),
+      description: 'Выполнить одну команду в shell (cmd на Windows, bash в Linux-WSL). Команда одноразовая, не интерактивная. cwd по умолчанию — песочница.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -137,13 +138,31 @@ function createTerminalTools(opts = {}) {
         },
         required: ['cmd'],
       },
-      safeCommand: checked,
+      safeCommand: args => checked(args),
       run(args, context) {
         const blocked = isBlocked(args.cmd, blockedPatterns);
         if (blocked) throw new Error('команда заблокирована паттерном: ' + blocked);
         return runCmd(args, context);
       },
     },
+    {
+      name: 'terminal.output',
+      description: 'Прочитать страницу stdout или stderr команды текущего диалога по jobId. Для следующей страницы передай next как offset.',
+      inputSchema: { type: 'object', required: ['jobId', 'stream'], properties: {
+        jobId: { type: 'string' }, stream: { type: 'string', enum: ['stdout', 'stderr'] }, offset: { type: 'integer', minimum: 0 },
+      } },
+      run({ jobId, stream, offset = 0 }, context) {
+        opts.scope?.check('.', 'read');
+        const jobs = processJobs();
+        const job = jobs.describe(jobId);
+        if (!context?.convId || job?.convId !== context.convId || job.workspaceId !== opts.scope?.id) throw new Error('Журнал недоступен в этом диалоге');
+        const page = jobs.output(jobId, stream, offset, 512);
+        if (!page) throw new Error('Недопустимый поток или позиция');
+        return { jobId, stream, next: page.next, eof: page.next === offset,
+          output: Buffer.from(page.data, 'base64').toString('utf8') };
+      },
+    },
+    ...(docker ? ['terminal.build','terminal.script','terminal.http'].map(dockerTool) : []),
   ];
 }
 

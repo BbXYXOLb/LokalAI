@@ -11,8 +11,8 @@ const { createApprovalQueue } = require('./approval');
 
 // read-only инструменты авто-одобряются (mode «allow»), если пользователь не
 // выбрал для них другой режим вручную (data/workspace-tool-policy.json).
-const READ_ONLY = new Set(['android.discover', 'android.project', 'system.which', 'system.environment', 'system.version', 'fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'document.read', 'document.ocr']);
-const DEFAULT_ALLOW = new Set([...READ_ONLY, 'delegate.list', 'delegate.list_tasks', 'delegate.status', 'delegate.result',
+const READ_ONLY = new Set(['terminal.output', 'android.discover', 'android.project', 'system.which', 'system.environment', 'system.version', 'fs.read', 'fs.list', 'fs.search', 'project.list', 'web.search', 'web.read', 'weather', 'browser.read', 'browser.scroll', 'browser.tabs.list', 'browser.tabs.info', 'data.read', 'document.read', 'document.ocr']);
+const DEFAULT_ALLOW = new Set([...READ_ONLY, 'data.save', 'browser.persist', 'browser.tabs.create', 'browser.tabs.switch', 'browser.tabs.close', 'delegate.list', 'delegate.list_tasks', 'delegate.status', 'delegate.result',
   'delegate.cancel', 'delegate.ask', 'delegate.review', 'delegate.submit']);
 const AUTOMATION_KEY = '$automatic';
 const PRIVATE = /(?:token|secret|password|passwd|authorization|cookie|credential|api.?key|private.?key)/i;
@@ -125,6 +125,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     return (await policy) || {};
   }
   function individualMode(saved, name) {
+    if (/^terminal\.(build|script|http)$/.test(name) && saved['terminal.run'] === 'deny') return 'deny';
     const selected = saved[name];
     if (selected === 'deny' || selected === 'confirm' || selected === 'allow') return selected;
     return DEFAULT_ALLOW.has(name) ? 'allow' : 'confirm';
@@ -261,18 +262,20 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           if (unattended) {
             const saved = await readPolicy();
             selected = individualMode(saved, name);
-            if (!saved[name] && (scope?.id || scopedSandbox) && ['fs.write', 'fs.edit'].includes(name)) selected = 'allow';
+            if (!saved[name] && (scope?.id || scopedSandbox) && ['fs.write', 'fs.edit', 'data.merge', 'data.export'].includes(name)) selected = 'allow';
+            if (!saved[name] && autonomousProject && tool?.projectResearch === true && ['browser.goto', 'browser.persist', 'browser.tabs.create', 'browser.tabs.switch', 'browser.tabs.close'].includes(name)) selected = 'allow';
+            if (!saved[name] && autonomousProject && scope?.permissions().includes('create') && name === 'document.create') selected = 'allow';
           }
-          const restricted = (config.isManagedInstall() || hasProjects || !!scope?.id) && /^(?:terminal\.run|project\.(?:run|test)|git\.)/.test(name);
-          const approvedOnly = restricted && scope?.terminalPolicy?.() === 'approved-only' &&
-            (autonomousProject || (await readPolicy())[AUTOMATION_KEY] === true);
+          const restricted = (config.isManagedInstall() || hasProjects || !!scope?.id) && /^(?:terminal\.(?:run|build|script|http)|project\.(?:run|test)|git\.)/.test(name);
+          const terminalPolicy = scope?.terminalPolicy?.();
+          const approvedOnly = restricted && ['approved-only','autonomous'].includes(terminalPolicy);
           const safe = !signal.aborted && selected !== 'deny' && restricted && scope?.id ? tool?.safeCommand?.(args) : null;
           if (selected !== 'deny') {
             if (name === 'fs.edit' && scope?.id && scope.permissions().includes('edit') &&
                 !(await readPolicy())[name]) selected = 'allow';
-            if (restricted) selected = safe && (scope.commandAllowed(safe.key, safe.exact) ||
-                (safe.diagnostic && scope.diagnosticsAllowed?.() !== false &&
-                  (unattended || approvedOnly || (await readPolicy())[AUTOMATION_KEY] === true))) ? 'allow' : 'confirm';
+            if (restricted) selected = safe && (scope.commandAllowed(safe.key, safe.exact || terminalPolicy === 'approved-only') ||
+                (safe.diagnostic && terminalPolicy !== 'approved-only' && scope.diagnosticsAllowed?.() !== false) ||
+                (terminalPolicy === 'autonomous' && (safe.dev || safe.git || safe.findstr))) ? 'allow' : 'confirm';
             if (scope?.diagnosticsAllowed?.() === false && (name.startsWith('system.') || safe?.diagnostic)) selected = 'deny';
             if (scope?.id && ['fs.delete', 'fs.move'].includes(name)) selected = 'confirm';
           }
@@ -288,7 +291,14 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             }
             selected = tool.manualOnly ? 'confirm' : 'allow';
           }
-          if (!signal.aborted && unattended && selected === 'confirm') {
+          // Only a parsed, revalidated operation may ask in an interactive project.
+          const askSafe = autonomousProject && tool?.restrictedToSafe && safe && !approvedOnly && scope?.terminalPolicy?.() === 'confirm';
+          if (!signal.aborted && selected !== 'deny' && terminalPolicy === 'autonomous' && tool?.commandError && !safe) {
+            const issue = tool.commandError(args);
+            event('tool', { id, name, state: 'denied', step: calls, limit, result: issue.error });
+            return issue;
+          }
+          if (!signal.aborted && unattended && selected === 'confirm' && !askSafe) {
             const alternatives = restricted ? ['system.which', 'system.version', 'system.environment', 'fs.edit', 'lokalai-project'] : [];
             const details = blocker('approval', 'Действие требует предварительно согласованных прав проекта',
               { tool: name, permission: restricted ? 'terminal' : name, alternatives });
@@ -344,7 +354,13 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             const call = () => {
               if (signal.aborted) return { ok: false, code: 'ABORTED', error: 'Действие остановлено' };
               observe?.('tool', { id, name, state: 'executing' });
-              return registry.call(name, args, { signal, scope, convId, manualApproved, ...(safe ? { safeOnly: safe.key } : {}) });
+              return registry.call(name, args, { signal, scope, convId, manualApproved, onProcess: (process) => {
+                if (process.status === 'starting' || process.status === 'done' || process.status === 'failed') {
+                  observe?.('process', { id: process.id, state: process.status, name, exit: process.exit, reason: process.reason });
+                }
+                emit('process:changed', { convId, name, ...process,
+                  stdout: redactSecrets(process.stdout), stderr: redactSecrets(process.stderr) });
+              }, ...(safe ? { safeOnly: safe.key } : {}) });
             };
             response = scope ? await scope.run(call, async (request) => {
               if (unattended) return { code: 'APPROVAL_REQUIRED', error: 'Действие требует предварительно согласованных прав проекта' };
@@ -366,6 +382,11 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             response = { ok: false, error: state === 'stopped' ? 'Действие остановлено' : denial || 'Действие отклонено',
               code: state === 'stopped' ? 'ABORTED' : denialCode || 'TOOL_DENIED' };
           }
+          if (response.ok && tool?.commandError && (response.result?.timeout || response.result?.exit !== 0)) {
+            response.code = response.result.timeout ? 'COMMAND_TIMEOUT' : 'COMMAND_FAILED';
+            response.error = response.result.timeout ? 'Истёк timeout. Проверьте журнал перед повтором.' :
+              'Программа завершилась с кодом ' + response.result.exit + '. Проверьте stderr и terminal.output по jobId.';
+          }
           const ms = performance.now() - start;
           let image = null;
           if (response.ok && ['browser.screenshot', 'android.screenshot'].includes(name) && !args?.path && previews < 4) {
@@ -373,6 +394,14 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
             if (image) previews++;
           }
           event('tool', { id, state, name, provider: provider || response.result?.provider, step: calls, limit, ms, result: redactSecrets(inspect(response.ok ? response.result : response.error).text), image });
+          if (response.code === 'ACCESS_DENIED' && !response.workspaceCode && scope?.id &&
+              ['fs.list','fs.read','fs.search'].includes(name) && scope.diagnosticsAllowed?.() !== false &&
+              registry.get('system.environment') && await mode('system.environment') !== 'deny') {
+            const error = 'Путь вне разрешённой области. Для диагностики JDK и SDK вызови system.environment. Не повторяй запрос этого пути.';
+            const alternatives = ['system.environment'];
+            return { ok: false, code: 'PROJECT_SCOPE', error, alternatives,
+              blocker: { ...blocker('approval', error, { tool: name, permission: response.operation, alternatives }), code: 'PROJECT_SCOPE' } };
+          }
           return response;
         },
       };

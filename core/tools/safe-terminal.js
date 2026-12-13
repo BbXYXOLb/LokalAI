@@ -98,7 +98,8 @@ function filesFor(scope, cwd, raw, recursive) {
 
 function dockerExecutable(platform) {
   const candidates = platform === 'win32' ?
-    [path.join(process.env.ProgramW6432 || 'C:/Program Files', 'Docker/Docker/resources/bin/docker.exe')] :
+    [path.join(process.env.ProgramW6432 || 'C:/Program Files', 'Docker/Docker/resources/bin/docker.exe'),
+      ...(process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, 'Programs/DockerDesktop/resources/bin/docker.exe')] : [])] :
     ['/usr/bin/docker', '/usr/local/bin/docker'];
   return candidates.find((candidate) => path.isAbsolute(candidate) && fs.existsSync(candidate));
 }
@@ -118,7 +119,8 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
   if (!tokens?.length) return null;
   const [name, ...args] = tokens;
   try {
-    const cwd = scope.check(rawCwd || '.', 'terminal');
+    const javaProbe = /^(java|javac)(?:\.exe)?$/i.test(name) && args.length === 1 && ['--version','-version'].includes(args[0]);
+    const cwd = scope.check(rawCwd || '.', javaProbe && scope.diagnosticsAllowed?.() ? 'list' : 'terminal');
     if (!fs.statSync(cwd).isDirectory()) return null;
     let executable;
     let argv;
@@ -129,13 +131,13 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
     let diagnostic = false;
     let probe;
     const verb = name.toLowerCase().replace(/\.exe$/, '');
-    const versionProbe = (args.length === 1 && (args[0] === '--version' ||
+    const versionProbe = (args.length === 1 && (args[0] === '--version' || (['java','javac'].includes(verb) && args[0] === '-version') ||
       (verb === 'go' && args[0] === 'version') || (verb === 'cl' && args[0] === '/?'))) && trustedExecutable(verb);
     if (['where', 'which'].includes(verb) && args.length === 1) {
       programName(args[0]);
       diagnostic = true;
       probe = { type: 'which', program: args[0] };
-    } else if (versionProbe) {
+    } else if (versionProbe || javaProbe) {
       diagnostic = true;
       probe = { type: 'version', program: verb };
     } else if (platform === 'win32' && /^(?:findstr)(?:\.exe)?$/i.test(name)) {
@@ -188,6 +190,14 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       executable = dockerExecutable(platform);
       if (!files || !executable) return null;
       isolatedTest = { image: args[0], recipe: args[1], files };
+    } else if (verb === 'git' && args.length === 1 && args[0] === 'init') {
+      scope.check(cwd, 'git');
+      const target = scope.check(path.join(cwd, '.git'), 'create');
+      if (fs.lstatSync(target, { throwIfNoEntry: false })) return null;
+      executable = platform === 'win32' ? path.join(process.env.ProgramW6432 || process.env.ProgramFiles || 'C:/Program Files', 'Git', 'cmd', 'git.exe') : '/usr/bin/git';
+      if (!fs.existsSync(executable)) return null;
+      git = true;
+      argv = ['init', '--template=', '--', '.'];
     } else if (verb === 'git' && gitReadArgs(args)) {
       scope.check(cwd, 'git');
       scope.check(cwd, 'list');
@@ -209,7 +219,7 @@ function safeCommand(command, rawCwd, scope, platform = process.platform) {
       argv = ['--no-pager', '--no-optional-locks', '--git-dir=' + dotGit, '--work-tree=' + cwd, '-c', 'core.fsmonitor=false', ...gitReadArgs(args)];
     } else return null;
     const key = createHash('sha256').update(JSON.stringify([cwd, tokens])).digest('hex');
-    return { executable, argv, cwd, key, git, findstr, syntaxFile, isolatedTest, diagnostic, probe, exact: !!isolatedTest?.recipe };
+    return { executable, argv, cwd, key, git, findstr, syntaxFile, isolatedTest, diagnostic, probe, exact: !!isolatedTest?.recipe || (git && argv[0] === 'init') };
   } catch {
     return null;
   }

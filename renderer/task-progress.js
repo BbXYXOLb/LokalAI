@@ -2,8 +2,9 @@
 
 window.TaskProgress = (() => {
   const statuses = {
+    answered: 'Агент ответил без проверенного плана',
     planning: 'Составляется план', pending: 'Ожидает', running: 'Выполняется',
-    done: 'Завершён', verifying: 'Проверяется', error: 'Ошибка', retrying: 'Повторная попытка',
+    skipped: 'Пропущен · выбран запасной способ', done: 'Завершён', verifying: 'Проверяется', error: 'Ошибка', retrying: 'Повторная попытка',
     blocked: 'Заблокирован', paused: 'Приостановлен', skipped: 'Пропущен',
     cancelled: 'Отменён', approval: 'Требуется подтверждение',
   };
@@ -11,11 +12,11 @@ window.TaskProgress = (() => {
     preparing: 'Подготовка запроса', generation: 'Модель генерирует ответ', analysis: 'Анализ результата', tool: 'Выполняется инструмент',
     build: 'Ожидание сборки или тестов', external: 'Ожидание внешней модели', approval: 'Ожидание подтверждения',
     retry: 'Повторная попытка', emulator: 'Ожидание Android Emulator',
-    'model-error': 'Ошибка запроса к модели', verification: 'Проверяются критерии',
+    'model-error': 'Ошибка запроса к модели', continuation: 'Планирование после обследования', verification: 'Проверяются критерии',
   };
   const checks = {
     exists: 'Файл существует', changed: 'Файл изменён', contains: 'Проверка содержимого',
-    json: 'Проверка JSON', javascript: 'Проверка JavaScript', advice: 'Получена рекомендация', test: 'Тесты',
+    discovery: 'Рабочая директория обследована', json: 'Проверка JSON', javascript: 'Проверка JavaScript', advice: 'Получена рекомендация', test: 'Тесты',
   };
 
   function node(tag, label, className) {
@@ -46,11 +47,12 @@ window.TaskProgress = (() => {
 
   function compact(progress, showTitle = false) {
     const box = node('div', null, 'task-progress-meter');
-    const active = progress.stages.find(({ activity }) => activity);
+    const active = progress.stages.find(s => s.activity?.kind === 'approval') ||
+      progress.stages.find(s => s.activity || ['running', 'verifying', 'retrying'].includes(s.status));
+    const operation = progress.activity?.kind === 'approval' ? progress.activity : active?.activity || progress.activity;
     box.append(node('span', [showTitle && progress.title.slice(0, 120), statuses[progress.status],
-      active?.title, progress.percent != null && progress.percent + '%'].filter(Boolean).join(' · ')));
+      active?.title, action(operation), progress.workspaceWarning, progress.percent != null && progress.percent + '%'].filter(Boolean).join(' · ')));
     if (progress.percent != null) box.append(meter(progress.percent));
-    else if (progress.status === 'running') box.append(node('span', ' · ' + action(progress.activity)));
     return box;
   }
 
@@ -93,7 +95,9 @@ window.TaskProgress = (() => {
           stage.title + ' · ' + action(stage.activity)));
       }
     } else if (progress.activity) base.append(node('p', action(progress.activity)));
-    if (progress.stages.length) base.append(node('p', 'Завершено ' + progress.completed + ' · Осталось ' + (progress.stages.length - progress.completed)));
+    const total = progress.total ?? progress.stages.length;
+    if (total) base.append(node('p', 'Завершено ' + progress.completed + ' · Осталось ' + (total - progress.completed)));
+    else if (progress.stages.length) base.append(node('p', 'Обследование · основные этапы ещё не определены'));
     if (progress.startedAt) {
       const elapsed = node('p', 'В работе ' + clock(progress.elapsedMs));
       if (['running', 'planning'].includes(progress.status)) {
@@ -103,7 +107,7 @@ window.TaskProgress = (() => {
       base.append(elapsed);
     }
     const times = progress.stages.filter((stage) => stage.startedAt && stage.completedAt);
-    const remaining = progress.stages.filter((stage) => stage.status !== 'done');
+    const remaining = progress.stages.filter((stage) => !['done', 'skipped'].includes(stage.status));
     if (progress.status === 'running' && times.length >= 3 && remaining.length &&
         progress.stages.slice(1).every((stage, index) => stage.dependencies.includes(progress.stages[index].id))) {
       const rate = times.reduce((sum, stage) => sum + stage.completedAt - stage.startedAt, 0) /

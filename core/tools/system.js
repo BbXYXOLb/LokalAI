@@ -5,7 +5,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 
-const flags = { 'g++': ['--version'], gcc: ['--version'], clang: ['--version'], 'clang++': ['--version'],
+const { jdks } = require('./jdk');
+const flags = { java: ['-version'], javac: ['-version'], 'g++': ['--version'], gcc: ['--version'], clang: ['--version'], 'clang++': ['--version'],
   cl: ['/?'], node: ['--version'], python: ['--version'], python3: ['--version'], git: ['--version'],
   cmake: ['--version'], ninja: ['--version'], make: ['--version'], rustc: ['--version'], go: ['version'],
   npm: ['--version'], dotnet: ['--version'] };
@@ -38,10 +39,16 @@ function which(input) {
     } catch { /* Missing or inaccessible. */ }
     if (matches.length >= 10) return matches;
   }
+  const name = programName(input);
+  if (['java', 'javac'].includes(name)) return [...new Set([...jdks().map(jdk => jdk[name]), ...matches])].slice(0, 10);
   return matches;
 }
 
 function trustedExecutable(name) {
+  if (['java', 'javac'].includes(name)) {
+    const jdk = jdks()[0];
+    return jdk?.trusted ? jdk[name] : null;
+  }
   if (!Object.hasOwn(flags, name)) return null;
   const windows = process.platform === 'win32';
   const base = process.env.ProgramW6432 || process.env.ProgramFiles || 'C:/Program Files';
@@ -77,6 +84,20 @@ function trustedExecutable(name) {
 function runVersion(input, signal) {
   const name = programName(input);
   const executable = trustedExecutable(name);
+  if (!executable && ['java','javac'].includes(name)) {
+    const jdk = jdks()[0];
+    if (jdk) {
+      // A configured JDK can be user-writable. Never execute it for diagnostics.
+      try {
+        const file = path.join(jdk.home, 'release');
+        const stat = fs.lstatSync(file);
+        if (stat.isFile() && stat.nlink === 1 && stat.size <= 32768) {
+          const version = /^JAVA_VERSION="([0-9a-zA-Z.+_-]{1,60})"/m.exec(fs.readFileSync(file, 'utf8'))?.[1];
+          if (version) return Promise.resolve({ available: true, program: name, version: name + ' ' + version, source: 'JDK release' });
+        }
+      } catch { /* Missing version metadata. */ }
+    }
+  }
   if (!executable) return Promise.resolve({ available: false, program: name, locations: which(input) });
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     ['SYSTEMROOT', 'WINDIR'].includes(key.toUpperCase())));
@@ -90,8 +111,15 @@ function runVersion(input, signal) {
   });
 }
 
-function environment() {
+function environment(_, { scope } = {}) {
+  const { sdk, studio, adb, gradle } = require('./android').discover();
   return {
+    ...(scope?.devImage?.() ? { execution: { platform: 'linux', isolation: 'Docker', network: scope.devOnline() ? 'registries' : 'offline',
+      tools: ['Java 21','javac','Gradle 8.10.2','Node 22','npm','Python 3.12','pip','git','gcc','make'],
+      instructions: 'Поля jdks и platform описывают хост. В контейнере используй команды по имени. Объединяй установку и запуск через &&.' } } : {}),
+    jdks: jdks().slice(0, 5), androidSdk: sdk, studio, adb,
+    gradle: gradle || !!(process.env.GRADLE_HOME && path.isAbsolute(process.env.GRADLE_HOME) &&
+      fs.existsSync(path.join(process.env.GRADLE_HOME, 'bin', process.platform === 'win32' ? 'gradle.bat' : 'gradle'))),
     platform: process.platform, architecture: process.arch, osRelease: os.release(),
     runtime: process.versions.node, pathDirectories: pathDirs().length,
     wsl: process.platform === 'linux' && /microsoft/i.test(os.release()),
@@ -106,7 +134,7 @@ function createSystemTools() {
       inputSchema, parallel: true, run: ({ program }) => ({ program, locations: which(program) }) },
     { name: 'system.version', description: 'Проверить версию инструмента из доверенного системного каталога. Параметры фиксированы.',
       inputSchema, parallel: true, run: ({ program }, { signal } = {}) => runVersion(program, signal) },
-    { name: 'system.environment', description: 'Диагностика ОС, архитектуры, Node.js и наличия компиляторов без значений переменных среды.',
+    { name: 'system.environment', description: 'Диагностика ОС, архитектуры, Node.js и установленных JDK, Android SDK, Gradle и компиляторов. Для поиска Java используй этот инструмент вместо fs.list в Program Files.',
       inputSchema: { type: 'object', properties: {} }, parallel: true, run: environment },
   ];
 }

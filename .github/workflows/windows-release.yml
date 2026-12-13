@@ -29,6 +29,24 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Build a JVM project through the agent with real Git, Wrapper and Maven Central
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'gradle-8.10.2-bin.zip'
+          Invoke-WebRequest 'https://services.gradle.org/distributions/gradle-8.10.2-bin.zip' -OutFile $archive -MaximumRetryCount 2
+          if ((Get-FileHash $archive).Hash -ne '31c55713e40233a8303827ceb42ca48a47267a0ad4bab9177123121e71524c26') { throw 'Gradle SHA-256 mismatch' }
+          Expand-Archive $archive $env:RUNNER_TEMP
+          $env:GRADLE_HOME = Join-Path $env:RUNNER_TEMP 'gradle-8.10.2'
+          $env:GRADLE_USER_HOME = Join-Path $env:RUNNER_TEMP 'lokalai-gradle-test'
+          $env:LOKALAI_GRADLE_LIVE = '1'
+          $env:LOKALAI_FABRIC = 'windows'
+          Remove-Item Env:JAVA_HOME -ErrorAction SilentlyContinue
+          node --test tests/project-execution.js 2>&1 | Tee-Object -FilePath windows-gradle.log
+          if ($LASTEXITCODE -ne 0) {
+            $text = (Get-Content windows-gradle.log -Tail 45) -join "`n"
+            Write-Output ("::error title=Gradle::" + $text.Replace('%','%25').Replace("`n",'%0A'))
+            exit 1
+          }
       - name: Verify the setup privilege guard
         shell: pwsh
         run: |
@@ -94,6 +112,15 @@ jobs:
           $env:LOKALAI_UPDATE_FROM = Join-Path $env:RUNNER_TEMP 'lokalai-v030'
           Expand-Archive -LiteralPath $archive -DestinationPath $env:LOKALAI_UPDATE_FROM
           node tests/app-update-electron.cjs
+      - name: Verify published Nightly 106 to 109 in Electron
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $env:LOKALAI_NIGHTLY_PACKAGES = $env:RUNNER_TEMP
+          foreach ($version in '0.4.0-nightly.106', '0.4.0-nightly.109') {
+            Invoke-WebRequest "https://github.com/BbXYXOLb/LokalAI/releases/download/v$version/LokalAI-Update-win-x64.json.gz" -OutFile (Join-Path $env:RUNNER_TEMP "$version.gz") -MaximumRetryCount 2
+          }
+          node tests/app-update-electron.cjs
       - name: Install with bundled Node and a clean PATH
         shell: powershell
         run: |
@@ -130,6 +157,28 @@ jobs:
           npx playwright install chromium
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run test:browser-attachments
+  sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      - name: Verify isolation and build Fabric 1.21.1 without prompts
+        shell: bash
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          image=$(node -e "require('./core/tools/dev-sandbox').provision().then(console.log)")
+          export LOKALAI_DEV_IMAGE="$image" LOKALAI_FABRIC=docker
+          node --test tests/project-execution.js 2>&1 | tee /tmp/dev-tests.log || {
+            python3 -c "print('::error::'+open('/tmp/dev-tests.log').read()[-5500:].replace('%','%25').replace(chr(10),'%0A'))"
+            exit 1
+          }
+
   package:
     if: github.event_name != 'pull_request'
     runs-on: windows-latest
@@ -220,7 +269,7 @@ jobs:
     if: github.event_name != 'pull_request'
     concurrency:
       group: windows-release-${{ needs.package.outputs.tag }}
-    needs: [build, package]
+    needs: [build, package, sandbox]
     runs-on: ubuntu-latest
     permissions:
       contents: write

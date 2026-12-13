@@ -12,16 +12,17 @@ function dockerEndpoint(platform = process.platform) {
 }
 
 function containerArgs(name, image, runner = 'node', recipe) {
-  const command = recipe ? ['--entrypoint=node', image, '--eval', bootstrap(recipe)] : runner === 'python' ? ['--entrypoint=python', image, '-I', '-B', '-'] :
+  const development = runner === 'development';
+  const command = development ? ['--entrypoint=node', image, '--eval', '(' + require('./dev-worker').worker.toString() + ')()'] : recipe ? ['--entrypoint=node', image, '--eval', bootstrap(recipe)] : runner === 'python' ? ['--entrypoint=python', image, '-I', '-B', '-'] :
     ['--entrypoint=node', image, '--input-type=commonjs', '-'];
   const android = recipe?.startsWith('android-');
-  const memory = android ? '4g' : '256m';
-  const tmp = android ? '2g' : '64m';
+  const memory = development ? '6g' : android ? '4g' : '256m';
+  const tmp = development ? '4g' : android ? '2g' : '64m';
   return ['container', 'create', '--name', name, '--pull=never', '--interactive',
     '--platform=linux', '--no-healthcheck', '--network=none', '--ipc=private', '--read-only', '--log-driver=none',
-    '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=64',
-    '--memory=' + memory, '--memory-swap=' + memory, '--cpus=' + (android ? 2 : 1), '--user=65534:65534',
-    '--workdir=/', ...(recipe ? ['--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=' + tmp + ',mode=1777'] : []), ...command];
+    '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=' + (development ? 512 : 64),
+    '--memory=' + memory, '--memory-swap=' + memory, '--cpus=' + (android || development ? 2 : 1), '--user=65534:65534',
+    '--workdir=/', ...(recipe || development ? ['--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=' + tmp + ',mode=1777'] : []), ...command];
 }
 
 async function inspectImage(docker, image, signal) {
@@ -63,6 +64,11 @@ async function inspectAndroidImage(docker, image, signal) {
   `);
   const result = await runIsolatedTest(docker, image, source, { signal, timeout: 8000 });
   signal?.throwIfAborted();
+  if (result.phase === 'create' || result.timeout) {
+    return require('../task-blockers').blocker('docker', result.phase === 'create'
+      ? 'Docker не создал контейнер проверки. Проверьте ресурсы Docker Engine.'
+      : 'Проверка среды в контейнере не завершилась вовремя.', { component: 'Docker Engine' });
+  }
   let capabilities;
   try { capabilities = JSON.parse(result.stdout.trim()); } catch { /* Missing Node or unreadable image. */ }
   const missing = ['gradle', 'java', 'sdk'].filter((key) => capabilities?.[key] !== true);
@@ -74,7 +80,7 @@ async function inspectAndroidImage(docker, image, signal) {
   return null;
 }
 
-async function runIsolatedTest(docker, image, source, options) {
+async function runIsolatedTest(docker, image, source, options = {}) {
   const name = 'lokalai-test-' + randomUUID();
   const cfg = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalai-docker-'));
   const env = Object.fromEntries(Object.entries(process.env)
@@ -93,11 +99,26 @@ async function runIsolatedTest(docker, image, source, options) {
   const began = Date.now();
   try {
     options.signal?.throwIfAborted();
-    const created = await exec(containerArgs(name, image, options.runner, options.recipe), { signal: options.signal });
-    if (created.exit !== 0) return { ...created, ms: Date.now() - began };
+    // A cold Docker layer copy (notably vfs) is setup, independent of the command deadline.
+    const created = await exec(containerArgs(name, image, options.development ? 'development' : options.runner, options.recipe), { signal: options.signal, timeout: 60000 });
+    if (created.exit !== 0) return { ...created, phase: 'create',
+      stderr: created.stderr || 'Docker не создал контейнер. Команда проекта не запускалась.', ms: Date.now() - began };
+    if (options.development) {
+      const args = ['--config', cfg, '--host', dockerEndpoint(), 'container', 'start', '--attach', '--interactive', name];
+      const deadline = AbortSignal.timeout(options.timeout ?? 3600000);
+      const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+      try {
+        const result = await require('./dev-transport').attach(docker, args, { env, cwd: cfg, windowsHide: true, signal },
+          options.development, options.online, options.onOutput);
+        return { ...result, phase: 'run', ms: Date.now() - began };
+      } catch (error) {
+        if (!deadline.aborted || options.signal?.aborted) throw error;
+        return { exit: null, phase: 'run', timeout: true, reason: 'execution-timeout', stdout: '', stderr: 'Истёк timeout команды Docker' };
+      }
+    }
     const result = await exec(['container', 'start', '--attach', '--interactive', name],
       { ...options, input: source });
-    return { ...result, ms: Date.now() - began };
+    return { ...result, phase: 'run', ms: Date.now() - began };
   } finally {
     try { await exec(['container', 'rm', '--force', '--volumes', name]); }
     finally { await fs.rm(cfg, { recursive: true, force: true }); }

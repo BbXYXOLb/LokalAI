@@ -103,7 +103,7 @@ function completionRequest(messages, opts, stream) {
     headers: target ? { Authorization: 'Bearer ' + target.apiKey } : engineHttp.headers(engine),
     route: target ? 'provider' : useOllama ? 'ollama' : 'local-engine',
     errorForStatus: (status, data) => !target && !useOllama && status === 401 ? engineHttp.rejectAuthorization(engine)
-      : new Error(`HTTP ${status}: ${target ? 'внешний провайдер' : data}`),
+      : Object.assign(new Error(`HTTP ${status}: ${target ? 'внешний провайдер' : data}`), { code: 'LLM_HTTP_ERROR', httpStatus: status }),
   };
 }
 
@@ -231,6 +231,16 @@ function rawChatStream(messages, opts = {}) {
     let doneMarker = false;
     let loopChannel;
     let reasoningTimer;
+    let connectTimer;
+    let totalTimer;
+    const cancellationSource = () => userSignal?.reason?.name === 'TimeoutError' ? 'project-deadline' :
+      userSignal?.reason?.code === 'STAGE_PAUSE' ? 'stage-pause' :
+      userSignal?.reason?.code === 'PROJECT_CONTROL' ? 'project-control' : 'caller';
+    const transportError = (code, message, cancelInitiator) => Object.assign(new Error(message), { code, cancelInitiator });
+    const abortTransport = (code, message, initiator) => {
+      finish(transportError(code, message, initiator));
+      req.destroy();
+    };
     let reasoningBytes = 0;
     let useful = false;
     let stoppedForReasoning = false;
@@ -247,7 +257,7 @@ function rawChatStream(messages, opts = {}) {
         finish(null, { content: '', reasoning: '', toolCalls: null, finishReason: 'repetition', loopChannel });
       } else {
         req?.destroy();
-        finish(null, { toolCalls: null, aborted: true });
+        finish(null, { toolCalls: null, aborted: true, cancelInitiator: cancellationSource() });
       }
     };
     function feed(channel, delta) {
@@ -282,6 +292,8 @@ function rawChatStream(messages, opts = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(reasoningTimer);
+      clearTimeout(connectTimer);
+      clearTimeout(totalTimer);
       if (abortSignal) {
         try {
           abortSignal.removeEventListener('abort', onAbort);
@@ -353,8 +365,11 @@ function rawChatStream(messages, opts = {}) {
             try { evt = JSON.parse(dataStr); } catch { continue; }
             try {
               if (evt.error) {
-                finish(new Error(!opts.provider && typeof evt.error.message === 'string'
-                  ? evt.error.message.slice(0, 500) : 'Ошибка API при потоковой генерации'));
+                const status = evt.error.status ?? evt.error.code;
+                finish(Object.assign(new Error(!opts.provider && typeof evt.error.message === 'string'
+                  ? evt.error.message.slice(0, 500) : 'Ошибка API при потоковой генерации'), {
+                  code: 'LLM_SERVER_ERROR', httpStatus: Number.isInteger(status) && status >= 400 && status <= 599 ? status : undefined,
+                }));
                 res.destroy();
                 return;
               }
@@ -424,22 +439,37 @@ function rawChatStream(messages, opts = {}) {
           }
           if (toolCallsAcc && (finishReason === 'incomplete-tool-call' || !terminalFrame || Array.from(toolCallsAcc).some((slot) => !slot?.name))) {
             finish(null, { toolCalls: null, finishReason: 'incomplete-tool-call' });
+          } else if (!terminalFrame) {
+            finish(transportError('LLM_STREAM_CLOSED', 'Поток модели завершился без финального события'));
           } else finish(null);
         });
-        res.on('error', () => finish(abortedByUser() ? null : new Error('stream error (ошибка потока)')));
+        res.on('error', () => {
+          if (!abortedByUser()) finish(transportError('LLM_STREAM_CLOSED', 'Соединение с моделью оборвалось'));
+        });
       }
     );
     req.on('error', (e) => {
-      if (abortedByUser()) finish(null, { aborted: true });
+      if (abortedByUser()) finish(null, { toolCalls: null, aborted: true, cancelInitiator: cancellationSource() });
       else finish(e);
     });
     // Соединение закрылось без 'end': отмена пользователем → мягкое завершение
     // с накопленным текстом; иначе — ошибка (частичный ответ уже в UI).
     req.on('close', () => {
-      if (abortedByUser()) finish(null, { aborted: true });
-      else finish(new Error('stream closed (поток закрыт)'));
+      if (abortedByUser()) finish(null, { toolCalls: null, aborted: true, cancelInitiator: cancellationSource() });
+      else finish(transportError('LLM_STREAM_CLOSED', 'Соединение с моделью оборвалось'));
     });
-    req.setTimeout(opts.timeoutMs ?? 120000, () => req.destroy(new Error('stream timeout')));
+    connectTimer = setTimeout(() => abortTransport('LLM_CONNECT_TIMEOUT', 'Истекло время подключения к модели', 'connect-timeout'), opts.connectTimeoutMs ?? 15000);
+    totalTimer = setTimeout(() => abortTransport('LLM_TOTAL_TIMEOUT', 'Истекло общее время генерации', 'total-timeout'), opts.totalTimeoutMs ?? 600000);
+    req.once('socket', (socket) => {
+      const connected = () => {
+        if (settled) return;
+        clearTimeout(connectTimer);
+        req.setTimeout(opts.idleTimeoutMs ?? opts.timeoutMs ?? 120000,
+          () => abortTransport('LLM_IDLE_TIMEOUT', 'Модель перестала передавать данные', 'idle-timeout'));
+      };
+      if (socket.connecting) socket.once(transport === https ? 'secureConnect' : 'connect', connected);
+      else connected();
+    });
     if (abortSignal) {
       try {
         if (abortSignal.aborted) { onAbort(); return; }
