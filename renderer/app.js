@@ -1083,11 +1083,26 @@ function drawProjectPlan({ run: plan, active, budget, progress }) {
     }
     if (task.progressDiagnostics?.length) {
       const details = element('details', 'project-progress-diagnostics');
-      details.append(element('summary', '', 'Диагностика прогресса'), element('pre', '', task.progressDiagnostics.map((round) =>
+      const caps = task.stageCapabilities;
+      const reasons = { progress: 'новые данные', repeated: 'данные уже получены', unavailable: 'инструмент недоступен',
+        'tool-error': 'ошибка инструмента', 'no-action': 'нет действия', 'no-new-data': 'нет новых данных',
+        'reasoning-limit': 'исчерпан бюджет рассуждений', repetition: 'повтор внутри генерации', length: 'исчерпан лимит ответа',
+        'model-error': 'ошибка запроса', 'invalid-call': 'повреждённый вызов', aborted: 'отмена', empty: 'пустой ответ' };
+      details.append(element('summary', '', 'Диагностика прогресса'));
+      if (caps) details.append(element('pre', '', [
+        'Инструменты последней попытки — ' + caps.tools.join(', '), 'Права проекта — ' + (caps.permissions.join(', ') || 'локальная область'),
+        'Терминал — ' + caps.terminal, 'Git — ' + caps.git, 'Веб — ' + caps.web, 'Gradle — ' + caps.gradle, 'Проверка — ' + caps.verification,
+        ...(caps.denied.length ? ['Отключены политикой — ' + caps.denied.join(', ')] : []),
+      ].join('\n')));
+      details.append(element('pre', '', task.progressDiagnostics.map((round) =>
         'Запрос ' + round.query + ' · ' + round.response + ' · без прогресса ' + round.stagnant + '/' + round.limit +
-        ' · смен стратегии ' + round.recovery + '\n' +
+        ' · смен стратегии ' + round.recovery + ' · ' + (reasons[round.cause] || '') + '\n' +
+        (round.request ? 'Вход/ответ ' + round.request.input + '/' + round.request.output + ' · рассуждения ' +
+          (round.request.thinking || 'auto') + ' · токены ' + (round.request.reasoningBudgetTokens ?? 'не переданы') +
+          ' · байты ' + round.request.maxReasoningBytes +
+          (round.request.skipped.length ? ' · пропущены при смене стратегии ' + round.request.skipped.join(', ') : '') + '\n' : '') +
         [...round.fresh.map((type) => '+ ' + type), ...round.repeated.map((type) => '= ' + type),
-          ...round.tools.map(({ name, outcome }) => name + ': ' + outcome)].join(' · ')).join('\n')));
+          ...round.tools.map(({ name, outcome, code }) => name + ' — ' + outcome + (code ? ' ' + code : ''))].join(' · ')).join('\n')));
       card.append(details);
     }
     const action = !active && ['blocked', 'paused'].includes(task.status) ? 'retry' :

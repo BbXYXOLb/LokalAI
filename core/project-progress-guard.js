@@ -12,9 +12,19 @@ function createProgressGuard(task, { limit, recoveries, save }) {
   let requested = false;
   function flush() {
     if (!round) return;
-    stagnant = round.fresh.length ? 0 : stagnant + 1;
+    // Transport and stream repairs have their own bounded retry paths in createAgent.
+    const interrupted = ['model-error', 'reasoning-limit', 'repetition', 'aborted', 'invalid-call', 'length', 'empty'].includes(round.response);
+    round.cause = round.fresh.length ? 'progress' : interrupted ? round.response :
+      round.tools.some(t => t.outcome === 'unavailable') ? 'unavailable' :
+      round.tools.some(t => t.outcome === 'error') ? 'tool-error' :
+      round.repeated.length ? 'repeated' : round.tools.length ? 'no-new-data' : 'no-action';
+    const recovery = retries;
+    if (round.fresh.length) {
+      stagnant = retries = 0;
+      requested = false;
+    } else if (!interrupted) stagnant++;
     task.progressDiagnostics = [...(task.progressDiagnostics || []), {
-      ...round, stagnant, limit, recovery: retries,
+      ...round, stagnant, limit, recovery,
     }].slice(-60);
     round = null;
     save();
@@ -32,8 +42,10 @@ function createProgressGuard(task, { limit, recoveries, save }) {
       if (round && !round.fresh.includes(type)) round.fresh.push(type);
       return true;
     },
-    tool(name, outcome) {
-      if (round && round.tools.length < 24) round.tools.push({ name, outcome });
+    request(details) { if (round) round.request = details; },
+    tool(name, outcome, code) {
+      if (round && round.tools.length < 24) round.tools.push({ name, outcome,
+        ...(/^[A-Z_]{2,48}$/.test(code) ? { code } : {}) });
     },
     response(kind) { if (round) round.response = kind; },
     requestRecovery() {
@@ -47,9 +59,9 @@ function createProgressGuard(task, { limit, recoveries, save }) {
       if (requested || stagnant >= limit) {
         requested = false;
         if (retries >= recoveries) {
-          task.progressStop = { reason: 'PROJECT_NO_PROGRESS', stagnant, limit, recoveries: retries };
+          task.progressStop = { reason: 'PROJECT_NO_PROGRESS', cause: task.progressDiagnostics.at(-1)?.cause, stagnant, limit, recoveries: retries };
           save();
-          throw Object.assign(new Error('Лимит запросов без полезного действия'), { code: 'PROJECT_NO_PROGRESS' });
+          throw Object.assign(new Error('Лимит запросов без полезного действия'), { code: 'PROJECT_NO_PROGRESS', progressCause: task.progressStop.cause });
         }
         retries++;
         stagnant = 0;

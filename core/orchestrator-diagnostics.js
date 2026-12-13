@@ -61,11 +61,19 @@ function report(error, phase, { convId, taskId } = {}) {
     ? err.projectFile.replace(/[^/]*(?:secret|password|token|api[_-]?key|keystore)[^/]*/giu, '[скрыто]') : null;
   const approval = code?.startsWith('APPROVAL_') || code === 'TERMINAL_SCOPE';
   const cancelInitiator = ['connect-timeout', 'idle-timeout', 'total-timeout', 'project-deadline', 'stage-pause', 'project-control', 'reasoning-guard', 'caller'].includes(err.cancelInitiator) ? err.cancelInitiator : null;
+  const stalled = new Map([
+    ['repeated', 'Повторные действия вернули уже известные данные.'],
+    ['unavailable', 'Модель запрашивает недоступный инструмент. Проверьте права проекта и политику инструментов.'],
+    ['tool-error', 'Инструменты возвращают ошибки. Проверьте коды отказов.'],
+    ['no-action', 'Ответы модели не содержат действий для выполнения критериев.'],
+    ['no-new-data', 'Действия не дали новых подтверждённых данных.'],
+  ]);
   const detail = {
     PROCESS_CANCELLED: 'Команда остановлена. Журнал и контрольная точка сохранены.',
     GRADLE_DEPENDENCIES: 'Gradle не смог получить зависимости. Проверьте кэш и доступ к репозиториям.',
     SEMANTIC_LOOP: 'После перепланирования агент повторил исчерпанную стратегию. Сохранённые данные доступны через data.read.',
-    PROJECT_NO_PROGRESS: 'Модель исчерпала лимит запросов без полезного действия. Этап остановлен, контрольные точки сохранены.',
+    PROJECT_NO_PROGRESS: (stalled.get(err.progressCause) || 'Нет подтверждённого прогресса.') +
+      ' Контрольные точки сохранены. Откройте «Диагностика прогресса» в этапе.',
     LLM_CONNECT_TIMEOUT: 'Истекло время подключения к модели.',
     LLM_IDLE_TIMEOUT: 'Модель перестала передавать данные.',
     LLM_TOTAL_TIMEOUT: 'Истекло общее время генерации.',
@@ -74,7 +82,9 @@ function report(error, phase, { convId, taskId } = {}) {
     LLM_REASONING_LIMIT: 'Защита остановила рассуждение без полезного ответа.',
     LLM_HTTP_ERROR: 'Сервер модели отклонил запрос.',
   }[code];
-  const message = detail || workspaceMessages[code] || (approval ? 'Для продолжения проверьте разрешения проекта и повторите этап или проверку.' :
+  const message = detail || workspaceMessages[code] ||
+    (reason === 'generation-loop' ? 'В потоке генерации повторяется текст. Варианты восстановления исчерпаны.' :
+      ['same-action-repeated', 'action-cycle'].includes(reason) ? 'Обнаружен цикл повторных действий инструментов.' : null) || (approval ? 'Для продолжения проверьте разрешения проекта и повторите этап или проверку.' :
     code === 'PROJECT_PLAN_EXISTS' ? 'В чате уже есть план. Продолжите его или отмените в панели «План проекта», чтобы начать новый.' :
     operation === 'baseline.read' && code === 'ENOENT' ? 'Объявленный входной файл отсутствует.' :
     operation === 'baseline.read' && code === 'ACCESS_DENIED' ? 'Чтение входного файла запрещено политикой проекта.' :
