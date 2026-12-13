@@ -57,7 +57,7 @@ test('retry, replan, persisted reconstruction, approval and cancellation', async
   let snapshot = progressSnapshot(reopened.get(convId));
   assert.equal(snapshot.percent, 50);
   assert.equal(snapshot.stages[1].status, 'approval');
-  assert.equal(snapshot.errors.length, 2);
+  assert.deepEqual(snapshot.errors.map(item => item.error), ['Временная ошибка']);
   reopened.edit(convId, { tasks: [...plan.tasks, stage('third', { weight: 2 })] });
   snapshot = progressSnapshot(reopened.get(convId));
   assert.equal(snapshot.percent, 25);
