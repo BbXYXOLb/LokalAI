@@ -35,27 +35,27 @@ function computeTiming(usage, ms) {
   return tokPerSec;
 }
 
-// Нормализация tool_calls (non-stream): [{ id, type:'function', function:{name,arguments} }].
-// arguments может быть JSON-строкой — парсим в объект (не удалось — строка).
-function normalizeToolCalls(raw) {
-  if (!Array.isArray(raw)) return null;
+// Decode once for both transports. A broken sibling invalidates the batch.
+function normalizeToolCalls(raw, originalName) {
+  if (raw == null || Array.isArray(raw) && !raw.length) return null;
+  if (!Array.isArray(raw) || raw.length > 256) return false;
+  const ids = new Set();
   const out = [];
   for (const tc of raw) {
-    if (!tc || !tc.function || !tc.function.name) continue;
-    let args = tc.function.arguments;
+    const fn = tc?.function;
+    if (typeof fn?.name !== 'string' || !fn.name.trim() || tc.type && tc.type !== 'function') return false;
+    if (tc.id && (typeof tc.id !== 'string' || ids.has(tc.id))) return false;
+    if (tc.id) ids.add(tc.id);
+    let args = fn.arguments;
     if (typeof args === 'string') {
-      try {
-        args = JSON.parse(args);
-      } catch (e) {
-        /* оставляем строкой */
-      }
+      try { args = JSON.parse(args); } catch { return false; }
     }
-    out.push({ id: tc.id || null, name: String(tc.function.name), arguments: args === undefined ? {} : args === null ? 'null' : args });
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
+    out.push({ id: tc.id || null, name: originalName(fn.name), arguments: args });
   }
-  return out.length ? out : null;
+  return out;
 }
 
-// Hosted providers typically restrict function names to alphanumerics, '_' and '-'.
 function completionRequest(messages, opts, stream) {
   const target = opts.provider;
   const engine = eng();
@@ -153,7 +153,8 @@ async function rawChatComplete(messages, opts = {}) {
       const content = typeof msg.content === 'string' ? msg.content : '';
       const reasoning = msg.reasoning_content || msg.reasoning || '';
       const usage = data.usage || null;
-      resolve({ content, reasoning, usage, finishReason: opts.detectRepetition && (repeated(content) || repeated(reasoning) || (Array.isArray(msg.tool_calls) && msg.tool_calls.some((call) => repeated(call?.function?.arguments)))) ? 'repetition' : choice?.finish_reason, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: normalizeToolCalls(msg.tool_calls)?.map((call) => ({ ...call, name: originalName(call.name) })) || null, raw: data });
+      const calls = normalizeToolCalls(msg.tool_calls, originalName);
+      resolve({ content, reasoning, usage, finishReason: calls === false || choice?.finish_reason === 'tool_calls' && !calls ? 'incomplete-tool-call' : opts.detectRepetition && (repeated(content) || repeated(reasoning) || (Array.isArray(msg.tool_calls) && msg.tool_calls.some((call) => repeated(call?.function?.arguments)))) ? 'repetition' : choice?.finish_reason, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: calls || null, raw: data });
     };
     const req = transport.request(
       url,
@@ -280,23 +281,8 @@ function rawChatStream(messages, opts = {}) {
       loopChannel = channel;
       requestController.abort();
     }
-    const finalizeToolCalls = () => {
-      if (!toolCallsAcc) return null;
-      const out = [];
-      for (const slot of toolCallsAcc) {
-        if (!slot || !slot.name) continue;
-        let args = slot.arguments;
-        if (typeof args === 'string') {
-          try {
-            args = JSON.parse(args);
-          } catch (err) {
-            /* оставляем строкой */
-          }
-        }
-        out.push({ id: slot.id, name: originalName(slot.name), arguments: args === undefined ? {} : args === null ? 'null' : args });
-      }
-      return out.length ? out : null;
-    };
+    let corrupt = false;
+    let decoded = null;
     const finish = (err, extra) => {
       if (settled) return;
       settled = true;
@@ -320,7 +306,7 @@ function rawChatStream(messages, opts = {}) {
               reasoning,
               usage,
               serverTimings,
-              toolCalls: finalizeToolCalls(),
+              toolCalls: decoded || null,
               finishReason,
               timing: { ms: Date.now() - t0, tokPerSec: computeTiming(usage, Date.now() - t0), ttft: firstTokenAt ? firstTokenAt - t0 : null },
             },
@@ -369,9 +355,10 @@ function rawChatStream(messages, opts = {}) {
             if (!line.startsWith('data:')) continue;
             const dataStr = line.slice(5).trim();
             if (doneMarker) continue;
+            if (!dataStr) continue;
             if (dataStr === '[DONE]') { terminalFrame = doneMarker = true; continue; }
             let evt;
-            try { evt = JSON.parse(dataStr); } catch { continue; }
+            try { evt = JSON.parse(dataStr); } catch { corrupt = true; continue; }
             try {
               if (evt.error) {
                 const status = evt.error.status ?? evt.error.code;
@@ -408,24 +395,34 @@ function rawChatStream(messages, opts = {}) {
                 content += delta;
                 if (opts.onDelta) opts.onDelta(delta, content);
               }
-              // tool_calls по дельтам: index + фрагменты name/arguments.
+              if (d.tool_calls != null && !Array.isArray(d.tool_calls)) corrupt = true;
               if (Array.isArray(d.tool_calls)) {
                 if (d.tool_calls.length && firstTokenAt == null) firstTokenAt = Date.now();
-                for (const t of d.tool_calls) {
-                  if (!t) continue;
-                  const idx = t.index != null ? t.index : 0;
-                  if (!Number.isInteger(idx) || idx < 0 || idx > 255) { finishReason = 'incomplete-tool-call'; continue; }
-                  if (!toolCallsAcc) toolCallsAcc = [];
-                  if (!toolCallsAcc[idx]) toolCallsAcc[idx] = { id: null, name: '', arguments: '' };
-                  const slot = toolCallsAcc[idx];
-                  if (t.id) slot.id = t.id;
-                  if (t.function) {
-                    if (t.function.name) slot.name += t.function.name;
-                    if (typeof t.function.arguments === 'string') {
-                      if (feed('tool:' + idx, t.function.arguments)) return;
-                      slot.arguments += t.function.arguments;
-                    }
+                for (const [position,t] of d.tool_calls.entries()) {
+                  const known = t?.id ? toolCallsAcc?.findIndex(slot => slot?.id === t.id) : -1;
+                  const idx = t?.index ?? (known >= 0 ? known : position);
+                  if (t?.index == null && !t?.id && toolCallsAcc?.length > 1 && d.tool_calls.length !== toolCallsAcc.length) {
+                    corrupt = true; continue;
                   }
+                  if (!t || !Number.isInteger(idx) || idx < 0 || idx > 255 || t.type && t.type !== 'function') {
+                    corrupt = true; continue;
+                  }
+                  toolCallsAcc ??= [];
+                  const slot = toolCallsAcc[idx] ??= { id: null, function: { name: '', arguments: '' } };
+                  if (t.id && slot.id && t.id !== slot.id) corrupt = true;
+                  if (t.id) slot.id = t.id;
+                  const fn = t.function;
+                  if (!fn) continue;
+                  if (fn.name != null && typeof fn.name !== 'string') corrupt = true;
+                  else if (fn.name && fn.name !== slot.function.name) slot.function.name += fn.name;
+                  if (fn.arguments === undefined || fn.arguments === '') continue;
+                  if (typeof slot.function.arguments !== 'string') { corrupt = true; continue; }
+                  if (typeof fn.arguments === 'string') {
+                    if (feed('tool:' + idx, fn.arguments)) return;
+                    slot.function.arguments += fn.arguments;
+                  } else if (fn.arguments && typeof fn.arguments === 'object' && !Array.isArray(fn.arguments) && !slot.function.arguments) {
+                    slot.function.arguments = fn.arguments;
+                  } else corrupt = true;
                 }
               }
               if (evt.usage) usage = evt.usage;
@@ -446,7 +443,9 @@ function rawChatStream(messages, opts = {}) {
           for (const [channel, detector] of detectors) {
             if (detector.finish()) { stopLoop(channel); return; }
           }
-          if (toolCallsAcc && (finishReason === 'incomplete-tool-call' || !terminalFrame || Array.from(toolCallsAcc).some((slot) => !slot?.name))) {
+          decoded = normalizeToolCalls(toolCallsAcc, originalName);
+          if (corrupt || decoded === false || toolCallsAcc && !terminalFrame || finishReason === 'tool_calls' && !decoded ||
+              buffer.trim().startsWith('data:') && buffer.trim() !== 'data: [DONE]') {
             finish(null, { toolCalls: null, finishReason: 'incomplete-tool-call' });
           } else if (!terminalFrame) {
             finish(transportError('LLM_STREAM_CLOSED', 'Поток модели завершился без финального события'));

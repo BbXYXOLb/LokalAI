@@ -156,7 +156,10 @@ window.WorkspaceTelemetry = (() => {
       if (item.kind === 'retry') return 'Повтор запроса' + (number(item.attempt) ? ' ' + item.attempt : '');
       if (item.kind === 'limit') return 'Увеличен лимит шагов';
       if (item.kind === 'plan') return 'План выполнения';
-      return 'Действие агента';
+      if (item.kind === 'catalog') return 'Доступные инструменты · ' + (item.names?.length ?? '—');
+      if (item.kind === 'catalog-wire') return 'Инструменты запроса · ' + (item.adapter || 'API') + ' · ' + (item.names?.length ?? '—');
+      if (item.kind === 'strategy-recovery') return 'Смена стратегии';
+      return item.name || item.kind || 'Событие без метаданных';
     }
 
     function updateCard(node, item) {
@@ -170,6 +173,7 @@ window.WorkspaceTelemetry = (() => {
     function drawDetails(node, item) {
       const body = node.body;
       body.replaceChildren();
+      if (Array.isArray(item.names)) body.append(element('pre', '', item.names.join(', ')));
       if (item.description) body.append(element('p', 'muted', item.description));
       if (item.at) body.append(element('p', 'muted', new Date(item.at).toLocaleTimeString('ru')));
       if (item.kind === 'compression') body.append(element('p', '', fmt(item.before) + ' → ' + fmt(item.after) + ' токенов (оценка)'));

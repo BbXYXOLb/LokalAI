@@ -209,6 +209,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
         });
       }
       if (step.kind === 'limit-raised') limit = step.to;
+      if (step.kind === 'strategy-recovery') event(step.kind, { step: step.step, name: step.origin });
       if (step.kind === 'retry') event('retry', { step: step.step, attempt: step.attempt, channel: step.channel, error: step.error });
       if (step.kind === 'compression') event('compression', { before: step.before, after: step.after });
       if (step.kind === 'limit-raised') event('limit', { from: step.from, limit });
@@ -259,7 +260,10 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           const tool = registry.get(name);
           if (tool) {
             const issue = require('../core/tools/contracts').argumentIssue(tool, args);
-            if (issue) return issue;
+            if (issue) {
+              event('tool', { name, state:'denied', code:issue.code, result:issue.error, step:calls, limit });
+              return issue;
+            }
           }
           const description = redactText(tool?.description).slice(0, 1200);
           const delegation = name.startsWith('delegate.');

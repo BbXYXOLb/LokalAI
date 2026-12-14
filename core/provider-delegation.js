@@ -64,7 +64,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     });
   }
 
-  async function request(target, text, { signal, stream = false, review = false, instruction, onDelta, onReasoningDelta } = {}) {
+  async function request(target, text, { signal, stream = false, review = false, instruction, onDelta, onReasoningDelta, planning = false } = {}) {
     const started = Date.now();
     const count = stats.get(target.id) || { requests: 0, tokens: null };
     stats.set(target.id, { ...count, requests: count.requests + 1 });
@@ -101,7 +101,8 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
         { role: 'user', content: clean(text, keys) },
       ];
       const reply = await (stream ? client.chatStream : client.chatComplete)(messages, {
-        provider: target, signal: combined, maxTokens, timeoutMs: 90000,
+        provider: target, signal: combined,
+        maxTokens: planning ? Math.min(8192, Math.max(maxTokens, providerContext(target) - estimateTokens(messages) - 128)) : maxTokens, timeoutMs: 90000,
         onDelta: safeStream(onDelta), onReasoningDelta: safeStream(onReasoningDelta),
       });
       if (combined.aborted || reply.aborted) throw new Error('aborted');
@@ -110,7 +111,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
       const previous = stats.get(target.id);
       stats.set(target.id, { ...previous, status: 'Подключён', lastError: null, durationMs: Date.now() - started,
         tokens: Number.isSafeInteger(tokens) && tokens >= 0 ? (previous.tokens ?? 0) + tokens : previous.tokens });
-      return { provider: target.id, model: target.model, content: clean(reply.content, keys),
+      return { provider: target.id, model: target.model, content: clean(reply.content, keys), finishReason: reply.finishReason,
         reasoning: typeof reply.reasoning === 'string' ? clean(reply.reasoning, keys) : '',
         usage: Number.isSafeInteger(tokens) && tokens >= 0 ? { total_tokens: tokens } : null,
         timing: { ms: Date.now() - started } };
@@ -260,7 +261,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
       tools, sendWorker,
       async plan(provider, text) {
         const { target, input } = await claim(provider, text, maxTextBytes);
-        return request(target, input, { signal });
+        return request(target, input, { signal, planning: true });
       },
       count: () => count,
       takeUpdates: () => db.prepare(`SELECT id AS task_id, provider, status FROM provider_tasks

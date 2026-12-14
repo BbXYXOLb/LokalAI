@@ -132,6 +132,7 @@ function createTerminalTools(opts = {}) {
       name: 'terminal.run',
       commandError: args => inspectDev(args, 'terminal.run'),
       description: 'Выполнить одну команду в shell (cmd на Windows, bash в Linux-WSL). Команда одноразовая, не интерактивная. cwd по умолчанию — песочница.',
+      example: { cmd: 'node --version', cwd: '.' },
       inputSchema: {
         type: 'object',
         properties: {
