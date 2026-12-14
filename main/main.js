@@ -1509,7 +1509,6 @@ function registerIpc() {
         userText = routed.text;
       }
       const conversationOnly = payload.projectQuestion || !routed && chatIntent(userText) === 'conversation';
-      if (store && convId && userText && !conversationOnly) deleteAgentResume(convId);
       const cfg = config.getConfig();
       const profile = payload.profile;
       const gen = generation.resolve(cfg, profile, provider ? providerContext(provider) : currentSlotContext, remoteSafe);
@@ -1566,7 +1565,13 @@ function registerIpc() {
         }
         const prompt = splitAt < msgs.length ? String((msgs[splitAt] && msgs[splitAt].content) || userText) : userText;
         const history = msgs.slice(0, splitAt);
-        const r = await runAgentTurn({ convId, prompt, history, remoteSafe, provider, controller, activity, profile, modelLabel });
+        // Only a new executor may supersede a paused agent. Plain chat and
+        // direct provider replies leave both checkpoint and SQLite owner intact.
+        const execute = turn => {
+          if (store && convId) deleteAgentResume(convId);
+          return runAgentTurn({ convId, prompt, history, remoteSafe, provider, controller, activity:turn, profile, modelLabel });
+        };
+        const r = remoteSafe || !projectOrchestration ? await execute(activity) : await trackedTurn(convId, null, execute);
         // Слияние: сжатие контекста ДО запроса (шаг 2) + сжатие внутри цикла.
         if (r && compression.did) {
           if (!r.compression) r.compression = { did: true, before: 0, after: 0 };
@@ -1873,9 +1878,7 @@ function registerIpc() {
           savedRun.goal === last.content && savedRun.planningAttempts?.length) {
         return await telegramGate.gate(() => fallbackAgent(savedRun, controller, payload, last), { signal: controller.signal });
       }
-      const handle = () => remoteSafe || !projectOrchestration || (savedRun?.tasks.length && !['done', 'cancelled'].includes(savedRun.status))
-        ? chatSendHandler(payload, controller, convId, remoteSafe, routed)
-        : trackedTurn(convId, null, activity => chatSendHandler(payload, controller, convId, remoteSafe, routed, activity));
+      const handle = () => chatSendHandler(payload, controller, convId, remoteSafe, routed);
       const r = (routed ? routed.id !== 'local' : useRemoteChat(remoteSafe)) ? await handle() : await telegramGate.gate(handle, { signal: controller.signal });
       lastChatResult = r; // Phase 4: --agent-verify читает результат на main-стороне
       return r;

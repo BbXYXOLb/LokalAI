@@ -360,6 +360,7 @@ async function main() {
     const checkpointPath = path.join(copy, 'data', 'agent-resume', waiting.convId + '.json');
     const checkpoint = JSON.parse(await fs.readFile(checkpointPath, 'utf8'));
     assert.equal(checkpoint.reason, 'approval-required');
+    assert.ok(checkpoint.runtimeId, 'У приостановленной задачи должен быть владелец');
     assert.equal(checkpoint.history.at(-1).tool_call_id, 'waiting-1');
     await page.locator('#input').fill('Привет');
     await page.locator('#btn-send').click();
@@ -370,6 +371,7 @@ async function main() {
     await page.locator('#btn-send').click();
     await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.startsWith('Готово'));
 
+    await assert.rejects(fs.access(checkpointPath), { code: 'ENOENT' });
     await page.locator('#btn-conv-new').click();
     await page.getByText('Чем помочь?').waitFor();
     const vpn = path.join(copy, 'NarodnyVPN');
