@@ -302,3 +302,115 @@ test('SQLite — точка продолжения и ревизия запис�
   assert.throws(()=>next.checkCommand(convId,{...old,id:'other'},true),{code:'STALE_RUNTIME'});
   assert.equal(next.checkCommand(convId,old,true).runtimeRevision,plan.runtimeRevision);
 });
+
+test('отказ сохраняется без аргументов при рестарте, смена политики возвращает вызов обычной проверке', async t => {
+  const {store,convId,reopen} = setup(t);
+  const owner = {id:'paused',convId,lane:'chat',tasks:[],status:'paused'};
+  let attempts = 0;
+  const args = {text:'confidential',path:'x'};
+  const deny = () => { attempts++; return {ok:false,code:'TOOL_DENIED',error:'confidential'}; };
+  const first = actionJournal({owner,save:()=>store.commitRuntime(owner),policy:()=>'strict'});
+  const refusal = await first.invoke('sample.save',args,deny);
+  const db = reopen();
+  const next = db.getAgentRun(convId);
+  assert.doesNotMatch(JSON.stringify(next),/confidential/);
+  let rights = 'strict';
+  const restored = actionJournal({owner:next,save:()=>db.commitRuntime(next),policy:()=>rights});
+  const repeated = await restored.invoke('sample.save',args,deny);
+  assert.equal(repeated.actionId,refusal.actionId);
+  assert.equal(repeated.source,'permission');
+  assert.equal(attempts,1);
+  await restored.invoke('sample.save',{...args,path:'y'},deny);
+  rights = 'confirm';
+  await restored.invoke('sample.save',args,deny);
+  assert.equal(attempts,3);
+});
+
+test('неизвестный результат не становится успехом и не повторяется в соседнем этапе', async () => {
+  let calls = 0;
+  const first = {}, second = {};
+  const tool = {name:'sample.submit',arguments:{value:1}};
+  for (const owner of [first,second]) {
+    let n=0;
+    const agent = createAgent({
+      actions:{owner,save(){},peers:[first,second]},
+      llm:{chatComplete:async()=>++n===1 ? {toolCalls:[tool]} : {content:'Готово'}},
+      tools:{openai:()=>[],call:()=>{calls++;return {ok:true,result:{status:'uncertain'}};}},
+    });
+    const answer = await agent.run({prompt:'Передай результат'});
+    assert.equal(answer.ok,false);
+    assert.equal(answer.reason,'effect-unknown');
+    assert.equal(answer.steps.find(s=>s.kind==='tool').actionId,first.actions[0].id);
+  }
+  assert.equal(first.actions[0].state,'unknown');
+  assert.equal(calls,1);
+});
+
+test('поздние события планирования, подготовки, проверки и интеграции не создают ревизий',async t=>{
+  const {store,convId} = setup(t);
+  const callbacks = [];
+  const engine = createOrchestrator({store,
+    plan(run,signal,save){callbacks.push(save);return {tasks:[fixture.tasks[0]]};},
+    prepare(run,task,signal,probes,save){callbacks.push(save);},
+    baseline:()=>({}), execute:()=>({progress:true}),
+    verify(run,task,reply,signal,save){callbacks.push(save);return {};},
+    integrate(run,signal,save){callbacks.push(save);return {};},
+  });
+  await engine.start({convId,goal:'Проверить документ',providers:[],config:settings()});
+  const run = await engine.resume(convId);
+  assert.equal(run.status,'done');
+  assert.ok(callbacks.length>=4);
+  const revision = run.runtimeRevision;
+  for (const callback of callbacks) callback();
+  assert.equal(engine.get(convId).runtimeRevision,revision);
+});
+
+test('проверка этапа и интеграция выполняют реальную команду с квитанциями без повторного запуска после восстановления', async t=>{
+  const {store,convId,workspaceId,root,permissions} = setup(t);
+  permissions.set(workspaceId,{read:true,list:true,terminal:true,edit:true,create:true});
+  const scope = permissions.scope(workspaceId);
+  const cmd = 'node --check probe.js';
+  const file = 'probe.js';
+  const content = 'const ok = true;';
+  fs.writeFileSync(path.join(root,file),content);
+  const registry = require('../core/tools').buildTools({}, {scope});
+  scope.rememberCommand(registry.get('terminal.run').safeCommand({cmd,cwd:root}).key,'session');
+  const workspace = require('../main/workspace').createWorkspace({emit(){},getWindow:()=>assert.fail('окно согласования')});
+  const calls = [];
+  const engine = createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,providers:()=>({}),
+    tools(id,tools,signal,scope,unattended,observe) {
+      const api = workspace.turn(id,observe).tools(tools,signal,scope,true,true,unattended);
+      return {...api,call(name,args){calls.push(name);return api.call(name,args);}};
+    },
+    model:{local(messages,opts) {
+      if (!opts.tools) return {content:fenced({tasks:[{id:'check',priority:2,title:'Проверка',goal:'Проверь файл',model:'local',
+        files:[file],artifacts:[file],criteria:[{type:'javascript',path:file},{type:'test'}],dependencies:[]}]})};
+      return {content:'Готово'};
+    }}});
+  await engine.start({convId,workspaceId,root,goal:'Проверь файл',providers:[],config:settings({testCommand:cmd})});
+  const result = await engine.resume(convId);
+  assert.equal(result.status,'done',JSON.stringify([result.errors,result.integration,result.tasks[0].error,calls]));
+  const task = result.tasks[0];
+  assert.equal(task.result.checks.find(c=>c.type==='test').actionId,task.actions[0].id);
+  assert.equal(task.actions[0].state,'completed');
+  assert.equal(result.actions[0].state,'completed');
+  assert.deepEqual(calls,['terminal.run','terminal.run']);
+  await engine.resume(convId);
+  assert.equal(calls.length,2);
+});
+
+test('сбой между успешным действием и записью истории не вызывает повторную отправку',async t=>{
+  const {store,convId,reopen} = setup(t);
+  const owner = {id:'chat',convId,lane:'chat',tasks:[],status:'running'};
+  const log = actionJournal({owner,checkpointed:true,save:()=>store.commitRuntime(owner)});
+  const call = await log.invoke('sample.send',{id:42},()=>({ok:true}));
+  assert.throws(()=>log.checkpoint(()=>{throw Error('SQLITE_BUSY');}),/SQLITE_BUSY/);
+  const db = reopen();
+  const restored = db.getAgentRun(convId);
+  const next = actionJournal({owner:restored,checkpointed:true,save:()=>db.commitRuntime(restored)});
+  next.checkpoint(()=>db.commitRuntime(restored));
+  const reply = await next.invoke('sample.send',{id:42},()=>assert.fail('повторная отправка'));
+  assert.equal(reply.code,'EFFECT_UNKNOWN');
+  assert.equal(reply.actionId,call.actionId);
+  assert.equal(restored.actions.length,1);
+});

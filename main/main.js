@@ -360,7 +360,7 @@ function stepSummary(s) {
 
 // Причины остановки, при которых задачу можно продолжить.
 function isResumableReason(reason) {
-  return reason === 'max-steps' || reason === 'output-limit' || reason === 'workspace-permission' || reason === 'approval-required' || reason === 'generation-loop' || reason === 'semantic-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
+  return reason === 'effect-unknown' || reason === 'max-steps' || reason === 'output-limit' || reason === 'workspace-permission' || reason === 'approval-required' || reason === 'generation-loop' || reason === 'semantic-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
 }
 
 function dialogueTaskData({ convId, scope } = {}) {
@@ -486,7 +486,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     let strategyState = restoredStrategy;
     const ag = agentMod.createAgent({
       llm: { chatComplete: callAgentModel }, actions: activity.actions && { ...activity.actions,
-        policy: () => JSON.stringify([scope?.id, scope?.permissions?.(), scope?.terminalPolicy?.(), scope?.devImage?.(), scope?.devOnline?.()]) },
+        policy: name => require('../core/action-journal').policyKey(scope, [view.hash,view.decisions[name]]) },
       tools: { ...api, openai: () => view.schemas, call(name, args) {
         if (view.names.includes(name)) return api.call(name, args);
         const reason = view.decisions[name];
@@ -628,7 +628,8 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     } else {
       let stopText;
       if (r.reason === 'generation-loop') stopText = 'зацикливание генерации';
-      if (r.reason === 'semantic-loop') stopText = r.error || 'Повтор безрезультатной стратегии, данные сохранены';
+      else if (r.reason === 'effect-unknown') stopText = r.error;
+      else if (r.reason === 'semantic-loop') stopText = r.error || 'Повтор безрезультатной стратегии, данные сохранены';
       else if (r.reason === 'approval-required') stopText = r.error;
       else if (r.reason === 'workspace-permission') stopText = r.error || 'доступ к рабочей директории отклонён';
       else if (r.reason === 'output-limit') stopText = 'достигнут лимит выходных токенов';

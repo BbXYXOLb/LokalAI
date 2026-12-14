@@ -60,6 +60,9 @@ function toolFailure(error) {
 
 function outcome(receipt) {
   const result = receipt.result;
+  if (result?.uncertain === true || result?.status === 'uncertain') {
+    receipt = { ...receipt, ok:false, code:'EFFECT_UNKNOWN', error:'Исход операции неизвестен. Сверьте результат перед продолжением.' };
+  }
   const failed = receipt.ok && (result?.timeout === true || typeof result?.exit === 'number' && result.exit !== 0 || result?.exit === null && !!result.reason);
   const ok = receipt.ok && !failed;
   const code = receipt.code || (ok ? 'OK' : failed ? result.timeout ? 'COMMAND_TIMEOUT' : 'COMMAND_FAILED' : 'TOOL_ERROR');

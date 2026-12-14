@@ -180,8 +180,14 @@ function createAgent(opts = {}) {
     let lastCompressionAttempt = -Infinity;
     const { refusalKey } = require('./task-blockers');
     const refusedApprovals = new Set();
-    let pendingApproval;
-    const journal = opts.actions && require('./action-journal').actionJournal(opts.actions);
+    let pendingApproval, uncertain;
+
+    const journal = opts.actions && require('./action-journal').actionJournal({ ...opts.actions, checkpointed:!!opts.onCheckpoint });
+    const checkpoint = () => {
+      if (!opts.onCheckpoint) return;
+      if (journal) journal.checkpoint(() => opts.onCheckpoint(messages));
+      else opts.onCheckpoint(messages);
+    };
     const runtimeFailures = new Set();
     const strategies = opts.strategies && require('./agent-strategies').createStrategies(opts.strategies);
     const recoverStrategy = (origin, schemas) => {
@@ -211,7 +217,7 @@ function createAgent(opts = {}) {
         reason === 'max-steps' ||
         reason === 'output-limit' ||
         reason === 'workspace-permission' ||
-        reason === 'approval-required' ||
+        reason === 'effect-unknown' || reason === 'approval-required' ||
         reason === 'generation-loop' || reason === 'semantic-loop' ||
         reason === 'same-action-repeated' ||
         reason === 'action-cycle' ||
@@ -285,7 +291,7 @@ function createAgent(opts = {}) {
         return finish(lastContent, 'llm-error', new Error('Входной бюджет исчерпан; сократите историю или увеличьте контекст'));
       }
       // Optional durable checkpoint for alternate interfaces (complete protocol messages only).
-      if (llmCalls === 0 && opts.onCheckpoint) opts.onCheckpoint(messages);
+      if (llmCalls === 0) checkpoint();
       let res;
       let repair = false;
       let loopAttempt = 0;
@@ -393,6 +399,7 @@ function createAgent(opts = {}) {
           opts.onUpdateIteration?.();
           continue;
         }
+        if (uncertain) return finish(res.content, 'effect-unknown', uncertain);
         if (pendingApproval) return finish(res.content, 'approval-required', pendingApproval);
         if (nextAction) {
           if (res.content) messages.push({ role: 'assistant', content: res.content });
@@ -470,8 +477,13 @@ function createAgent(opts = {}) {
         }
         call = outcome(call);
         journal?.finish(action, call);
+        if (call.code === 'EFFECT_UNKNOWN') uncertain = Object.assign(new Error(call.error), {
+          code:call.code, blocker:{ code:call.code, reason:call.error, tool:name, settings:'project-plan',
+            action:'Сверьте фактический результат и уточните оставшуюся задачу.' }
+        });
+        const actionId = action?.entry?.id || action?.prior;
         if (call.phase === 'runtime') runtimeFailures.add(name);
-        else strategies?.report(name, args, call);
+        else if (!call.repeated && call.code !== 'EFFECT_UNKNOWN') strategies?.report(name, args, call, actionId);
         if (!call.ok && call.recoverable) {
           call = { ...call, repair: call.phase === 'policy' ? 'Соблюдай область записи. Используй разрешённую альтернативу.' : 'Исправь вызов по примеру, сохрани цель и свои пути. Не повторяй ошибочные аргументы.' };
         }
@@ -479,7 +491,7 @@ function createAgent(opts = {}) {
         if (content.length > maxToolResultChars) {
           const result = call.result;
           const preview = (value) => typeof value === 'string' ? truncateForModel(value, Math.floor(maxToolResultChars / 5)) : undefined;
-          content = JSON.stringify({ ok: call.ok, phase: call.phase, code: call.code, error: preview(call.error), truncated: true, example: call.example, recoverable: call.recoverable,
+          content = JSON.stringify({ ok: call.ok, phase: call.phase, source:call.source, code: call.code, error: preview(call.error), truncated: true, example: call.example, recoverable: call.recoverable,
             ...(result?.jobId ? { result: { jobId: result.jobId, exit: result.exit, category: result.category, logTruncated: result.logTruncated,
               reason: result.reason, stdout: preview(result.stdout), stderr: preview(result.stderr) } } :
               { preview: preview(content) }) });
@@ -500,7 +512,7 @@ function createAgent(opts = {}) {
           name,
           args,
           ok: call.ok,
-          code: call.code, phase: call.phase, source: call.source, actionId: action?.entry?.id, recoverable: call.recoverable,
+          code: call.code, phase: call.phase, source: call.source, actionId, repeated:!!call.repeated, recoverable: call.recoverable,
           result: call.result ?? call.error,
           guard: v,
           ms: Date.now() - started,
@@ -533,7 +545,7 @@ function createAgent(opts = {}) {
         const verdicts = await Promise.all(modelToolCalls.map((_, ti) => runTool(ti)));
         if (signal && signal.aborted) return finish(null, 'aborted');
         messages.push(...verdicts.map((result) => result.message));
-        if (opts.onCheckpoint) opts.onCheckpoint(messages);
+        checkpoint();
         const approval = verdicts.find((verdict) => verdict.approval);
         if (approval) pendingApproval = approval.approval;
         else if (verdicts.some((verdict) => verdict.succeeded)) pendingApproval = null;
@@ -553,12 +565,12 @@ function createAgent(opts = {}) {
           if (approval) pendingApproval = approval;
           else if (succeeded) pendingApproval = null;
           messages.push(message);
-          if (ti === toolCalls.length - 1 && opts.onCheckpoint) opts.onCheckpoint(messages);
+          if (ti === toolCalls.length - 1) checkpoint();
           if (!v.ok || denied || waiting) {
             for (const skipped of modelToolCalls.slice(ti + 1)) {
               messages.push({ role: 'tool', tool_call_id: skipped.id, content: (denied || waiting) ? 'Вызов пропущен: доступ отклонён.' : 'Вызов пропущен защитой от повторов.' });
             }
-            if (opts.onCheckpoint && ti !== toolCalls.length - 1) opts.onCheckpoint(messages);
+            if (ti !== toolCalls.length - 1) checkpoint();
             if (waiting) return finish(lastContent, 'approval-required', waiting);
             if (denied) return finish(lastContent, 'workspace-permission', denied);
             if (!opts.onRepeatedAction?.()) return finish(lastContent || null, v.reason);

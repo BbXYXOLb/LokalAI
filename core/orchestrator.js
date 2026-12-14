@@ -405,6 +405,15 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     else if (run.lane !== 'chat') store.saveOrchestration(run);
     changed(run.convId);
   };
+  // A callback belongs to one invocation, including checks before/after a stage.
+  // Never allow late events to publish a new revision after that invocation exits.
+  async function tracked(run, invoke) {
+    const owner = active.get(run.convId);
+    let open = true;
+    try {
+      return await invoke(() => { if (open && owner && active.get(run.convId) === owner) save(run); });
+    } finally { open = false; }
+  }
   function stopClock(run, now = Date.now()) {
     if (!run.activeSince) return;
     run.elapsedMs = (run.elapsedMs || 0) + Math.max(0, now - run.activeSince);
@@ -504,7 +513,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       throw error;
     }
     try {
-      const response = await plan(run, signal, () => { if (run.status === 'planning' && active.has(convId)) save(run); });
+      const response = await tracked(run, persist => plan(run, signal, persist));
       signal?.throwIfAborted();
       const validated = validatePlan(response, config, providers, root);
       checkCoverage(run, validated.tasks);
@@ -531,7 +540,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   async function agentTurn(convId, projectId, execute, continuing = false) {
     if (active.has(convId)) throw new Error('Проект уже выполняется');
     const previous = !projectId && store.getAgentRun?.(convId);
-    const run = projectId ? get(convId) : continuing && previous?.status === 'paused' ? previous :
+    const run = projectId ? get(convId) : continuing && ['paused','error'].includes(previous?.status) ? previous :
       { id: randomUUID(), lane:'chat', convId, tasks: [], errors: [], startedAt: Date.now() };
     if (projectId && (run?.id !== projectId || run.tasks.length ||
         !(run.status === 'error' || run.executor === 'agent' && run.status === 'paused'))) {
@@ -551,6 +560,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         run.errors = run.errors.filter(e => e !== run.diagnostic.message);
         delete run.diagnostic;
       }
+      delete run.waitingForApproval;
       run.executor = 'agent';
       run.status = 'running';
       run.activeSince = Date.now();
@@ -568,6 +578,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       stopClock(run);
       delete run.activity;
       if (result?.diagnostic && !result.ok && !result.resumable) run.diagnostic = result.diagnostic;
+      if (result?.stopReason === 'approval-required') run.waitingForApproval = true;
       run.status = result?.aborted || result?.resumable ? 'paused' : result?.ok ? 'answered' : 'error';
       active.delete(convId);
       if (run.runtimeRevision != null || !store.commitRuntime) save(run, undefined, run.status === 'answered' ? null : undefined);
@@ -616,7 +627,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       if (response.finding) task.pendingFinding = response.finding;
       save(run);
       phase = 'stage-verification';
-      const result = await verify(run, task, response, signal, () => save(run));
+      const result = await tracked(run, persist => verify(run, task, response, signal, persist));
       if (cancelled()) return;
       task.result = result;
       delete task.verificationError;
@@ -662,7 +673,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   async function checkBlocked(run, task, signal, probes) {
     if (!prepare) return null;
     try {
-      return await prepare(run, task, signal, probes, () => save(run));
+      return await tracked(run, persist => prepare(run, task, signal, probes, persist));
     } catch (error) {
       signal?.throwIfAborted();
       return error.blocker || require('./task-blockers').blocker('approval',
@@ -754,7 +765,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     return run;
   }
 
-  async function resume(convId, signal, expected) {
+  async function resume(convId, signal = new AbortController().signal, expected) {
     if (active.has(convId)) throw new Error('Проект уже выполняется');
     const run = checkCommand(convId, expected);
     if (!run?.tasks.length || run.status === 'cancelled') throw new Error('Нет плана для продолжения');
@@ -808,7 +819,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
             task.status = canRetry(run, task) ? 'pending' : 'blocked';
             continue;
           }
-          const result = await verify(run, task, { progress: true, finding: task.pendingFinding }, signal, () => save(run));
+          const result = await tracked(run, persist => verify(run, task, { progress: true, finding: task.pendingFinding }, signal, persist));
           if (signal?.aborted) break;
           task.result = result;
           delete task.pendingFinding;
@@ -868,7 +879,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           continuationTried = true;
           try {
             if (run.tasks.length >= run.config.maxTasks) throw new Error('В бюджете плана нет места для этапа выполнения.');
-            const response = await plan(run, signal, () => save(run), { discovery });
+            const response = await tracked(run, persist => plan(run, signal, persist, { discovery }));
             signal?.throwIfAborted();
             const extension = validatePlan(response, { ...run.config, maxTasks: run.config.maxTasks - run.tasks.length }, run.providers, run.root);
             if (extension.tasks.some((task) => task.discovery || run.tasks.some(({ id }) => id === task.id)) ||
@@ -898,7 +909,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           const previousIntegration = run.integration;
           run.integration = { ...previousIntegration, status: 'verifying' };
           save(run);
-          run.integration = { status: 'done', ...await integrate(run, signal, () => save(run)) };
+          run.integration = { status: 'done', ...await tracked(run, persist => integrate(run, signal, persist)) };
         } catch (error) {
           run.integration = { status: 'blocked', code: error.code, blocker: error.blocker, error: String(error.message).slice(0, 400) };
         }

@@ -50,7 +50,9 @@ window.TaskProgress = (() => {
     const active = progress.stages.find(s => s.activity?.kind === 'approval') ||
       progress.stages.find(s => s.activity || ['running', 'verifying', 'retrying'].includes(s.status));
     const operation = progress.activity?.kind === 'approval' ? progress.activity : active?.activity || progress.activity;
-    box.append(node('span', [showTitle && progress.title.slice(0, 120), statuses[progress.status],
+    box.append(node('span', [showTitle && progress.title?.slice(0, 120),
+      progress.lane === 'chat' && progress.status === 'answered' ? 'Ответ получен' : statuses[progress.status],
+      progress.waiting && !operation && statuses.approval,
       active?.title, action(operation), progress.workspaceWarning, progress.percent != null && progress.percent + '%'].filter(Boolean).join(' · ')));
     if (progress.percent != null) box.append(meter(progress.percent));
     return box;
@@ -162,7 +164,7 @@ window.TaskProgress = (() => {
       elements.push(box);
     }
     if (progress.stages.length) elements.push(stages);
-    if (openPlan) elements.push(button);
+    if (openPlan && progress.lane !== 'chat') elements.push(button);
     if (progress.errors.length) {
       const errors = node('details');
       errors.dataset.stage = 'errors';
