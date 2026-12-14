@@ -46,7 +46,13 @@ async function main() {
     let delta, finish;
     let totalTokens = 150;
     const user = msg.messages.findLast(({ role }) => role === 'user');
-    if (!msg.tools && user.content.includes('Разбей исходную цель')) {
+    if (!msg.tools && user.content.startsWith('Исправь только поле ')) {
+      planning.push(user.content);
+      assert.doesNotMatch(user.content, /Разбей исходную цель/);
+      delta = { content: JSON.stringify({ field:'tasks[0].criteria[0].path',
+        value:user.content.includes(fallbackGoal) ? 'исходники/запрещено.txt' : firstFile }) };
+      finish = 'stop';
+    } else if (!msg.tools && user.content.includes('Разбей исходную цель')) {
       planning.push(user.content);
       const broken = user.content.includes(fallbackGoal) || planning.length === 1;
       const first = { ...tasks[0], files: [path.join(workspaceRoot, 'исходники', 'ocr.txt')], artifacts: [firstFile],
