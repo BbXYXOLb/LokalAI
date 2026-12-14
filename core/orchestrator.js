@@ -85,6 +85,11 @@ function list(value, limit, check, label) {
 }
 
 const { parseModelJson, planObject } = require('./plan-response');
+const maxCriteria = 12;
+const artifactChecks = ['changed', 'contains', 'json', 'javascript', 'records', 'workbook'];
+const criteriaRule = 'criteria — обязательный массив от 1 до ' + maxCriteria + ' объектов. Пустой массив запрещён. ' +
+  'Для каждого пути artifacts нужна проверка с тем же path и type из ' + artifactChecks.join(', ') + '. ' +
+  'Для contains обязателен text. exists проверяет только входы. Для discovery:true единственный критерий {"type":"discovery"}, для внешней консультации — {"type":"advice"}.';
 
 function validatePlan(input, config, providers = [], root) {
   const raw = planObject(input);
@@ -123,7 +128,7 @@ function validatePlan(input, config, providers = [], root) {
       return file;
     }))];
     const criteria = entry.criteria;
-    if (!Array.isArray(criteria) || !criteria.length || criteria.length > 12) throw new PlanValidationError(field + '.criteria', 'Ожидается от 1 до 12 критериев', entry.criteria, 'schema');
+    if (!Array.isArray(criteria) || !criteria.length || criteria.length > maxCriteria) throw new PlanValidationError(field + '.criteria', 'Ожидается от 1 до ' + maxCriteria + ' критериев', entry.criteria, 'schema');
     if (discovery && (!local || files.length || artifacts.length || criteria.length !== 1 || criteria[0]?.type !== 'discovery')) {
       throw new PlanValidationError(field + '.discovery', 'Нужен локальный этап с пустыми files и artifacts и единственным критерием discovery', entry.discovery);
     }
@@ -133,7 +138,7 @@ function validatePlan(input, config, providers = [], root) {
       if (!local && check?.type === 'advice') return { type: 'advice' };
       if (local && ['compile', 'build', 'launch', 'wrapper'].includes(check?.type)) return { type: check.type };
       if (local && check?.type === 'test' && config.testCommand.trim()) return { type: 'test' };
-      if (!local || !check || !['exists', 'changed', 'contains', 'json', 'javascript', 'records', 'workbook'].includes(check.type)) {
+      if (!local || !check || !['exists', ...artifactChecks].includes(check.type)) {
         const reason = check?.type === 'test' ? 'команда тестирования не задана пользователем' : 'неподдерживаемый тип ' + JSON.stringify(check?.type);
         throw new PlanValidationError(label + '.type', 'Критерий этапа ' + entry.id + ': ' + reason, check?.type);
       }
@@ -159,11 +164,11 @@ function validatePlan(input, config, providers = [], root) {
     });
     if (local && !discovery) {
       if (!files.length) throw new PlanValidationError(field + '.files', 'Нужен хотя бы один файл либо этап discovery', entry.files);
-      const unchecked = artifacts.find((file) => !checks.some((check) =>
-        check.path === file && ['changed', 'contains', 'json', 'javascript', 'records', 'workbook'].includes(check.type)));
-      if (unchecked) {
-        const index = entry.artifacts.findIndex((value) => key(planPath(value, root)) === key(unchecked));
-        throw new PlanValidationError(field + '.artifacts[' + index + ']', 'Для артефакта нужен критерий changed, contains, json, javascript, records или workbook', unchecked);
+      const unchecked = artifacts.filter(file => !checks.some(check => check.path === file && artifactChecks.includes(check.type)));
+      if (unchecked.length) {
+        throw Object.assign(new PlanValidationError(field + '.criteria',
+          'Сохрани существующие проверки и добавь критерии для артефактов ' + JSON.stringify(unchecked), criteria),
+          { preserveChecks:true });
       }
     }
     if (!local && (files.length || artifacts.length || checks.length !== 1)) throw new PlanValidationError(field + '.model', 'Внешний этап может вернуть только структурированную рекомендацию', entry.model);
@@ -358,14 +363,15 @@ function plannerPrompt(project, providerIds, hasTestCommand) {
     'Сборочные файлы (JAR, APK, EXE и другие бинарные результаты) должна создавать разрешённая команда проверки. Не записывай их как текст. В artifacts указывай исходники.',
     'Только вспомогательному исследованию без артефактов и контрактов (критерий advice или exists) можно задать optionalResearch — строку с конкретным запасным способом для зависимого локального этапа. Обязательные этапы ТЗ пропускать нельзя.',
     'id уникален, до 64 латинских букв, цифр, _ и -, начинается с буквы или цифры. inputs до 8 строк по 300 символов, decisions до 10 строк по 500. contracts до 12, text в contracts и contains до 500 символов.',
-    'title до 120 символов, priority целое 1–5, goal содержит полную цель этапа, criteria от 1 до 12. Не дублируй всё ТЗ в каждом этапе.',
+    'title до 120 символов, priority целое 1–5, goal содержит полную цель этапа. Не дублируй всё ТЗ в каждом этапе.',
     'weight — относительный вес результата от 1 до 100. Используй больший вес для этапов с более существенным результатом.',
     'Локальные инструменты читают рабочую папку проекта и записывают только перечисленные артефакты. Поддерживаемые проверки: exists, changed, contains (text), json, javascript (синтаксис скрипта). Для создания или изменения используй changed. ',
     'Отдельные критерии без path для явно обязательных результатов: compile (компиляция), build (сборка), wrapper (Gradle Wrapper), launch (запуск). Не заменяй эти проверки наличием исходников. Для документации они не нужны.',
     hasTestCommand ? 'Используй {"type":"test"} для проверки командой, заданной пользователем. Перечисляй в files входы тестирования.' : '',
     'files и artifacts — массивы строк. Каждый путь artifacts и файлового criteria должен совпадать с элементом files того же этапа. Используй относительные пути с /, без .., абсолютных путей, шаблонов и каталогов. criteria — массив объектов type/path, а для contains добавь text.',
     'Для зависимых компонентов укажи contracts: [{kind:"signature"|"data"|"api",path:"файл из files",text:"точный фрагмент исходника"}]. Потребители должны соблюдать эти контракты. Перечисляй в artifacts все файлы, которые план создаёт или меняет.',
-    'В files до 12 конкретных файлов, в artifacts до 8. Каждому artifacts нужен критерий changed, contains, json, javascript, records или workbook для того же пути. Пути пишутся строками и совпадают буквально; например app/src/main/AndroidManifest.xml. Запрещены app/src/** и корневые каталоги.',
+    criteriaRule,
+    'В files до 12 конкретных файлов, в artifacts до 8. Пути пишутся строками и совпадают буквально; например app/src/main/AndroidManifest.xml. Запрещены app/src/** и корневые каталоги.',
     'Для проверяемой количественной цели используй records для массива JSON-объектов: path, key (уникальный ID), required (обязательные поля), target, quantity:minimum/exact/approximate, tolerance. Допуск допустим только для явно приблизительной цели пользователя (до 10%). Записи сохраняются партиями через data.merge. Для итогового XLSX используй workbook.',
     'dependencies — массив существующих id, без ссылки на себя и без циклов. Не используй названия этапов вместо ID.',
     'Если точные файлы ещё неизвестны, верни только локальный этап обследования: discovery:true, files:[], artifacts:[], criteria:[{"type":"discovery"}]. Исполнитель прочитает проект и предложит конкретные пути. После обследования планировщик составит этапы и проверит область записи.',
@@ -1112,4 +1118,4 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   return { get, current, checkCommand, agentTurn, start, resume, edit, modify, projectMessage, increaseBudget, setIntegrationCommand, setProgressLimits, recheck };
 }
 
-module.exports = { legacyToolStop, specification, checkCoverage, settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, requestRoute, projectIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };
+module.exports = { criteriaRule, legacyToolStop, specification, checkCoverage, settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, requestRoute, projectIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };

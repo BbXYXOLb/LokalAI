@@ -414,3 +414,86 @@ test('сбой между успешным действием и записью 
   assert.equal(reply.actionId,call.actionId);
   assert.equal(restored.actions.length,1);
 });
+
+test('nightly.149 — пустая правка и битый JSON не теряют адрес ошибки при смене планировщика', async t => {
+  const {store,convId,workspaceId,root,permissions} = setup(t);
+  const a = {id:'a',title:'Материалы',goal:'Сформировать документы',model:'local',priority:2,
+    dependencies:[],files:['one.txt','two.txt'],artifacts:['one.txt','two.txt'],criteria:[]};
+  const b = {...a,id:'b',dependencies:['a'],files:['end.txt'],artifacts:['end.txt'],
+    criteria:[{type:'changed',path:'end.txt'}]};
+  const field = 'tasks[0].criteria';
+  const prompts = [];
+  const replies = [JSON.stringify({field,value:[]}), '{"field":', fenced({field,value:a.files.map(path=>({type:'changed',path}))})];
+  const engine = createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,
+    providers:()=>({role:'coordinator',autoDelegate:true,providers:[{id:'deepseek'}],maxProviderRequests:1}),
+    tools:(_,registry)=>registry,
+    model:{external:()=>({content:fenced({tasks:[a,b]})}),local(messages,options) {
+      if (options.tools) {
+        const {task} = JSON.parse(messages.find(message=>message.role==='user').content);
+        const index = messages.filter(message=>message.role==='tool').length;
+        const path = task.artifacts[index];
+        return path ? {toolCalls:[{id:task.id+index,name:'fs.write',arguments:{path,content:'result '+path}}]} : {content:'Готово'};
+      }
+      prompts.push(messages[0].content);
+      return {content:replies.shift(),finishReason:'stop'};
+    }}});
+  const run = await engine.start({convId,workspaceId,root,goal:'Подготовь материалы',
+    config:settings({planner:'deepseek',attempts:3}),providers:['deepseek']});
+  assert.equal(run.tasks.length,2,JSON.stringify(run.planningAttempts.map(d=>[d.field,d.error])));
+  assert.deepEqual(run.tasks[0].criteria,a.files.map(path=>({type:'changed',path})));
+  assert.deepEqual(run.tasks[1].dependencies,['a']);
+  assert.deepEqual(run.tasks[1].criteria,b.criteria);
+  assert.deepEqual(run.planningAttempts.map(d=>d.source),['deepseek','local','local','local']);
+  for (const prompt of prompts) {
+    assert.match(prompt,/tasks\[0\]\.criteria/);
+    assert.doesNotMatch(prompt,/Разбей исходную цель/);
+    assert.match(prompt,/от 1 до 12/);
+  }
+  assert.match(prompts[1],/без изменений/);
+  assert.match(prompts[2],/строка 1/);
+  const finished = await engine.resume(convId);
+  assert.deepEqual(finished.tasks.map(task=>task.status),['done','done'],JSON.stringify(finished.errors));
+  for (const file of [...a.artifacts,...b.artifacts]) assert.equal(fs.readFileSync(path.join(root,file),'utf8'),'result '+file);
+});
+
+test('точечная правка пути не меняет соседние критерии, область записи и другие этапы', () => {
+  const {repairTarget,applyRepair} = require('../core/plan-response');
+  const a = fixture.tasks[0];
+  const draft = {tasks:[{...a,criteria:[a.criteria[0],{...a.criteria[1],path:'other.txt'}]},fixture.tasks[1]]};
+  const validate = plan=>validatePlan(plan,settings());
+  let error;
+  assert.throws(()=>validate(draft),e=>{error=e;return e.field==='tasks[0].criteria[1].path';});
+  const target = repairTarget(draft,error);
+  const field = target.field;
+  assert.equal(field,error.field);
+  assert.throws(()=>applyRepair(draft,target,{field:'tasks[0].files',value:['other.txt']}),/только/);
+  assert.throws(()=>applyRepair(draft,target,{field,value:a.files[0],extra:true}),/только/);
+  assert.throws(()=>validate(applyRepair(draft,target,{field,value:'../escape'})), {field});
+  assert.equal(repairTarget(draft,{field:'tasks[0].__proto__.x'}),null);
+  const criteria = [{type:'launch'},{type:'exists',path:a.files[0]}];
+  for (const reply of [{field,value:a.files[0]}, {field:'tasks[0].criteria',value:criteria},
+    {tasks:[{...a,criteria,files:['other.txt'],artifacts:[],goal:'другая цель'}]}]) {
+    const patched = applyRepair(draft,target,reply);
+    const plan = validate(patched);
+    assert.deepEqual(plan.tasks[0].criteria,a.criteria.slice(0,2));
+    assert.deepEqual(patched.tasks[1],fixture.tasks[1]);
+    assert.deepEqual(patched.tasks[0].artifacts,a.artifacts);
+    assert.equal(patched.tasks[0].goal,a.goal);
+    assert.equal(draft.tasks[0].criteria[1].path,'other.txt');
+  }
+});
+
+test('недостающие проверки дополняются без удаления артефактов и принятых критериев', async t => {
+  const {store,convId,workspaceId,root,permissions} = setup(t);
+  const task = {...fixture.tasks[0], criteria:[{type:'launch'}]};
+  const field = 'tasks[0].criteria';
+  const check = {type:'changed',path:task.files[0]};
+  const replies = [{tasks:[task]}, {field,value:[check]}, {field,value:[...task.criteria,check]}];
+  const engine = createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,
+    providers:()=>({}),model:{local:()=>({content:fenced(replies.shift())})}});
+  const run = await engine.start({convId,workspaceId,root,goal:'Подготовь материалы',config:settings({attempts:3}),providers:[]});
+  assert.equal(run.planningAttempts[0].field,field);
+  assert.match(run.planningAttempts[1].error,/Сохрани/);
+  assert.deepEqual(run.tasks[0].criteria,[...task.criteria,check]);
+  assert.deepEqual(run.tasks[0].artifacts,task.artifacts);
+});

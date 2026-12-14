@@ -261,7 +261,8 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
       tools, sendWorker,
       async plan(provider, text) {
         const { target, input } = await claim(provider, text, maxTextBytes);
-        return request(target, input, { signal, planning: true });
+        return request(target, input, { signal, planning: true,
+          instruction: 'Верни только JSON указанной в запросе формы. При адресном исправлении верни только объект field и value.' });
       },
       count: () => count,
       takeUpdates: () => db.prepare(`SELECT id AS task_id, provider, status FROM provider_tasks

@@ -1,5 +1,7 @@
 'use strict';
 
+const { isDeepStrictEqual } = require('node:util');
+
 // Parse exactly one envelope. Never fish a valid nested task out of broken JSON.
 function parseModelJson(input) {
   if (typeof input !== 'string') return input;
@@ -51,32 +53,73 @@ function planObject(input) {
   }) };
 }
 
-// Only a path supplied by our validator may be patched. Never evaluate a model path.
+// Only validator paths select a write location. Model output never supplies keys.
 function repairTarget(plan, error) {
-  const match = /^tasks\[(\d+)\]\.(priority|weight|title|goal|inputs|dependencies|criteria|covers|contracts|artifacts|files|steps|context|output)(?:\[\d+\]|\.|$)/.exec(error?.field);
-  if (!match || !plan?.tasks?.[match[1]] || typeof plan.tasks[match[1]] !== 'object') return null;
-  const [,index,key] = match;
-  return { index, key, field: 'tasks[' + index + '].' + key };
+  if (error?.field === 'decisions' && Array.isArray(plan?.tasks)) return { field:'decisions', key:'decisions' };
+  const match = /^tasks\[(\d+)\]\.(id|model|discovery|optionalResearch|priority|weight|title|goal|inputs|dependencies|criteria|covers|contracts|artifacts|files|steps|context|output)(?:\[(\d+)\](?:\.(path|type|text|kind))?)?$/.exec(error?.field);
+  if (!match || !Array.isArray(plan?.tasks)) return null;
+  const [,index,key,pos,property] = match;
+  const task = plan.tasks[index];
+  if (!task || typeof task !== 'object' || Array.isArray(task)) return null;
+  const base = 'tasks[' + index + '].' + key;
+  const target = { index, key, base, field:base, preserveChecks:!!error.preserveChecks };
+  if (pos !== undefined && Array.isArray(task[key]) && Object.hasOwn(task[key], pos)) {
+    target.pos = Number(pos);
+    target.field += '[' + pos + ']';
+    const item = task[key][pos];
+    if (property && item && typeof item === 'object' && !Array.isArray(item)) {
+      target.property = property;
+      target.field += '.' + property;
+    }
+  }
+  return target;
 }
 
 function applyRepair(plan, target, reply) {
   const value = parseModelJson(reply);
   if (!target) return planObject(value);
-  // Some providers ignore the compact response instruction. Retain the
-  // unaffected tasks. A standalone discovery is separately validated read-only.
+  const { field, index, key, pos, property, base } = target;
+  const reject = message => { throw Object.assign(new Error(message), { field, kind:'schema' }); };
+  const task = index === undefined ? plan : plan.tasks[index];
+  let patch;
+  let whole = false;
   if (Array.isArray(value) || Array.isArray(value?.tasks)) {
     const full = planObject(value);
-    if (full.tasks.length === 1 && full.tasks[0]?.discovery === true) return full;
-    const item = full.tasks[target.index];
-    if (item && item.id === plan.tasks[target.index].id && Object.hasOwn(item, target.key)) {
-      return applyRepair(plan, target, { field:target.field, value:item[target.key] });
+    // Keep the existing read-only fallback for a single unresolved file scope.
+    if (plan.tasks.length === 1 && ['files','artifacts'].includes(key) &&
+        full.tasks.length === 1 && full.tasks[0]?.discovery === true) return full;
+    const item = index === undefined ? full : full.tasks[index];
+    if (!item || (index !== undefined && item.id !== task.id && key !== 'id') || !Object.hasOwn(item,key)) {
+      reject('В ответе нет исправления ' + field);
     }
+    patch = item[key];
+    whole = true;
+  } else {
+    if ((value?.field !== field && (!base || value?.field !== base)) ||
+        !Object.hasOwn(value, 'value') || Object.keys(value).length !== 2) {
+      reject('Ожидается исправление только ' + field);
+    }
+    patch = value.value;
+    whole = value.field === base;
   }
-  if (value?.field !== target.field || !Object.hasOwn(value, 'value') || Object.keys(value).length !== 2) {
-    throw Object.assign(new Error('Ожидается исправление только ' + target.field), { field: target.field, kind: 'schema' });
+  if (pos !== undefined) {
+    if (whole) {
+      if (!Array.isArray(patch) || !Object.hasOwn(patch,pos)) reject('Отсутствует элемент ' + field);
+      patch = property ? patch[pos]?.[property] : patch[pos];
+      if (patch === undefined) reject('Отсутствует поле ' + field);
+    }
+    const items = task[key].slice();
+    items[pos] = property ? { ...items[pos], [property]:patch } : patch;
+    patch = items;
   }
-  const tasks = plan.tasks.slice();
-  tasks[target.index] = { ...tasks[target.index], [target.key]: value.value };
-  return planObject({ ...plan, tasks });
+  if (target.preserveChecks && (!Array.isArray(patch) ||
+      !task.criteria.every(check => patch.some(candidate => isDeepStrictEqual(check,candidate))))) {
+    reject('Сохрани все действующие критерии и добавь недостающие проверки');
+  }
+  const updated = { ...task, [key]:patch };
+  const next = index === undefined ? updated : { ...plan, tasks:plan.tasks.with(Number(index), updated) };
+  const normalized = planObject(next);
+  if (isDeepStrictEqual(plan, normalized)) reject('Поле ' + field + ' осталось без изменений');
+  return normalized;
 }
 module.exports = { completeEnvelope, parseModelJson, planObject, repairTarget, applyRepair };
