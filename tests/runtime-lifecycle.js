@@ -23,13 +23,19 @@ function setup(t) {
   const root = path.join(home,'Проект');
   fs.mkdirSync(root);
   const permissions = createWorkspacePermissions(path.join(home,'policy.json'));
-  const store = createStore(path.join(home,'runs.sqlite'));
+  const file = path.join(home,'runs.sqlite');
+  let store = createStore(file);
   const convId = store.createConversation();
   const workspaceId = permissions.add(root);
   permissions.set(workspaceId,{read:true,list:true,create:true,edit:true,share:true});
   permissions.bind(convId,workspaceId);
   t.after(()=>{ store.close(); fs.rmSync(home,{recursive:true,force:true}); });
-  return {store,convId,workspaceId,root,permissions};
+  function reopen() {
+    store.close();
+    store = createStore(file);
+    return store;
+  }
+  return {store,convId,workspaceId,root,permissions,reopen};
 }
 
 test('nightly.141 — все восемь этапов, исходная цель и реальная запись до проверки запуска', async t => {
@@ -121,13 +127,12 @@ test('SQLite — одно продолжение, позднее событие 
 });
 
 test('прерванный эффект не повторяется после открытия БД, изменённые аргументы разрешают исправление', async t => {
-  const {store,convId} = setup(t);
+  const {store,convId,reopen} = setup(t);
   const run = {convId, id:'chat', lane:'chat', tasks:[],status:'running',activeSince:Date.now(),lastActivityAt:Date.now()};
   const journal = actionJournal({owner:run,save:()=>store.commitRuntime(run)});
   journal.begin('sample.send',{text:'private',id:1});
   assert.doesNotMatch(JSON.stringify(store.getAgentRun(convId)),/private/);
-  const reopened = createStore(store.file);
-  t.after(()=>reopened.close());
+  const reopened = reopen();
   const engine = createOrchestrator({store:reopened});
   assert.equal(engine.current(convId).status,'paused');
   await engine.agentTurn(convId,null,async (owner,save)=>{
