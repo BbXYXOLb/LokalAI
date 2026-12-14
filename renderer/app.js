@@ -399,7 +399,11 @@ async function compileIntent(command) {
     const reply = !!intentDraft;
     const result = await invoke('intent:compile', { action: reply ? 'reply' : 'compile', command, profile: $('#generation-chat-profile').value });
     if (chatId !== conversation || field.value !== command) return false;
-    if (!result.ok) { notify(result.error || 'Интерпретация недоступна'); return false; }
+    if (!result.ok) {
+      if (result.diagnostic) showDiagnostic(result.diagnostic);
+      notify(result.error || 'Интерпретация недоступна');
+      return false;
+    }
     if (!result.draft) return result.passthrough ? 'passthrough' : true;
     showIntent(result.draft);
     if (result.draft.spec.question) {

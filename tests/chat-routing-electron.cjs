@@ -14,6 +14,9 @@ async function main() {
   const copy = await fs.mkdtemp(path.join(realpathSync.native(os.tmpdir()), 'lokalai-chat-routing-electron-'));
   const root = path.resolve(__dirname, '..');
   const sent = [];
+  const simple = 'Создай файл hello.txt с текстом „Привет, мир!“ в рабочей папке';
+  const invalid = 'Разработай проект с проверкой';
+  const malformed = JSON.stringify({ kind:'development', goal:invalid, stages:[{ title:'A', after:[1] }] });
   const server = createServer(async (req, res) => {
     const route = new URL(req.url, 'http://127.0.0.1').pathname;
     const json = (value) => res.end(JSON.stringify(value));
@@ -32,7 +35,7 @@ async function main() {
     try { input = JSON.parse(user); } catch { /* Plain conversation. */ }
     if (msg.messages[0].content.includes('Ты интерпретатор намерения')) {
       kind = 'intent';
-      delta.content = JSON.stringify({ goal: input.original, kind: input.original.includes('Разработай') ? 'development' : 'action' });
+      delta.content = input.original === invalid ? malformed : JSON.stringify({ goal: input.original, kind: input.original.includes('Разработай') ? 'development' : 'action' });
     } else if (user.includes('Разбей исходную цель')) {
       kind = 'plan';
       delta.content = JSON.stringify({ tasks: [{
@@ -42,6 +45,7 @@ async function main() {
     } else {
       const completed = msg.messages.filter(({ role }) => role === 'tool').at(-1);
       const target = input?.task ? ['fs.write', { path: 'report.txt', content: 'Отчёт ' + sent.length }] :
+        user === simple ? ['fs.write', { path:'hello.txt', content:'Привет, мир!' }] :
         user.includes('Какие файлы') ? ['fs.list', { path: '.' }] :
         user.includes('Создай текстовый файл') ? ['fs.write', { path: 'answer.txt', content: 'Проверка' }] : null;
       kind = input?.task ? 'stage' : 'chat';
@@ -112,6 +116,30 @@ async function main() {
       return sent.slice(start);
     };
 
+    await page.evaluate(async () => {
+      await window.api.invoke('project:settings', { mode:'auto' });
+      await window.api.invoke('intent:settings', { global:'auto', project:'' });
+    });
+    await page.locator('#btn-conv-new').click();
+    await page.getByText('Чем помочь?').waitFor();
+    await page.locator('#generation-chat-profile').selectOption('normal');
+    const first = await send(simple, false);
+    assert.deepEqual(first.map(call => call.kind), ['chat','chat']);
+    assert.ok(first[0].msg.tools.some(tool => tool.function.name === 'fs.write'));
+    assert.equal(await fs.readFile(path.join(sandbox, 'hello.txt'), 'utf8'), 'Привет, мир!');
+    await page.locator('#input').fill(invalid);
+    await page.locator('#btn-send').click();
+    await page.locator('#diagnostic-details').click();
+    const report = JSON.parse(await page.locator('#diagnostic-report').textContent());
+    assert.equal(report.phase, 'intent-validation');
+    assert.equal(report.field, 'stages[0].after');
+    assert.equal(report.response, malformed);
+    assert.equal(report.finish_reason, 'stop');
+    assert.equal(report.parsing, 'ok');
+    await page.keyboard.press('Escape');
+    const restored = await page.evaluate(() => window.api.invoke('app:ready'));
+    assert.ok(restored.diagnostics.some(item => item.id === report.id && item.response === malformed));
+
     for (const mode of ['agent', 'auto', 'project', 'autonomous']) {
       for (const intent of ['direct', 'auto', 'review', 'collaborate']) {
         for (const [location, id] of [['sandbox', ''], ['external', registered[0]], ['missing', registered[1]]]) {
@@ -133,15 +161,16 @@ async function main() {
           }, { id, intent });
           const review = intent === 'review' || intent === 'collaborate';
           const tag = [mode, intent, location].join('/');
-          for (const text of ['Привет', 'Как дела?', 'Что ты умеешь?', 'Продолжи предыдущую задачу']) {
+          for (const text of ['Привет', 'Как дела?', 'Что ты умеешь?', 'Что такое протокол?', 'Продолжи предыдущую задачу']) {
             const calls = await send(text, false);
             assert.deepEqual(calls.map(({ kind }) => kind), ['chat'], tag + ' ' + text);
+            if (!text.startsWith('Продолжи')) assert.equal(calls[0].msg.tools?.length ?? 0, 0);
             assert.equal(calls[0].msg.messages.findLast(({ role }) => role === 'user').content, text);
           }
           for (const text of ['Какие файлы есть в песочнице?', 'Создай текстовый файл']) {
-            const calls = await send(text, review, location === 'missing' ? 'Рабочая директория проекта отсутствует' : undefined);
+            const calls = await send(text, false, location === 'missing' ? 'Рабочая директория проекта отсутствует' : undefined);
             assert.deepEqual(calls.map(({ kind }) => kind),
-              [...(intent === 'direct' ? [] : ['intent']), 'chat', ...(location === 'missing' ? [] : ['chat'])], tag + ' ' + text);
+              ['chat', ...(location === 'missing' ? [] : ['chat'])], tag + ' ' + text);
             if (location !== 'missing') {
               assert.match(calls.at(-1).msg.messages.at(-1).content, /"ok":true/);
             }

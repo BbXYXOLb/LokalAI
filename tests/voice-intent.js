@@ -66,3 +66,54 @@ test('clarification and TaskSpec keep original scope and validate stage dependen
     assert.equal(store.getIntent(id), null);
   } finally { store.close(); }
 });
+
+test('request routing separates chat, direct operations, plan submission and continuation', () => {
+  const { requestRoute, shouldPlan } = require('../core/orchestrator');
+  for (const [command, route] of [
+    ['Объясни, как работает компилятор', 'chat'], ['Привет!', 'chat'],
+    ['Пожалуйста, создай файл с описанием проекта', 'action'],
+    ['Создай файл с текстом «сначала это затем другое»', 'action'],
+    ['Исправь опечатку в notes.md', 'action'], ['Покажи содержимое каталога', 'action'], ['Что находится в рабочей папке?', 'action'],
+    ['Переведи выделенный текст', 'action'], ['Продолжи этап', 'resume'],
+    ['Разработай приложение', 'project'], ['Проверь данные, затем построй отчёт', 'project'],
+    ['Почини подключение', 'clarify'],
+  ]) {
+    assert.equal(requestRoute(command), route, command);
+    assert.equal(shouldPlan('auto', command), route === 'project');
+  }
+  assert.equal(shouldPlan('auto', 'Подготовь отчёт', 'multi-step'), true);
+  assert.equal(shouldPlan('auto', 'Разработай проект', 'action'), false);
+});
+
+test('intent diagnostics distinguish JSON, schema, transport and interrupted generation', () => {
+  const { failure } = require('../core/intent');
+  function reject(content) {
+    try { readSpec(content, 'test', {}); }
+    catch (error) { return failure('spec', error, { content, finishReason:'stop' }); }
+    assert.fail('invalid response accepted');
+  }
+  const syntax = reject('{"kind":');
+  assert.equal(syntax.parsing, 'error');
+  assert.equal(syntax.response, '{"kind":');
+  assert.match(syntax.message, /строка 1/);
+  const schema = reject('{"kind":"development","goal":"test","criteria":["ok",1]}');
+  assert.equal(schema.field, 'criteria[1]');
+  assert.equal(schema.parsing, 'ok');
+  assert.match(schema.validationError, /строка до 400/);
+  assert.equal(failure('generation', new Error(), { finishReason:'length' }).parsing, 'skipped');
+  const http = failure('transport', new Error('HTTP 503 secret body'));
+  assert.match(http.message, /503/);
+  assert.doesNotMatch(JSON.stringify(http), /secret body/);
+  assert.equal(http.finish_reason, null);
+});
+
+test('intent diagnostics withhold credentials even in broken or escaped responses', () => {
+  const { failure } = require('../core/intent');
+  for (const content of ['{"apiKey":"example"', 'Bearer example', 'Cookie: example', 'пароль example',
+    '{"pass\\u0077ord":"example"}', 'https://user:example@localhost', 'text known-value']) {
+    const report = failure('generation', new Error(), { content, finishReason:'untrusted' }, ['known-value']);
+    assert.equal(report.redacted, true, content);
+    assert.equal(report.response, null);
+    assert.equal(report.finish_reason, null);
+  }
+});

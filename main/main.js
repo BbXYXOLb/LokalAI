@@ -10,7 +10,7 @@ const { migrate, windowSettings, windowDefaults, catalog } = require('../core/se
 const voiceService = require('./voice');
 const intent = require('../core/intent');
 const { newProject, legacyFolder, bindLegacy } = require('./project-binding');
-const { specification, settings: orchestrationSettings, projectBudget, chatIntent, projectIntent, shouldPlan } = require('../core/orchestrator');
+const { specification, settings: orchestrationSettings, projectBudget, chatIntent, requestRoute, projectIntent, shouldPlan } = require('../core/orchestrator');
 const { projectCatalog, agentObserver, createProjectOrchestration, sandboxRoot, access: projectAccess, discover: discoverAndroid } = require('./project-orchestration');
 const engine = require('../core/engine');
 const profileStore = require('../core/engine-profile-store');
@@ -930,15 +930,19 @@ function registerIpc() {
     const invalid = textError(command) || ipcError(input);
     if (invalid) return { ok: false, error: invalid };
 
-    if (projectIntent(projectOrchestration?.get(convId), command) || ['conversation', 'question', 'resume'].includes(chatIntent(command))) return { ok: true, mode, passthrough: true };
     const previous = saved?.workspaceId === workspaceId && input.action === 'reply' ? saved : null;
+    const run = projectOrchestration?.get(convId);
+    // A reply belongs to the existing draft even when it looks like a command.
+    if (projectIntent(run, command) || (!previous && !['project','clarify'].includes(requestRoute(command)))) {
+      return { ok:true, mode, passthrough:true };
+    }
     const original = previous?.spec.original || command;
     const answers = [...(previous?.answers || []), ...(previous ? [{ question: previous.spec.question, answer: command }] : [])];
     const policy = readProjectSettings();
     const project = workspaceId ? projectPermissions.get(workspaceId) : null;
-    const run = projectOrchestration.get(convId);
     const controller = new AbortController();
     currentAbort = controller;
+    let phase = 'context', result;
     try {
       const provider = projectPermissions.canShare(convId) ? primaryProvider(false) : null;
       const supportsTools = provider || (!cfg.engine.localGguf && (!ollama.enabled(cfg.engine) ||
@@ -962,21 +966,35 @@ function registerIpc() {
         lastPlan: run && { status: run.status, stages: run.tasks.slice(-8).map(({ title, status }) => ({ title, status })),
           error: run.errors?.at(-1)?.error },
       };
-      const result = await telegramGate.gate(() => llm.chatStream(intent.prompt(original, context, answers, mode), {
+      phase = 'transport';
+      result = await telegramGate.gate(() => llm.chatStream(intent.prompt(original, context, answers, mode), {
         signal: controller.signal, provider: null, contextBudget: generation.resolve(cfg, input.profile, currentSlotContext).budget, maxTokens: 1800, thinking: 'off', temperature: 0.15, timeoutMs: 90000,
       }), { signal: controller.signal });
       controller.signal.throwIfAborted();
-      if (result.finishReason === 'length') throw new Error('Техническое задание обрезано моделью');
+      phase = 'generation';
+      if (['length','repetition','reasoning-limit','incomplete-tool-call','content_filter','tool_calls'].includes(result.finishReason)) {
+        throw new Error('Ответ интерпретатора прерван (' + result.finishReason + ')');
+      }
+      phase = 'spec';
       const spec = intent.readSpec(result.content, original, context);
       if (spec.question && answers.some(({ question }) => question.toLocaleLowerCase('ru').trim() === spec.question.toLocaleLowerCase('ru').trim())) {
-        throw new Error('Вопрос уже был задан');
+        throw Object.assign(new Error('Вопрос уже был задан'), { field:'question', kind:'schema' });
       }
       const draft = { workspaceId, answers, spec, blocker: null, catalogHash: view?.hash };
+      phase = 'storage';
       store.saveIntent(convId, draft);
       return { ok: true, mode, draft };
     } catch (error) {
-      if (!controller.signal.aborted && [engineHttp.code, 'INPUT_BUDGET'].includes(error.code)) return { ok: false, code: error.code, error: error.message };
-      return { ok: false, error: controller.signal.aborted ? 'Интерпретация отменена' : 'Модель не сформировала корректное техническое задание' };
+      if (controller.signal.aborted) return { ok:false, error:'Интерпретация отменена' };
+      const failure = intent.failure(phase, error, result,
+        [cfg.engine.apiKey, cfg.engineProfiles?.legacy?.apiKey, engineHttp.current().apiKey],
+        value => delegation?.redact(value) ?? value);
+      if ([engineHttp.code, 'INPUT_BUDGET'].includes(error.code)) {
+        failure.code = error.code;
+        failure.message = diagnosticReport(error, phase).message;
+      }
+      const diagnostic = diagnose(error, phase, { convId, level:'WARN', failure });
+      return { ok:false, code:diagnostic.code, error:diagnostic.message, diagnostic };
     } finally { if (currentAbort === controller) currentAbort = null; }
   });
   handle('generation:get', (evt) => fromMainFrame(evt) ? generationState() : { ok: false });
@@ -1514,7 +1532,7 @@ function registerIpc() {
         reqMsgs = reqMsgs.map((message, index) => index === last ? { ...message, content: routed.text } : message);
         userText = routed.text;
       }
-      const conversationOnly = payload.projectQuestion || !routed && chatIntent(userText) === 'conversation';
+      const conversationOnly = payload.projectQuestion || !payload.attachments?.length && requestRoute(userText, payload.intentKind) === 'chat';
       const cfg = config.getConfig();
       const profile = payload.profile;
       const gen = generation.resolve(cfg, profile, provider ? providerContext(provider) : currentSlotContext, remoteSafe);
@@ -2293,9 +2311,10 @@ async function autoStartEngine() {
 }
 
 // ---------- SQLite: история диалогов, память, задачи ----------
-function diagnose(error, phase, { convId = currentConvId, taskId, level = 'ERROR' } = {}) {
-  const report = diagnosticReport(error, phase, { convId, taskId });
-  diagnosticLog.write(level, report);
+function diagnose(error, phase, { convId = currentConvId, taskId, level = 'ERROR', failure } = {}) {
+  const report = { ...diagnosticReport(error, phase, { convId, taskId }), ...failure };
+  const { response, ...summary } = report;
+  diagnosticLog.write(level, summary);
   if (level === 'ERROR' && error instanceof Error && typeof error.stack === 'string') {
     // Preserve local stack locations, omitting the arbitrary error message and response body.
     const localError = new Error(report.message);

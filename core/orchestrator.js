@@ -237,12 +237,37 @@ function validatePlan(input, config, providers = [], root) {
 }
 
 function chatIntent(goal) {
-  const text = goal.trim();
+  const text = goal.trim().replace(/^(?:пожалуйста|please)[,\s]+/iu, '');
   if (/^(?:пожалуйста,?\s+)?(?:продолжи(?:те|ть)?|возобнови(?:те)?|повтори(?:те)?\s+(?:этап|попытку)|continue|resume)(?=$|[\s.!?,:])/iu.test(text)) return 'resume';
-  if (/^(?:привет(?:ствую)?|здравствуй(?:те)?|добрый (?:день|вечер)|доброе утро|как дела|что ты умеешь|hello|hi|how are you|what can you do)[.!?\s]*$/iu.test(text)) return 'conversation';
+  if (/^(?:спасибо|благодарю|thanks|thank you|привет(?:ствую)?|здравствуй(?:те)?|добрый (?:день|вечер)|доброе утро|как дела|что ты умеешь|hello|hi|how are you|what can you do)[.!?\s]*$/iu.test(text)) return 'conversation';
+  // Questions about the current environment can require a real observation.
+  if (/^(?:что (?:находится|написано|содержится) в |что в |сколько .{0,40} в (?:папке|файле)|what (?:files|is in |is currently ))/iu.test(text)) return 'action';
   if (/^(?:какие файлы|что (?:есть|лежит) в|покажи (?:список )?файл|перечисли файл|(?:создай|запиши|прочитай|открой) (?:один |текстовый )?файл|list (?:the )?files)/iu.test(text)) return 'action';
-  if (/^(?:что|как|почему|объясни|what|how|why)(?:\s|[?!,:]|$)/iu.test(text)) return 'question';
+  if (/^(?:что|как|почему|зачем|кто|объясни|расскажи (?:о|про)|what|how|why|who|explain)(?:\s|[?!,:]|$)/iu.test(text)) return 'question';
   return null;
+}
+
+// Classify the turn, never the tools. The catalog and permission checks
+// remain the same for every direct action, regardless of subject matter.
+function requestRoute(goal, compiledKind) {
+  if (compiledKind === 'information') return 'chat';
+  if (compiledKind === 'action') return 'action';
+  if (['multi-step','development'].includes(compiledKind)) return 'project';
+  const kind = chatIntent(goal);
+  if (kind === 'resume') return kind;
+  if (kind === 'conversation' || kind === 'question') return 'chat';
+  // Quoted payloads are data, not a series of instructions.
+  const text = goal.trim().replace(/«[^»]*»|„[^“]*“|"[^"\n]*"/gu, '…');
+  const sequence = /(?:^|\s)(?:затем|после этого|далее|then|after that)\s/iu.test(text) ||
+    /(?:^|\n)\s*1[.)]\s[^\n]*\n\s*2[.)]\s/u.test(text);
+  if (sequence || /^(?:построй|составь|подготовь) (?:резервный |проектный )?план(?:\s|[.!?]|$)/iu.test(text)) return 'project';
+  if (kind === 'action' || /^(?:исправь|переделай|улучши|fix)\s+[^\n]*\.[a-z0-9]{1,10}(?:\s|$)/iu.test(text)) return 'action';
+  if (/(?:реализуй|создай|разработ|заверши|перепиши|мигрируй|собери|подготовь|исправь|build|create|implement|develop|migrate)/iu.test(text) &&
+      /(?:проект|приложени|систем|сервис|модул|apk|application|project|service|pipeline)/iu.test(text)) return 'project';
+  // Keep the existing question/answer flow for ambiguous repairs and briefs.
+  if (/^(?:почини|исправь|переделай|улучши|fix|improve)\s/iu.test(text) ||
+      /(?:^|\n)(?:цель|этапы|требования|критерии|техническое задание)\s*:?\s*\n/iu.test(text)) return 'clarify';
+  return 'action';
 }
 
 function projectIntent(run, text) {
@@ -257,12 +282,7 @@ function projectIntent(run, text) {
 }
 
 function shouldPlan(mode, goal, compiledKind) {
-  if (!['auto', 'project', 'autonomous'].includes(mode) || chatIntent(goal)) return false;
-  if (['information', 'action'].includes(compiledKind)) return false;
-  return ['multi-step', 'development'].includes(compiledKind) ||
-    /^(?:построй|составь|подготовь) (?:резервный |проектный )?план(?:\s|[.!?]|$)/iu.test(goal.trim()) ||
-    /(?:реализуй|создай|разработ|заверши|перепиши|мигрируй|собери|подготовь|исправь|build|implement|develop|migrate)/iu.test(goal) &&
-    /(?:проект|приложени|систем|сервис|модул|apk|application|project|service|pipeline)/iu.test(goal);
+  return ['auto', 'project', 'autonomous'].includes(mode) && requestRoute(goal, compiledKind) === 'project';
 }
 
 // Parse the approved (possibly edited) text produced by describeSpec. Keep run.goal verbatim.
@@ -1092,4 +1112,4 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   return { get, current, checkCommand, agentTurn, start, resume, edit, modify, projectMessage, increaseBudget, setIntegrationCommand, setProgressLimits, recheck };
 }
 
-module.exports = { legacyToolStop, specification, checkCoverage, settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, projectIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };
+module.exports = { legacyToolStop, specification, checkCoverage, settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, requestRoute, projectIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };
