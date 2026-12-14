@@ -54,6 +54,7 @@ function agentSystemPrompt({ names, attachments = true, android = true, isolated
     android && has('android.gradle') && '- Для Android используй android.project и android.discover, затем предодобренный android.gradle. Проверяй приложение через изолированный android.emulator_start/install/launch/ui/logcat. Ошибки сборки и запуска проверяй по stderr и Logcat, исправляй файлы и повторяй проверку в пределах бюджета. Не используй ADB через terminal.run.',
     isolated && has('terminal.run') ? '- Для Linux Docker используй terminal.run с executable, args, cwd, timeout в мс. terminal.script запускает файл, terminal.build — сборку, terminal.http — HTTPS GET из разрешённых репозиториев, terminal.output — журнал по jobId. Если recoverable=true, исправь поля по example с учётом задачи. Не повторяй неверный вызов. system.* описывает хост. Не смешивай его инструменты и пути со средой контейнера.' :
     has('system.which') && '- system.which ищет программы, system.version проверяет версию, system.environment описывает ОС. Не читай переменные среды.',
+    !isolated && has('terminal.run') && '- terminal.run принимает cmd (строка) и cwd. Не подставляй executable или args вместо cmd.',
     has('fs.edit') && '- Перед правкой прочитай файл. Используй fs.edit вместо shell и скриптов.',
     has('terminal.run') && '- Соблюдай политику команд. Не обходи отказ. Если среда или зависимости недоступны, сообщи причину и выбери разрешённую альтернативу.',
     '- Используй только переданные функции. Если результат не меняется, смени стратегию.',
@@ -180,6 +181,7 @@ function createAgent(opts = {}) {
     const { refusalKey } = require('./task-blockers');
     const refusedApprovals = new Set();
     let pendingApproval;
+    const journal = opts.actions && require('./action-journal').actionJournal(opts.actions);
     const runtimeFailures = new Set();
     const strategies = opts.strategies && require('./agent-strategies').createStrategies(opts.strategies);
     const recoverStrategy = (origin, schemas) => {
@@ -334,7 +336,7 @@ function createAgent(opts = {}) {
               sendStep({ kind: 'retry', step: llmCalls, attempt: retries, error: 'Неполные или некорректные аргументы инструмента' });
               continue;
             }
-            return finish(lastContent, 'llm-error', new Error('Некорректные или незавершённые аргументы инструмента'));
+            return finish(lastContent, 'llm-error', Object.assign(new Error('Некорректные или незавершённые аргументы инструмента'), {code:'LLM_TOOL_ARGUMENTS'}));
           }
           if (generation && res.finishReason !== 'length' && !res.content?.trim() && !res.toolCalls?.length) {
             if (attempt < maxRetries && llmCalls < maxAgentSteps) {
@@ -405,7 +407,7 @@ function createAgent(opts = {}) {
       // function:{name, arguments} — сервер llama.cpp не парсит flat-формат
       // ({id, name, arguments}) и отвечает HTTP 500 «Missing tool call type».
       const modelToolCalls = toolCalls.map((tc, i) => ({
-        id: tc.id || 'call_' + (i + 1),
+        id: tc.id || 'call_' + llmCalls + '_' + (i + 1),
         type: 'function',
         function: {
           name: String(tc.name || ''),
@@ -443,8 +445,10 @@ function createAgent(opts = {}) {
         }
         const started = Date.now();
         let call;
+        const action = journal?.begin(name,args);
         try {
-          if (runtimeFailures.has(name)) {
+          if (action?.refusal) call = action.refusal;
+          else if (runtimeFailures.has(name)) {
             call = { ok: false, code: 'TOOL_UNAVAILABLE', error: 'После внутреннего сбоя этот инструмент отключён до возобновления. Проверь результат другим способом.' };
           } else {
             const exhausted = strategies?.reject(name, args);
@@ -465,6 +469,7 @@ function createAgent(opts = {}) {
           call = { ...call, ok: false, code: blocker.code, error: blocker.reason, blocker };
         }
         call = outcome(call);
+        journal?.finish(action, call);
         if (call.phase === 'runtime') runtimeFailures.add(name);
         else strategies?.report(name, args, call);
         if (!call.ok && call.recoverable) {
@@ -495,7 +500,7 @@ function createAgent(opts = {}) {
           name,
           args,
           ok: call.ok,
-          code: call.code, phase: call.phase, recoverable: call.recoverable,
+          code: call.code, phase: call.phase, source: call.source, actionId: action?.entry?.id, recoverable: call.recoverable,
           result: call.result ?? call.error,
           guard: v,
           ms: Date.now() - started,

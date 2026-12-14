@@ -480,7 +480,8 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     }
     let strategyState = restoredStrategy;
     const ag = agentMod.createAgent({
-      llm: { chatComplete: callAgentModel },
+      llm: { chatComplete: callAgentModel }, actions: activity.actions && { ...activity.actions,
+        policy: () => JSON.stringify([scope?.id, scope?.permissions?.(), scope?.terminalPolicy?.(), scope?.devImage?.(), scope?.devOnline?.()]) },
       tools: { ...api, openai: () => view.schemas, call(name, args) {
         if (view.names.includes(name)) return api.call(name, args);
         const reason = view.decisions[name];
@@ -520,7 +521,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         summarizer: makeSummarizer(controller.signal, activity, provider, gen),
       } : null,
       onCheckpoint: gen.checkpoints && convId ? (messages) => {
-        saveAgentResume(convId, { prompt, projectId, remoteSafe, profile, history: messages, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: 'checkpoint', limit: gen.steps, at: Date.now() });
+        saveAgentResume(convId, { prompt, projectId, runtimeId: activity.actions?.owner.id, remoteSafe, profile, history: messages, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: 'checkpoint', limit: gen.steps, at: Date.now() });
       } : undefined,
       onCompressed: (s) => {
         if (store && convId && s) {
@@ -555,7 +556,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     }
     const resumable = r.reason === 'approval-required' || gen.checkpoints && (isResumableReason(r.reason) || (['llm-error', 'aborted'].includes(r.reason) && !!loadAgentResume(convId, remoteSafe)));
     if (resumable && Array.isArray(r.history) && r.history.length) {
-      saveAgentResume(convId, { prompt, projectId, remoteSafe, profile, history: r.history, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
+      saveAgentResume(convId, { prompt, projectId, runtimeId: activity.actions?.owner.id, remoteSafe, profile, history: r.history, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
     } else if (r.reason === 'done') {
       deleteAgentResume(convId);
     }
@@ -1778,7 +1779,11 @@ function registerIpc() {
         try { projectOrchestration.increaseBudget(convId, input.limit); }
         catch (error) { return { ok: false, error: error.message }; }
       } else if (input?.action === 'edit') {
-        projectOrchestration.edit(convId, input.plan);
+        try { projectOrchestration.edit(convId, input.plan); }
+        catch (error) {
+          if (error.field) return { ok:false, error: require('../core/error-log').scrub(error.message).slice(0, 900) };
+          throw error;
+        }
       } else {
         projectOrchestration.modify(convId, input?.id, input?.action);
       }
@@ -1967,6 +1972,10 @@ function registerIpc() {
     if (!state || !Array.isArray(state.history) || state.history.length === 0) {
       return { ok: false, error: 'нет сохранённого состояния задачи', convId };
     }
+    const owner = state.projectId ? projectOrchestration?.get(convId) : store?.getAgentRun?.(convId);
+    if (state.runtimeId && state.runtimeId !== owner?.id) {
+      return { ok:false, error:'Контрольная точка принадлежит другой задаче. Проверьте текущий план.', convId };
+    }
     if ((state.workspaceId ?? null) !== projectPermissions.chat(convId).active) {
       return { ok: false, error: 'Откройте прежний проект, чтобы продолжить задачу', convId };
     }
@@ -1982,7 +1991,7 @@ function registerIpc() {
         projectId: state.projectId, projectFallback, provider: projectFallback ? null : provider,
         profile: state.profile, delegationCount: state.providerRequests || 0, restoredStrategy: state.strategyState });
     };
-    return remoteSafe || !projectOrchestration ? execute() : trackedTurn(convId, state.projectId, execute);
+    return remoteSafe || !projectOrchestration ? execute() : trackedTurn(convId, state.projectId, execute, true);
   }
   handle('agent:continue', async () => {
     if (browserChanging || remoteChanging || ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь применения настроек' };
@@ -2308,7 +2317,7 @@ function projectReport(run) {
   if (!run.tasks.length) {
     const status = run.status === 'cancelled' ? 'Планирование отменено.' :
       run.status === 'paused' ? 'Планирование приостановлено.' : 'План проекта не сформирован. Этапы не запускались.';
-    return [status, run.diagnostic?.message, 'Подробности в панели «План проекта».'].filter(Boolean).join('\n');
+    return [status, run.planningAttempts?.at(-1)?.error || run.diagnostic?.message, 'Подробности в панели «План проекта».'].filter(Boolean).join('\n');
   }
   const done = run.tasks.filter((task) => task.status === 'done');
   const issue = run.tasks.find((task) => task.status === 'blocked' || task.status === 'paused');
@@ -2326,9 +2335,9 @@ function projectReport(run) {
     typeof detail === 'string' ? detail : detail?.error].filter(Boolean).join('\n');
 }
 
-function trackedTurn(convId, projectId, execute) {
+function trackedTurn(convId, projectId, execute, continuing = false) {
   return projectOrchestration.agentTurn(convId, projectId, (run, save) =>
-    execute(workspace.turn(convId, agentObserver(run, save)), run));
+    execute({ ...workspace.turn(convId, agentObserver(run, save)), actions: { owner:run, save } }, run), continuing);
 }
 
 async function fallbackAgent(run, controller, payload, last) {

@@ -1,0 +1,209 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { createServer } = require('node:http');
+const { once } = require('node:events');
+const { createStore } = require('../core/db');
+const { validatePlan, createOrchestrator, settings } = require('../core/orchestrator');
+const { createProjectOrchestration } = require('../main/project-orchestration');
+const { createWorkspacePermissions } = require('../core/workspace-permissions');
+const { createAgent } = require('../core/agent');
+const { createRegistry } = require('../core/tools/registry');
+const { actionJournal } = require('../core/action-journal');
+const llm = require('../core/llm');
+const fixture = require('./fixtures/plan-141.json');
+const fenced = value => '```json\n' + JSON.stringify(value,null,2) + '\n```';
+
+function setup(t) {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),'runtime-'));
+  const root = path.join(home,'Проект');
+  fs.mkdirSync(root);
+  const permissions = createWorkspacePermissions(path.join(home,'policy.json'));
+  const store = createStore(path.join(home,'runs.sqlite'));
+  const convId = store.createConversation();
+  const workspaceId = permissions.add(root);
+  permissions.set(workspaceId,{read:true,list:true,create:true,edit:true,share:true});
+  permissions.bind(convId,workspaceId);
+  t.after(()=>{ store.close(); fs.rmSync(home,{recursive:true,force:true}); });
+  return {store,convId,workspaceId,root,permissions};
+}
+
+test('nightly.141 — все восемь этапов, исходная цель и реальная запись до проверки запуска', async t => {
+  const {store,convId,workspaceId,root,permissions} = setup(t);
+  const raw = fenced(fixture);
+  const parsed = validatePlan(raw,settings(),[],'D:/ai_projects');
+  assert.equal(parsed.tasks[0].goal.length,838);
+  assert.deepEqual(parsed.tasks,fixture.tasks.map(task=>({...task,context:12000,steps:12,output:2048})));
+  let plans = 0;
+  const engine = createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,providers:()=>({}),
+    tools:(_,registry)=>registry, model:{ local(messages,opts) {
+      if (!opts.tools) { plans++; return {content:raw}; }
+      const input = JSON.parse(messages.find(m=>m.role==='user').content);
+      const task = input.task;
+      assert.equal(task.goal, fixture.tasks.find(r=>r.id===task.id).goal);
+      const index = messages.filter(m=>m.role==='tool').length;
+      const file = task.artifacts[index];
+      if (!file) return {content:'Готово'};
+      const text = [...task.criteria,...task.contracts].filter(c=>c.path===file && c.text).map(c=>c.text).join('\n');
+      const content = file.endsWith('.js') ? '/* '+text+' */\nvoid 0' : text || 'output';
+      return {toolCalls:[{id:'write'+index,name:'fs.write',arguments:{path:file,content}}]};
+    }}});
+  const goal = 'Цель\nСоздай приложение\n\nЭтапы\n1. проект\n2. интерфейс\n3. данные\n4. тесты\n5. документация';
+  const plan = await engine.start({convId,workspaceId,root,goal,config:settings(),providers:[]});
+  assert.equal(plan.tasks.length,8,JSON.stringify(plan.errors));
+  assert.equal(plans,1);
+  const result = await engine.resume(convId);
+  assert.equal(result.tasks[0].status,'done',JSON.stringify(result.errors));
+  assert.match(fs.readFileSync(path.join(root,'DESIGN.md'),'utf8'), /localStorage/);
+  assert.equal(result.status,'blocked');
+  assert.match(result.tasks[5].blocker.reason,/launch/);
+  assert.equal(result.tasks[7].status,'pending');
+});
+
+test('JSON, схема и семантика разделены, обёртки и строковые числа нормализуются без расширения области', () => {
+  const one = fixture.tasks[0];
+  const validate = overrides=>validatePlan({tasks:[{...one,...overrides}]},settings());
+  assert.throws(()=>validatePlan('Ответ\n{"tasks":[',settings()), e=>e.kind==='syntax' && /строка 2/.test(e.message));
+  assert.throws(()=>validatePlan('{} {}',settings()), {kind:'syntax'});
+  assert.throws(()=>validate({priority:9}),{kind:'schema',field:'tasks[0].priority'});
+  assert.throws(()=>validate({dependencies:['missing']}),{kind:'semantic',field:'tasks[0].dependencies[0]'});
+  assert.throws(()=>validate({files:['../escape']}),{field:'tasks[0].files[0]'});
+  const data = validatePlan('План\n'+fenced([{...one, priority:'1', files:one.files[0]}]),settings());
+  assert.deepEqual(data.tasks,validate({}).tasks);
+});
+
+test('DeepSeek — исправление одного поля с сохранением прочих этапов и бюджета', async t => {
+  const {store,convId,workspaceId,root,permissions} = setup(t);
+  let count = 0;
+  const engine = createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,
+    providers:()=>({role:'coordinator',autoDelegate:true,providers:[{id:'deepseek'}],maxProviderRequests:2}),
+    model:{external(_,id,prompt) {
+      assert.equal(id,'deepseek');
+      if (++count === 1) return {content:fenced({tasks:[fixture.tasks[0],{...fixture.tasks[1],priority:12}]}), usage:{total_tokens:111}};
+      assert.match(prompt,/tasks\[1\]\.priority/);
+      assert.ok(!prompt.includes(fixture.tasks[0].goal));
+      return {content:'{"field":"tasks[1].priority","value":2}',usage:{total_tokens:21}};
+    }}});
+  const plan = await engine.start({convId,workspaceId,root,goal:'Подготовь материалы',config:settings({planner:'deepseek'}),providers:['deepseek']});
+  assert.equal(plan.tasks.length,2,JSON.stringify(plan.planningAttempts.map(a=>a.error)));
+  assert.equal(plan.tasks[1].priority,2);
+  assert.equal(plan.tasks[0].goal,fixture.tasks[0].goal);
+  assert.equal(plan.planningAttempts[0].kind,'schema');
+  assert.equal(plan.providerTokens,132);
+});
+
+test('SQLite — одно продолжение, позднее событие и устаревший снимок не заменяют результат', async t => {
+  const {store,convId} = setup(t);
+  let count = 0, late;
+  const engine = createOrchestrator({store,plan:()=>({tasks:[fixture.tasks[0]]}),baseline:()=>({}),verify:()=>({}),revalidate(){},
+    execute(_r,_t,_i,_s,save) { count++; late=save; return {progress:true}; }});
+  await engine.start({convId,goal:'Подготовить документ',providers:[],config:settings()});
+  const old = store.getOrchestration(convId);
+  const started = engine.resume(convId);
+  await assert.rejects(engine.resume(convId), /уже выполняется|активен/);
+  const done = await started;
+  assert.equal(done.status,'done');
+  assert.equal(count,1);
+  late();
+  assert.throws(()=>store.commitRuntime(old),{code:'STALE_RUNTIME'});
+  assert.equal(engine.get(convId).runtimeRevision, done.runtimeRevision);
+  assert.equal(store.getOrchestration(convId).runtimeRevision, done.runtimeRevision);
+  await engine.agentTurn(convId,null,async () => ({resumable:true}));
+  const chat = store.getAgentRun(convId);
+  assert.equal(chat.status,'paused');
+  await engine.agentTurn(convId,null,async run=>{assert.equal(run.id,chat.id);return {ok:true};},true);
+  assert.equal(store.getAgentRun(convId).status,'answered');
+  assert.equal(store.getOrchestration(convId).id,done.id);
+});
+
+test('прерванный эффект не повторяется после открытия БД, изменённые аргументы разрешают исправление', async t => {
+  const {store,convId} = setup(t);
+  const run = {convId, id:'chat', lane:'chat', tasks:[],status:'running',activeSince:Date.now(),lastActivityAt:Date.now()};
+  const journal = actionJournal({owner:run,save:()=>store.commitRuntime(run)});
+  journal.begin('sample.send',{text:'private',id:1});
+  assert.doesNotMatch(JSON.stringify(store.getAgentRun(convId)),/private/);
+  const reopened = createStore(store.file);
+  t.after(()=>reopened.close());
+  const engine = createOrchestrator({store:reopened});
+  assert.equal(engine.current(convId).status,'paused');
+  await engine.agentTurn(convId,null,async (owner,save)=>{
+    let policy = 'deny';
+    const log = actionJournal({owner,save,policy:()=>policy});
+    assert.equal(log.begin('sample.send',{id:1,text:'private'}).refusal.code,'EFFECT_UNKNOWN');
+    const denied = log.begin('sample.create',{id:2});
+    log.finish(denied,{ok:false,code:'TOOL_DENIED',phase:'policy'});
+    assert.equal(log.begin('sample.create',{id:2}).refusal.repeated,true);
+    const changed = log.begin('sample.create',{id:3});
+    assert.ok(changed.entry);
+    log.finish(changed,{ok:true,phase:'completed'});
+    policy = 'allow';
+    assert.ok(log.begin('sample.create',{id:2}).entry);
+    return {resumable:true};
+  },true);
+});
+
+test('OpenAI-compatible HTTP — объект, строковые фрагменты, повреждённая партия и реальная проверка terminal.run', async t => {
+  const {permissions,workspaceId,convId,root} = setup(t);
+  permissions.set(workspaceId,{read:true,list:true,terminal:true});
+  const scope = permissions.scope(workspaceId);
+  const registry = require('../core/tools').buildTools({}, {scope});
+  const api = require('../main/workspace').createWorkspace({emit(){},getWindow:()=>assert.fail('окно согласования')})
+    .turn(convId).tools(registry,new AbortController().signal,scope,true,true,true);
+  const requests = [];
+  fs.writeFileSync(path.join(root,'probe.js'),'const ok = true;');
+  const terminal = {cmd:'node --check probe.js',cwd:'.'};
+  scope.rememberCommand(registry.get('terminal.run').safeCommand(terminal).key, 'session');
+  const server = createServer(async (req,res)=>{
+    const chunks=[];
+    for await(const b of req)chunks.push(b);
+    const body = JSON.parse(Buffer.concat(chunks));
+    requests.push(body);
+    const call = (index,name,args)=>({index,id:'slot'+index,function:{name,arguments:args}});
+    if (!body.stream) {
+      res.end(JSON.stringify({choices:[{message:{tool_calls:[call(0,'terminal.run',terminal)]},finish_reason:'tool_calls'}]}));
+      return;
+    }
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    const frame = (delta,finish_reason=null)=>res.write('data: '+JSON.stringify({choices:[{delta,finish_reason}]})+'\n\n');
+    frame({reasoning_content:'Проверка среды'});
+    if (requests.length===2) frame({tool_calls:[call(0,'terminal.run',terminal),call(1,'fs.write','{"path":')]},'tool_calls');
+    else if (requests.length===3) {
+      frame({tool_calls:[call(0,'terminal.','{"cmd":"node ')]});
+      frame({tool_calls:[{index:0,function:{name:'run',arguments:'--check probe.js","cwd":"."}'}}]},'tool_calls');
+    } else if (requests.length===4) frame({content:'Проверено'},'stop');
+    else if (requests.length===5) frame({tool_calls:[call(0,'terminal.run',terminal)]},'tool_calls');
+    else {
+      frame({tool_calls:[call(0,'terminal.run',terminal)]});
+      res.write('data: {broken\n\n');
+      frame({},'stop');
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const cfg = require('../core/config').getConfig().engine;
+  const before = {...cfg};
+  t.after(()=>{server.close();Object.assign(cfg,before);});
+  Object.assign(cfg,{host:'127.0.0.1',port:server.address().port,backend:'llama'});
+  const user = [{role:'user',content:'Проверь среду'}];
+  assert.deepEqual((await llm.chatComplete(user)).toolCalls[0].arguments,terminal);
+  let executed=0;
+  const agent = createAgent({llm:{chatComplete:llm.chatStream},generation:{input:65536,output:512,retries:1,repairJson:true},
+    tools:{...api,openai:()=>registry.openai().filter(t=>t.function.name==='terminal.run'),
+      call(name,args){executed++;return api.call(name,args);}}});
+  const result = await agent.run({prompt:user[0].content});
+  assert.equal(result.ok,true,JSON.stringify(result.steps).slice(-600));
+  assert.equal(executed,1);
+  assert.equal(result.retries,1);
+  assert.deepEqual(result.steps.find(s=>s.kind==='tool').args,terminal);
+  const message = requests[3].messages.at(-1);
+  assert.equal(message.tool_call_id,'slot0');
+  assert.equal(JSON.parse(message.content).ok,true,message.content);
+  assert.deepEqual((await llm.chatStream(user)).toolCalls[0].arguments,terminal);
+  assert.equal((await llm.chatStream(user)).finishReason,'incomplete-tool-call');
+  assert.deepEqual(fs.readdirSync(root),['probe.js']);
+});

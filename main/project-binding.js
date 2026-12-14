@@ -55,7 +55,7 @@ function bindLegacy(manager, store, run, sandbox, expected) {
   migrated.status = 'paused';
   delete migrated.integration;
   manager.bind(run.convId, migrated.workspaceId);
-  try { store.saveOrchestration(migrated); }
+  try { if (store.commitRuntime) store.commitRuntime(migrated); else store.saveOrchestration(migrated); }
   catch (error) { manager.bind(run.convId, active || null); throw error; }
 }
 module.exports = { newProject, legacyFolder, bindLegacy };

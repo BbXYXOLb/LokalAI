@@ -55,8 +55,8 @@ function createProgressGuard(task, { limit, recoveries, save }) {
       return true;
     },
     request(details) { if (round) round.request = details; },
-    tool(name, outcome, code, recoverable, detail) {
-      if (round && round.tools.length < 24) round.tools.push({ name, outcome, ...(recoverable ? { recoverable: true } : {}), ...(detail ? { detail } : {}),
+    tool(name, outcome, code, recoverable, detail, actionId, source) {
+      if (round && round.tools.length < 24) round.tools.push({ name, outcome, actionId, source, ...(recoverable ? { recoverable: true } : {}), ...(detail ? { detail } : {}),
         ...(/^[A-Z_]{2,48}$/.test(code) ? { code } : {}) });
     },
     response(kind) { if (round) round.response = kind; },

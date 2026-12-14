@@ -103,6 +103,24 @@ function createStore(file) {
   const writeIntent = db.prepare('INSERT INTO intent_dialogue (conv_id, state) VALUES (?, ?) ON CONFLICT(conv_id) DO UPDATE SET state = excluded.state');
   const deleteIntent = db.prepare('DELETE FROM intent_dialogue WHERE conv_id = ?');
   db.exec('CREATE TABLE IF NOT EXISTS orchestration (conv_id INTEGER PRIMARY KEY, state TEXT NOT NULL)');
+  // Separate ordinary chat snapshots cannot replace a saved project. Each CAS
+  // commits its receipts and compatibility snapshot as one SQLite statement.
+  db.exec('CREATE TABLE IF NOT EXISTS agent_runtime (conv_id INTEGER PRIMARY KEY, state TEXT NOT NULL)');
+  const readAgent = db.prepare('SELECT state FROM agent_runtime WHERE conv_id=?');
+  function runtimeWriter(table) {
+    const insert = db.prepare('INSERT OR IGNORE INTO ' + table + ' (conv_id,state) VALUES (?,?)');
+    const update = db.prepare(`UPDATE ${table} SET state=? WHERE conv_id=?
+      AND COALESCE(json_extract(state,'$.runtimeRevision'),0)=?`);
+    return (run, previous) => {
+      const expected = previous?.runtimeRevision ?? run.runtimeRevision ?? 0;
+      const snapshot = JSON.stringify({ ...run, runtimeRevision: expected + 1 });
+      const result = expected || previous || Object.hasOwn(run, 'runtimeRevision') ? update.run(snapshot, run.convId, expected) : insert.run(run.convId, snapshot);
+      if (!result.changes) throw Object.assign(new Error('Устаревшая ревизия задачи. Обновите состояние.'), {code:'STALE_RUNTIME'});
+      run.runtimeRevision = expected + 1;
+    };
+  }
+  const commitProject = runtimeWriter('orchestration');
+  const commitAgent = runtimeWriter('agent_runtime');
   const readOrchestration = db.prepare('SELECT state FROM orchestration WHERE conv_id = ?');
   const writeOrchestration = db.prepare(`INSERT INTO orchestration (conv_id, state) VALUES (?, ?)
     ON CONFLICT(conv_id) DO UPDATE SET state = excluded.state`);
@@ -133,8 +151,15 @@ function createStore(file) {
       return db.prepare("SELECT role, content FROM messages WHERE conv_id = ? AND role IN ('user','assistant') ORDER BY id DESC LIMIT 6")
         .all(convId).reverse().map(({ role, content }) => ({ role, content: String(content || '').slice(-500) }));
     },
+    getAgentRun(convId) { return jsonCol(readAgent.get(convId)?.state); },
+    runtimeIds() { return db.prepare('SELECT conv_id FROM orchestration UNION SELECT conv_id FROM agent_runtime').all().map(row => row.conv_id); },
+    commitRuntime(run, previous) {
+      (run.lane === 'chat' ? commitAgent : commitProject)(run, previous);
+    },
     getOrchestration(convId) {
-      return jsonCol(readOrchestration.get(convId)?.state);
+      const run = jsonCol(readOrchestration.get(convId)?.state);
+      if (run) run.runtimeRevision ??= 0;
+      return run;
     },
     saveOrchestration(run) {
       writeOrchestration.run(run.convId, JSON.stringify(run));
@@ -145,7 +170,7 @@ function createStore(file) {
       try {
         api.addMessage(run.convId, message);
         if (receipt) api.addMessage(run.convId, { role: 'assistant', content: receipt });
-        api.saveOrchestration(run);
+        api.commitRuntime(run, run);
         db.exec('COMMIT');
       } catch (error) {
         db.exec('ROLLBACK');
@@ -213,6 +238,7 @@ function createStore(file) {
     },
     deleteConversation(id) {
       db.prepare('DELETE FROM messages WHERE conv_id = ?').run(id);
+      db.prepare('DELETE FROM agent_runtime WHERE conv_id = ?').run(id);
       db.prepare('DELETE FROM orchestration WHERE conv_id = ?').run(id);
       db.prepare('DELETE FROM task_dataset_rows WHERE conv_id = ?').run(id);
       db.prepare('DELETE FROM conversations WHERE id = ?').run(id);

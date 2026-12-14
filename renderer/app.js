@@ -1017,7 +1017,8 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
   $('#orchestration-attempts').replaceChildren(...attempts.map((attempt) => {
     const details = element('details');
     details.append(element('summary', '', 'Попытка ' + attempt.number + ' · ' + attempt.source));
-    if (attempt.error) details.append(element('p', '', attempt.error));
+    if (attempt.error) details.append(element('p', '', [({incomplete:'Неполный ответ',syntax:'Синтаксис JSON',schema:'Схема',semantic:'Смысл плана'})[attempt.kind], attempt.error].filter(Boolean).join(' · ')));
+    if (attempt.repairField) details.append(element('p', '', 'Повторная проверка поля ' + attempt.repairField));
     if (attempt.value !== undefined) details.append(element('p', '', 'Отклонённое значение: ' + attempt.value));
     if (attempt.raw != null) {
       const raw = element('textarea');
@@ -1026,6 +1027,14 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
       raw.setAttribute('aria-label', 'Ответ планировщика, попытка ' + attempt.number);
       raw.value = attempt.raw;
       details.append(raw);
+    }
+    if (!active && !plan.tasks.length && attempt.raw && !attempt.truncated && plan.status !== 'cancelled') {
+      const review = element('button', '', 'Открыть ответ в редакторе плана');
+      review.onclick = () => {
+        $('#orchestration-json').value = attempt.raw;
+        $('#orchestration-edit-form').hidden = false;
+      };
+      details.append(review);
     }
     if (attempt.truncated) details.append(element('p', '', 'Ответ сохранён частично.'));
     return details;
@@ -1275,7 +1284,7 @@ $('#orchestration-edit-form').onsubmit = (event) => {
   event.preventDefault();
   run(async () => {
     try {
-      if (await projectControl('edit', { plan: JSON.parse($('#orchestration-json').value) })) $('#orchestration-edit-form').hidden = true;
+      if (await projectControl('edit', { plan: $('#orchestration-json').value })) $('#orchestration-edit-form').hidden = true;
     } catch { $('#orchestration-control-status').textContent = 'Проверьте JSON плана'; }
   });
 };

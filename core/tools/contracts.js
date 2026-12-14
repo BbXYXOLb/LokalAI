@@ -54,12 +54,13 @@ function toolFailure(error) {
     return { ok: false, code: 'TOOL_RUNTIME_ERROR', error: 'Внутренний сбой инструмента (' + error.name +
       '). Результат неизвестен. Проверь состояние другим инструментом, не повторяй действие.' };
   }
-  return { ok: false, error: String(error?.message || error) };
+  return { ok: false, error: String(error?.message || error),
+    ...(['ENOENT','EACCES','ENOSPC','ECONNREFUSED','ECONNRESET','ETIMEDOUT'].includes(error?.code) ? {code:error.code} : {}) };
 }
 
 function outcome(receipt) {
   const result = receipt.result;
-  const failed = receipt.ok && (result?.timeout === true || typeof result?.exit === 'number' && result.exit !== 0);
+  const failed = receipt.ok && (result?.timeout === true || typeof result?.exit === 'number' && result.exit !== 0 || result?.exit === null && !!result.reason);
   const ok = receipt.ok && !failed;
   const code = receipt.code || (ok ? 'OK' : failed ? result.timeout ? 'COMMAND_TIMEOUT' : 'COMMAND_FAILED' : 'TOOL_ERROR');
   const phase = ok ? 'completed' :
@@ -67,7 +68,11 @@ function outcome(receipt) {
     /^(TOOL_UNAVAILABLE|INVALID_TOOL_SCHEMA|DOCKER_UNAVAILABLE)$/.test(code) ? 'availability' :
     /^(ACCESS_|APPROVAL_|COMMAND_POLICY|PROJECT_SCOPE|TERMINAL_SCOPE|TOOL_DENIED)/.test(code) ? 'policy' :
     /^(ABORTED|PROCESS_CANCELLED)$/.test(code) ? 'cancelled' : 'execution';
-  return { ...receipt, ok, code, phase, recoverable: !!receipt.recoverable,
+  const source = ok ? 'tool' : phase === 'policy' ? 'permission' :
+    ['syntax','validation'].includes(phase) ? 'model' :
+    /^(DOCKER_|ENOENT|ENOSPC|ECONN|ETIMEDOUT|EACCES)/.test(code) ? 'environment' :
+    ['runtime','availability'].includes(phase) || code === 'EFFECT_UNKNOWN' ? 'runtime' : 'tool';
+  return { ...receipt, ok, code, phase, source, recoverable: !!receipt.recoverable,
     ...(!ok && !receipt.error ? { error: result?.timeout ? 'Истекло время операции' : 'Код выхода ' + result?.exit } : {}) };
 }
 
