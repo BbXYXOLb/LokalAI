@@ -163,7 +163,7 @@ function validatePlan(input, config, providers = [], root) {
         check.path === file && ['changed', 'contains', 'json', 'javascript', 'records', 'workbook'].includes(check.type)));
       if (unchecked) {
         const index = entry.artifacts.findIndex((value) => key(planPath(value, root)) === key(unchecked));
-        throw new PlanValidationError(field + '.artifacts[' + index + ']', 'Для артефакта нужен критерий changed, contains, json или javascript', unchecked);
+        throw new PlanValidationError(field + '.artifacts[' + index + ']', 'Для артефакта нужен критерий changed, contains, json, javascript, records или workbook', unchecked);
       }
     }
     if (!local && (files.length || artifacts.length || checks.length !== 1)) throw new PlanValidationError(field + '.model', 'Внешний этап может вернуть только структурированную рекомендацию', entry.model);
@@ -305,8 +305,13 @@ function checkCoverage(run, tasks, continuation = false) {
   if ((continuation || spec.development) && !execution.some(task => task.model === 'local')) fail('После обследования нужны этапы выполнения.');
   if (spec.stages.length) {
     const covered = new Set(execution.flatMap((task, index) => task.covers ?? [index + 1]));
-    if (execution.some(task => task.covers?.some(number => number > spec.stages.length))) {
-      fail('В covers указаны несуществующие номера этапов ТЗ.');
+    for (const task of execution) {
+      const index = task.covers?.findIndex(number => number > spec.stages.length);
+      if (index >= 0) {
+        const value = task.covers[index];
+        throw Object.assign(new PlanValidationError('tasks[' + tasks.indexOf(task) + '].covers[' + index + ']',
+          'Номер ' + value + ' отсутствует в ТЗ. Допустимы номера 1–' + spec.stages.length, value), { code: 'INVALID_PLAN' });
+      }
     }
     const missing = spec.stages.filter((stage, index) => !covered.has(index + 1));
     if (missing.length) fail('План не охватывает этапы ТЗ: ' + missing.join('; '));
@@ -329,9 +334,10 @@ function plannerPrompt(project, providerIds, hasTestCommand) {
   return [
     'Разбей исходную цель на небольшие действия с независимыми проверками. Верни только JSON.',
     'Форма: {"decisions":[],"tasks":[{"id":"id","title":"...","goal":"...","priority":3,"weight":1,"model":"local","dependencies":[],"inputs":[],"files":["file.txt"],"artifacts":["file.txt"],"criteria":[{"type":"changed","path":"file.txt"}]}]}',
-    'Сохрани все этапы, зависимости, критерии и конечные артефакты исходного ТЗ. Если объединяешь этапы, укажи для каждого действия covers:[1,2] с реальными номерами этапов ТЗ. Отчёт об обследовании является промежуточным результатом разработки.',
+    'Сохрани все этапы, зависимости, критерии и конечные артефакты исходного ТЗ. Не более maxTasks действий. При stageCount > 0 укажи covers для каждого исполняемого действия. Это номера из раздела «Этапы» от 1 до stageCount, до 12 номеров в диапазоне 1–12. Охвати все пункты без учёта предварительного обследования. Отчёт об обследовании является промежуточным результатом разработки.',
     'Сборочные файлы (JAR, APK, EXE и другие бинарные результаты) должна создавать разрешённая команда проверки. Не записывай их как текст. В artifacts указывай исходники.',
     'Только вспомогательному исследованию без артефактов и контрактов (критерий advice или exists) можно задать optionalResearch — строку с конкретным запасным способом для зависимого локального этапа. Обязательные этапы ТЗ пропускать нельзя.',
+    'id уникален, до 64 латинских букв, цифр, _ и -, начинается с буквы или цифры. inputs до 8 строк по 300 символов, decisions до 10 строк по 500. contracts до 12, text в contracts и contains до 500 символов.',
     'title до 120 символов, priority целое 1–5, goal содержит полную цель этапа, criteria от 1 до 12. Не дублируй всё ТЗ в каждом этапе.',
     'weight — относительный вес результата от 1 до 100. Используй больший вес для этапов с более существенным результатом.',
     'Локальные инструменты читают рабочую папку проекта и записывают только перечисленные артефакты. Поддерживаемые проверки: exists, changed, contains (text), json, javascript (синтаксис скрипта). Для создания или изменения используй changed. ',
@@ -339,7 +345,7 @@ function plannerPrompt(project, providerIds, hasTestCommand) {
     hasTestCommand ? 'Используй {"type":"test"} для проверки командой, заданной пользователем. Перечисляй в files входы тестирования.' : '',
     'files и artifacts — массивы строк. Каждый путь artifacts и файлового criteria должен совпадать с элементом files того же этапа. Используй относительные пути с /, без .., абсолютных путей, шаблонов и каталогов. criteria — массив объектов type/path, а для contains добавь text.',
     'Для зависимых компонентов укажи contracts: [{kind:"signature"|"data"|"api",path:"файл из files",text:"точный фрагмент исходника"}]. Потребители должны соблюдать эти контракты. Перечисляй в artifacts все файлы, которые план создаёт или меняет.',
-    'В files до 12 конкретных файлов, в artifacts до 8. Каждому artifacts нужен критерий changed, contains, json или javascript для того же пути. Пути пишутся строками и совпадают буквально; например app/src/main/AndroidManifest.xml. Запрещены app/src/** и корневые каталоги.',
+    'В files до 12 конкретных файлов, в artifacts до 8. Каждому artifacts нужен критерий changed, contains, json, javascript, records или workbook для того же пути. Пути пишутся строками и совпадают буквально; например app/src/main/AndroidManifest.xml. Запрещены app/src/** и корневые каталоги.',
     'Для проверяемой количественной цели используй records для массива JSON-объектов: path, key (уникальный ID), required (обязательные поля), target, quantity:minimum/exact/approximate, tolerance. Допуск допустим только для явно приблизительной цели пользователя (до 10%). Записи сохраняются партиями через data.merge. Для итогового XLSX используй workbook.',
     'dependencies — массив существующих id, без ссылки на себя и без циклов. Не используй названия этапов вместо ID.',
     'Если точные файлы ещё неизвестны, верни только локальный этап обследования: discovery:true, files:[], artifacts:[], criteria:[{"type":"discovery"}]. Исполнитель прочитает проект и предложит конкретные пути. После обследования планировщик составит этапы и проверит область записи.',

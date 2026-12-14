@@ -1066,9 +1066,11 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       } catch (error) { throw Object.assign(error, { phase: 'workspace', operation: 'project.inventory' }); }
       const planned = await projectCatalog(run, workspacePermissions, store, signal, toolMode, !!confirmProject);
       run.plannerCatalog = { hash: planned.hash, tools: planned.names, decisions: planned.decisions };
+      const limits = discovery ? { ...run.config, maxTasks: run.config.maxTasks - run.tasks.length } : run.config;
       const prompt = plannerPrompt(path.basename(scope.root), run.providers, !!run.config.testCommand.trim() || !!scope.devImage?.()) +
         '\nЭтапы могут читать, просматривать и искать файлы во всей разрешённой папке. Объявляй в files только входы проверки и в artifacts только файлы, которые будут записаны.\n' +
-        JSON.stringify({ goal: run.goal, constraints: run.constraints, updates: run.updates, maxTasks: run.config.maxTasks,
+        JSON.stringify({ goal: run.goal, constraints: run.constraints, updates: run.updates, maxTasks: limits.maxTasks,
+          stageCount: run.specification.stages.length, requiredArtifacts: run.specification.artifacts.filter(file => !run.specification.buildOutputs.includes(file)),
           executionTools: planned.names, confirm: planned.names.filter(name => planned.decisions[name] === 'confirm') }) +
         '\nЭто возможности локального исполнителя. Права на конкретное действие проверяются отдельно. Для критериев запуска и проверки процесса может потребоваться отдельное согласие на терминал. Обследование ограничено fs.list, fs.read и fs.search. data.merge доступен только для объявленного артефакта records, project.finding для длинных результатов зависимостей.';
       const continuation = discovery ? '\nОбследование завершено. Верни только новые исполняемые этапы без discovery и ссылок на завершённые ID. Существующие ID: ' +
@@ -1081,7 +1083,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       let previous = '';
       let previousSource;
       let draft;
-      const { repairTarget, applyRepair } = require('../core/plan-response');
+      const { completeEnvelope, repairTarget, applyRepair } = require('../core/plan-response');
       const safe = (value) => scrub(redact(value))
         .replace(/("(?:[^"\\]*(?:token|secret|password|api[_-]?key|authorization)[^"\\]*)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi, '$1"[скрыто]"')
         .replace(/("(?:(?:api[_-]?)?token|secret|password)"\s*:\s*)"[^"\n]*$/gi, '$1"[скрыто]"');
@@ -1119,15 +1121,16 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           diagnostic.raw = safe(previous).slice(0, 32000);
           diagnostic.truncated = safe(previous).length > 32000;
           run.planningTokens = (run.planningTokens || 0) + (response.usage?.total_tokens || 0);
-          if (['length','incomplete-tool-call','repetition','reasoning-limit'].includes(response.finishReason)) {
+          diagnostic.finishReason = response.finishReason;
+          const envelope = response.finishReason === 'length' ? completeEnvelope(previous) : previous;
+          if (envelope === undefined || ['incomplete-tool-call','repetition','reasoning-limit'].includes(response.finishReason)) {
             throw Object.assign(new Error('Незавершённый ответ планировщика (' + response.finishReason + ')'),
               { stopReason:response.finishReason, code:'INVALID_PLAN', phase:'plan-validation', field:'JSON', kind:'incomplete' });
           }
           try {
-            const limits = discovery ? { ...run.config, maxTasks: run.config.maxTasks - run.tasks.length } : run.config;
             const auto = scope.devImage?.() && !limits.testCommand;
             if (!target) draft = undefined;
-            draft = applyRepair(draft, target, previous);
+            draft = applyRepair(draft, target, envelope);
             if (target) diagnostic.repairField = target.field;
             const candidate = validatePlan(draft, auto ? { ...limits, testCommand: 'auto' } : limits, run.providers, scope.root);
             if (auto && candidate.tasks.some(t => t.criteria.some(c => c.type === 'test'))) {

@@ -22,6 +22,17 @@ function parseModelJson(input) {
   }
 }
 
+// A token limit can coincide with the last byte of a complete response.
+// Never salvage a prefix, a partial fence or an object embedded in prose.
+function completeEnvelope(input) {
+  const text = input.trim();
+  const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*)\r?\n[ \t]*```$/i.exec(text);
+  try {
+    const value = JSON.parse(fenced ? fenced[1] : text);
+    if (value && typeof value === 'object') return value;
+  } catch { /* incomplete generation */ }
+}
+
 function planObject(input) {
   const raw = parseModelJson(input);
   const plan = Array.isArray(raw) ? { tasks: raw } : raw;
@@ -68,4 +79,4 @@ function applyRepair(plan, target, reply) {
   tasks[target.index] = { ...tasks[target.index], [target.key]: value.value };
   return planObject({ ...plan, tasks });
 }
-module.exports = { parseModelJson, planObject, repairTarget, applyRepair };
+module.exports = { completeEnvelope, parseModelJson, planObject, repairTarget, applyRepair };

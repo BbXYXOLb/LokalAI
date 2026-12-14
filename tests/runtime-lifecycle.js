@@ -212,3 +212,59 @@ test('OpenAI-compatible HTTP — объект, строковые фрагмен
   assert.equal((await llm.chatStream(user)).finishReason,'incomplete-tool-call');
   assert.deepEqual(fs.readdirSync(root),['probe.js']);
 });
+
+for (const planner of ['local','deepseek']) {
+  test('nightly.145 — полный ответ при finish_reason=length, ' + planner, async t => {
+    const {store,convId,workspaceId,root,permissions} = setup(t);
+    const raw = fenced(fixture);
+    const model = () => ({content:raw,finishReason:'length'});
+    const engine = createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,
+      providers:()=>({role:'coordinator',autoDelegate:true,providers:[{id:'deepseek'}],maxProviderRequests:2}),
+      model:{local:model,external:model}});
+    const run = await engine.start({convId,workspaceId,root,goal:'Этапы\n1. A\n2. B\n3. C\n4. D\n5. E',
+      config:settings({planner}),providers:['deepseek']});
+    assert.equal(run.tasks.length,8,JSON.stringify(run.planningAttempts.map(a=>[a.source,a.field,a.error])));
+    assert.equal(run.planningAttempts.length,1);
+    assert.equal(run.planningAttempts[0].source,planner);
+    assert.equal(run.planningAttempts[0].finishReason,'length');
+    assert.deepEqual(run.tasks.map(t=>t.criteria),fixture.tasks.map(t=>t.criteria));
+  });
+}
+
+test('nightly.145 — ошибка покрытия содержит индекс, значение и допустимый диапазон в запросе исправления', async t => {
+  const {store,convId,workspaceId,root,permissions} = setup(t);
+  const prompts = [];
+  const engine = createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,
+    providers:()=>({}),model:{local(messages) {
+      prompts.push(messages[0].content);
+      return {content:fenced(fixture),finishReason:'stop'};
+    }}});
+  const run = await engine.start({convId,workspaceId,root,goal:'Этапы\n1. A\n2. B\n3. C\n4. D',
+    config:settings(),providers:[]});
+  assert.equal(run.tasks.length,0);
+  assert.equal(run.planningAttempts[0].field,'tasks[7].covers[0]',run.planningAttempts[0].error);
+  assert.equal(run.planningAttempts[0].value,'5');
+  assert.match(prompts[1],/tasks\[7\]\.covers\[0\]/);
+  assert.match(prompts[1],/1–4/);
+  assert.equal(prompts.length,2);
+});
+
+test('length не разрешает незакрытый JSON, выход из проекта или потерю обязательного результата', async t => {
+  const raw = fenced(fixture);
+  for (const [content,goal,field] of [
+    [raw.slice(0,-5),'Проверка','JSON'],
+    [raw.slice(0,-3),'Проверка','JSON'],
+    [raw + '\n{}','Проверка','JSON'],
+    [raw.replace('"DESIGN.md"', '"../outside.txt"'),'Проверка','tasks[0].files[0]'],
+    [raw,'Артефакты\nrequired.txt','tasks'],
+    [raw,'Этапы\n1. A\n2. B\n3. C\n4. D\n5. E\n6. F','tasks'],
+  ]) {
+    const {store,convId,workspaceId,root,permissions} = setup(t);
+    const engine = createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,
+      providers:()=>({}),model:{local:()=>({content,finishReason:'length'})}});
+    const run = await engine.start({convId,workspaceId,root,goal,config:settings({attempts:1}),providers:[]});
+    assert.equal(run.tasks.length,0);
+    assert.equal(run.planningAttempts[0].field,field);
+    assert.deepEqual(fs.readdirSync(root),[]);
+  }
+});
