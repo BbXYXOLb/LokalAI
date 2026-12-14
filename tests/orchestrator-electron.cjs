@@ -171,6 +171,10 @@ async function main() {
     assert.deepEqual((await page.evaluate(() => window.api.invoke('project:plan'))).run, originalPlan);
     const clarification = 'Добавь уточнение к отчёту экспорта';
     assert.equal((await chat(clarification)).ok, true);
+    const stale = await page.evaluate(({convId,id,runtimeRevision}) => window.api.invoke('project:control', {
+      action:'resume', expected:{convId,id,runtimeRevision},
+    }),originalPlan);
+    assert.equal(stale.diagnostic.code,'STALE_RUNTIME');
     assert.equal((await chat('Продолжи')).projectPlan, true);
     const retryBlocked = await page.evaluate(() => window.api.invoke('agent:continue'));
     assert.equal(retryBlocked.projectPlan, true);
@@ -367,6 +371,8 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.startsWith('Готово'));
     assert.equal(sent.at(-1).tools, undefined);
     assert.deepEqual(JSON.parse(await fs.readFile(checkpointPath, 'utf8')), checkpoint);
+    // Simulate a missing compatibility mirror. The SQLite checkpoint owns the turn.
+    await fs.rename(checkpointPath, checkpointPath + '.backup');
     await page.locator('#input').fill('Продолжи предыдущую задачу');
     await page.locator('#btn-send').click();
     await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.startsWith('Готово'));

@@ -106,6 +106,12 @@ function createStore(file) {
   // Separate ordinary chat snapshots cannot replace a saved project. Each CAS
   // commits its receipts and compatibility snapshot as one SQLite statement.
   db.exec('CREATE TABLE IF NOT EXISTS agent_runtime (conv_id INTEGER PRIMARY KEY, state TEXT NOT NULL)');
+  // Keep the large history outside progress snapshots. The owner revision and
+  // its checkpoint are committed together, including after a WAL recovery.
+  db.exec('CREATE TABLE IF NOT EXISTS runtime_checkpoint (conv_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE, state TEXT NOT NULL)');
+  const checkpoint = db.prepare('SELECT state FROM runtime_checkpoint WHERE conv_id=?');
+  const putCheckpoint = db.prepare('INSERT OR REPLACE INTO runtime_checkpoint(conv_id,state) VALUES (?,?)');
+  const dropCheckpoint = db.prepare('DELETE FROM runtime_checkpoint WHERE conv_id=?');
   const readAgent = db.prepare('SELECT state FROM agent_runtime WHERE conv_id=?');
   function runtimeWriter(table) {
     const insert = db.prepare('INSERT OR IGNORE INTO ' + table + ' (conv_id,state) VALUES (?,?)');
@@ -155,6 +161,25 @@ function createStore(file) {
     runtimeIds() { return db.prepare('SELECT conv_id FROM orchestration UNION SELECT conv_id FROM agent_runtime').all().map(row => row.conv_id); },
     commitRuntime(run, previous) {
       (run.lane === 'chat' ? commitAgent : commitProject)(run, previous);
+    },
+    getRuntimeCheckpoint(convId) { return jsonCol(checkpoint.get(convId)?.state); },
+    clearRuntimeCheckpoint(convId) { dropCheckpoint.run(convId); },
+    commitCheckpoint(run, state) {
+      if (state && (state.runtimeId !== run.id || (state.projectId ?? null) !== (run.lane === 'chat' ? null : run.id))) {
+        throw Object.assign(new Error('Контрольная точка другой задачи'), {code:'STALE_RUNTIME'});
+      }
+      const next = { ...run };
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        api.commitRuntime(next, run);
+        if (state) putCheckpoint.run(run.convId, JSON.stringify({ ...state, runtimeRevision: next.runtimeRevision }));
+        else dropCheckpoint.run(run.convId);
+        db.exec('COMMIT');
+        run.runtimeRevision = next.runtimeRevision;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     },
     getOrchestration(convId) {
       const run = jsonCol(readOrchestration.get(convId)?.state);
@@ -238,6 +263,7 @@ function createStore(file) {
     },
     deleteConversation(id) {
       db.prepare('DELETE FROM messages WHERE conv_id = ?').run(id);
+      dropCheckpoint.run(id);
       db.prepare('DELETE FROM agent_runtime WHERE conv_id = ?').run(id);
       db.prepare('DELETE FROM orchestration WHERE conv_id = ?').run(id);
       db.prepare('DELETE FROM task_dataset_rows WHERE conv_id = ?').run(id);

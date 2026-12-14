@@ -268,3 +268,37 @@ test('length не разрешает незакрытый JSON, выход из 
     assert.deepEqual(fs.readdirSync(root),[]);
   }
 });
+
+test('SQLite — точка продолжения и ревизия записаны вместе, устаревшие команды и поздние записи отклоняются', async t => {
+  const {store,convId,reopen} = setup(t);
+  const engine = createOrchestrator({store});
+  let late;
+  await engine.agentTurn(convId,null,async (run,save,checkpoint)=>{
+    const state = {runtimeId:run.id,history:[{role:'user',content:'продолжить после паузы'}]};
+    const stale = structuredClone(run);
+    late = () => checkpoint(state);
+    checkpoint(state);
+    assert.equal(store.getRuntimeCheckpoint(convId).runtimeRevision,engine.current(convId).runtimeRevision);
+    assert.throws(()=>store.commitCheckpoint(stale,{...state,history:[]}),{code:'STALE_RUNTIME'});
+    assert.throws(()=>checkpoint({...state,runtimeId:'other'}),{code:'STALE_RUNTIME'});
+    return {resumable:true};
+  });
+  assert.throws(late,{code:'STALE_RUNTIME'});
+  const db = reopen();
+  const next = createOrchestrator({store:db});
+  const saved = db.getRuntimeCheckpoint(convId);
+  assert.equal(saved.history.length,1);
+  await next.agentTurn(convId,null,async run=>{
+    assert.equal(run.id,saved.runtimeId);
+    return {ok:true};
+  },true);
+  assert.equal(db.getRuntimeCheckpoint(convId),null);
+  const plan = {convId,id:'owner',status:'paused',tasks:[]};
+  db.commitRuntime(plan);
+  const old = next.get(convId);
+  db.commitRuntime(plan);
+  await assert.rejects(next.resume(convId,undefined,old),{code:'STALE_RUNTIME'});
+  assert.throws(()=>next.checkCommand(convId,{...plan,convId:convId+1}),{code:'STALE_RUNTIME'});
+  assert.throws(()=>next.checkCommand(convId,{...old,id:'other'},true),{code:'STALE_RUNTIME'});
+  assert.equal(next.checkCommand(convId,old,true).runtimeRevision,plan.runtimeRevision);
+});

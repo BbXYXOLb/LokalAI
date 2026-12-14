@@ -386,7 +386,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   const active = new Map();
   const settled = task => task.status === 'done' || task.status === 'skipped';
   const deadlines = new WeakMap();
-  const save = (run, previous) => {
+  const save = (run, previous, checkpoint) => {
     run.lastActivityAt = Date.now();
     const clock = deadlines.get(run);
     if (clock) {
@@ -400,7 +400,8 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
         clock.arm();
       }
     }
-    if (store.commitRuntime) store.commitRuntime(run, previous);
+    if (checkpoint !== undefined && store.commitCheckpoint) store.commitCheckpoint(run, checkpoint);
+    else if (store.commitRuntime) store.commitRuntime(run, previous);
     else if (run.lane !== 'chat') store.saveOrchestration(run);
     changed(run.convId);
   };
@@ -471,7 +472,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
   }
   function current(convId) {
     const owner = active.get(convId);
-    if (owner?.agent) return owner.agent;
+    if (owner?.agent) return owner.agent.lane === 'chat' ? store.getAgentRun?.(convId) ?? owner.agent : get(convId);
     const project = get(convId);
     const chat = store.getAgentRun?.(convId);
     return !owner && chat && (!project || chat.lastActivityAt > project.lastActivityAt &&
@@ -555,7 +556,10 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       run.activeSince = Date.now();
       run.activity = { kind: 'preparing' };
       persist();
-      result = await execute(run, persist);
+      result = await execute(run, persist, state => {
+        if (active.get(convId) !== owner) throw Object.assign(new Error('Задача уже завершена'), { code:'STALE_RUNTIME' });
+        save(run, undefined, state);
+      });
       return result;
     } catch (error) {
       run.diagnostic = failure(error, 'stage-execution', run);
@@ -566,7 +570,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       if (result?.diagnostic && !result.ok && !result.resumable) run.diagnostic = result.diagnostic;
       run.status = result?.aborted || result?.resumable ? 'paused' : result?.ok ? 'answered' : 'error';
       active.delete(convId);
-      if (run.runtimeRevision != null || !store.commitRuntime) save(run);
+      if (run.runtimeRevision != null || !store.commitRuntime) save(run, undefined, run.status === 'answered' ? null : undefined);
     }
   }
 
@@ -741,9 +745,18 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     } finally { active.delete(convId); }
   }
 
-  async function resume(convId, signal) {
-    if (active.has(convId)) throw new Error('Проект уже выполняется');
+  function checkCommand(convId, expected, stopping = false) {
     const run = get(convId);
+    if (expected && (expected.convId !== convId || expected.id !== run?.id ||
+        !stopping && expected.runtimeRevision !== run?.runtimeRevision)) {
+      throw Object.assign(new Error('План изменился. Обновите состояние перед повтором команды.'), {code:'STALE_RUNTIME'});
+    }
+    return run;
+  }
+
+  async function resume(convId, signal, expected) {
+    if (active.has(convId)) throw new Error('Проект уже выполняется');
+    const run = checkCommand(convId, expected);
     if (!run?.tasks.length || run.status === 'cancelled') throw new Error('Нет плана для продолжения');
     await recheck(convId, signal);
     if (active.has(convId)) throw new Error('Проект уже выполняется');
@@ -1065,7 +1078,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
     save(run);
   }
 
-  return { get, current, agentTurn, start, resume, edit, modify, projectMessage, increaseBudget, setIntegrationCommand, setProgressLimits, recheck };
+  return { get, current, checkCommand, agentTurn, start, resume, edit, modify, projectMessage, increaseBudget, setIntegrationCommand, setProgressLimits, recheck };
 }
 
 module.exports = { legacyToolStop, specification, checkCoverage, settings, projectBudget, defaults, settingsRanges, relative, validId, chatIntent, projectIntent, shouldPlan, validatePlan, plannerPrompt, createOrchestrator, parseModelJson, planPath };

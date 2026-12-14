@@ -491,12 +491,12 @@ async function voiceCommand(text, spoken = true) {
       return say(error ? typeof error === 'string' ? error : error.error : 'Ошибок проекта не зарегистрировано.');
     }
     if (action === 'continue') {
-      if (project?.stages?.length && ['paused', 'blocked'].includes(project.status)) return projectControl('resume');
+      if (project?.stages?.length && ['paused', 'blocked'].includes(project.status)) return projectControl('resume', {}, project);
       if (resumable) return send(true);
       return say('Нет задачи, доступной для продолжения.');
     }
     if (project?.id && (project.status === 'running' || project.status === 'planning')) {
-      return projectControl('pause-project');
+      return projectControl('pause-project', {}, project);
     }
     if (activeTurn || compilingIntent) window.api.send('chat:abort');
     else say('Нет выполняющейся задачи.');
@@ -950,7 +950,7 @@ const projectStates = {
   planning: 'Планирование', pending: 'Ожидает', running: 'Выполняется', verifying: 'Проверяется',
   skipped: 'Пропущен · выбран запасной способ', paused: 'Приостановлен', done: 'Завершён', error: 'Ошибка', blocked: 'Заблокирован', cancelled: 'Отменён',
 };
-let shownPlan;
+let shownPlan, editBase;
 let planRefreshPending = false;
 let planDirty = false;
 function showProjectSettings(result) {
@@ -1031,6 +1031,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
     if (!active && !plan.tasks.length && attempt.raw && !attempt.truncated && plan.status !== 'cancelled') {
       const review = element('button', '', 'Открыть ответ в редакторе плана');
       review.onclick = () => {
+        editBase = plan;
         $('#orchestration-json').value = attempt.raw;
         $('#orchestration-edit-form').hidden = false;
       };
@@ -1160,9 +1161,12 @@ async function refreshProjectPlan() {
     }
   } finally { planRefreshPending = false; }
 }
-async function projectControl(action, payload = {}) {
+function planVersion(plan) {
+  return plan && { convId: plan.convId, id: plan.id, runtimeRevision: plan.runtimeRevision };
+}
+async function projectControl(action, payload = {}, plan = action === 'edit' ? editBase : shownPlan) {
   const output = $('#orchestration-control-status');
-  const result = await invoke('project:control', { action, ...payload });
+  const result = await invoke('project:control', { action, ...payload, expected: planVersion(plan) });
   output.textContent = result.ok ? '' : result.error || 'Операция недоступна';
   await refreshProjectPlan();
   return result.ok;
@@ -1227,12 +1231,12 @@ function scheduleTaskProgress() {
         window.TaskProgress.panel($('#task-progress-panel'), current, current?.id ? () => show('project-plan') : null, {
           navigate: show,
           check: () => run(async () => {
-            const result = await invoke('project:control', { action: 'recheck' });
+            const result = await invoke('project:control', { action: 'recheck', expected: planVersion(current) });
             notify(result.ok ? 'Проверка завершена. Состояние этапов обновлено.' : result.error || 'Проверка недоступна');
             scheduleTaskProgress();
           }),
-          retry: (id) => run(() => projectControl('retry', { id })),
-          resume: () => run(() => projectControl('resume')),
+          retry: (id) => run(() => projectControl('retry', { id }, current)),
+          resume: () => run(() => projectControl('resume', {}, current)),
         });
         const list = $('#background-progress');
         const items = view.background || [];
@@ -1275,6 +1279,7 @@ for (const action of ['resume', 'pause', 'cancel']) {
   $('#orchestration-' + action).onclick = () => run(() => projectControl(action === 'resume' ? action : action + '-project'));
 }
 $('#orchestration-edit').onclick = () => {
+  editBase = shownPlan;
   $('#orchestration-json').value = !shownPlan.tasks.length && shownPlan.planningAttempts?.at(-1)?.raw ||
     JSON.stringify({ tasks: shownPlan.tasks, decisions: shownPlan.decisions }, null, 2);
   $('#orchestration-edit-form').hidden = false;

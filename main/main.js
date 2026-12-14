@@ -317,7 +317,9 @@ const RESUME_DIR = path.join(config.ROOT, 'data', 'agent-resume');
 function resumeFile(convId) {
   return path.join(RESUME_DIR, String(convId) + '.json');
 }
-function saveAgentResume(convId, state) {
+function saveAgentResume(convId, commit, state) {
+  // SQLite is authoritative. Mirror the legacy file for older installations.
+  commit?.(state);
   try {
     fs.mkdirSync(RESUME_DIR, { recursive: true });
     const file = resumeFile(convId);
@@ -330,6 +332,8 @@ function saveAgentResume(convId, state) {
 }
 function loadAgentResume(convId, remoteSafe = remoteConversation(convId)) {
   try {
+    const saved = store?.getRuntimeCheckpoint?.(convId);
+    if (saved) return !!saved.remoteSafe === remoteSafe ? saved : null;
     const f = resumeFile(convId);
     if (!fs.existsSync(f)) return null;
     const state = JSON.parse(fs.readFileSync(f, 'utf8'));
@@ -338,7 +342,8 @@ function loadAgentResume(convId, remoteSafe = remoteConversation(convId)) {
     return null;
   }
 }
-function deleteAgentResume(convId) {
+function deleteAgentResume(convId, clear = true) {
+  if (clear) store?.clearRuntimeCheckpoint?.(convId);
   try {
     fs.unlinkSync(resumeFile(convId));
   } catch (e) {
@@ -521,7 +526,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         summarizer: makeSummarizer(controller.signal, activity, provider, gen),
       } : null,
       onCheckpoint: gen.checkpoints && convId ? (messages) => {
-        saveAgentResume(convId, { prompt, projectId, runtimeId: activity.actions?.owner.id, remoteSafe, profile, history: messages, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: 'checkpoint', limit: gen.steps, at: Date.now() });
+        saveAgentResume(convId, activity.checkpoint, { prompt, projectId, runtimeId: activity.actions?.owner.id, remoteSafe, profile, history: messages, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: 'checkpoint', limit: gen.steps, at: Date.now() });
       } : undefined,
       onCompressed: (s) => {
         if (store && convId && s) {
@@ -556,9 +561,9 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     }
     const resumable = r.reason === 'approval-required' || gen.checkpoints && (isResumableReason(r.reason) || (['llm-error', 'aborted'].includes(r.reason) && !!loadAgentResume(convId, remoteSafe)));
     if (resumable && Array.isArray(r.history) && r.history.length) {
-      saveAgentResume(convId, { prompt, projectId, runtimeId: activity.actions?.owner.id, remoteSafe, profile, history: r.history, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
+      saveAgentResume(convId, activity.checkpoint, { prompt, projectId, runtimeId: activity.actions?.owner.id, remoteSafe, profile, history: r.history, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
     } else if (r.reason === 'done') {
-      deleteAgentResume(convId);
+      deleteAgentResume(convId, !activity.checkpoint);
     }
     const work = activity.snapshot();
     const agentInfo = {
@@ -571,7 +576,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       steps: (r.steps || []).map((s) => ({
         kind: s.kind,
         name: s.name || null,
-        ok: s.ok, code: s.code, phase: s.phase,
+        ok: s.ok, code: s.code, phase: s.phase, actionId: s.actionId, source: s.source,
         ms: s.ms,
         error: s.error ? inspect(s.error).text : undefined,
         summary: stepSummary(s),
@@ -1571,7 +1576,7 @@ function registerIpc() {
           if (store && convId) deleteAgentResume(convId);
           return runAgentTurn({ convId, prompt, history, remoteSafe, provider, controller, activity:turn, profile, modelLabel });
         };
-        const r = remoteSafe || !projectOrchestration ? await execute(activity) : await trackedTurn(convId, null, execute);
+        const r = !projectOrchestration ? await execute(activity) : await trackedTurn(convId, null, execute);
         // Слияние: сжатие контекста ДО запроса (шаг 2) + сжатие внутри цикла.
         if (r && compression.did) {
           if (!r.compression) r.compression = { did: true, before: 0, after: 0 };
@@ -1763,6 +1768,10 @@ function registerIpc() {
     const convId = currentConvId;
     if (!fromMainFrame(evt) || !projectOrchestration || !convId || remoteConversation(convId) || useRemoteChat(false)) return { ok: false };
     try {
+      if (input?.expected) {
+        const stopping = ['pause-project','pause','cancel-project'].includes(input.action) && runningProject?.convId === convId;
+        projectOrchestration.checkCommand(convId, input.expected, stopping);
+      }
       if (['pause-project', 'cancel-project'].includes(input?.action) && runningProject?.convId === convId) {
         if (input.action === 'cancel-project') runningProject.cancel = true;
         runningProject.controller.abort(Object.assign(new Error('Проект остановлен пользователем'), { code: 'PROJECT_CONTROL' }));
@@ -1779,7 +1788,7 @@ function registerIpc() {
           try { projectAccess(saved, projectPermissions).check('.', 'list'); }
           catch (error) { throw Object.assign(error, { phase: 'workspace' }); }
         }
-        return await resumeProject(convId);
+        return await resumeProject(convId, saved);
       } else if (input?.action === 'increase-budget') {
         try { projectOrchestration.increaseBudget(convId, input.limit); }
         catch (error) { return { ok: false, error: error.message }; }
@@ -1922,9 +1931,11 @@ function registerIpc() {
     return { ok: true, items: ipcConversationsItems() };
   });
   handle('conversations:delete', (evt, id) => {
-    if (runningProject?.convId === id) return { ok: false, error: 'Сначала остановите проект' };
+    if (!Number.isSafeInteger(id) || id <= 0) return { ok:false };
+    if (runningProject?.convId === id || activeProjectTurn === id) return { ok: false, error: 'Сначала остановите проект' };
     if (!store) return { ok: false, current: currentConvId, items: [] };
     store.deleteConversation(id);
+    deleteAgentResume(id, false);
     if (currentConvId === id) {
       const rest = store.listConversations();
       currentConvId = rest.length ? rest[0].id : store.createConversation();
@@ -1961,7 +1972,7 @@ function registerIpc() {
     return { ok: true };
   });
   // Продолжение агентной задачи после остановки по лимиту/loop-guard.
-  // Считывает сохранённое состояние (data/agent-resume/<convId>.json) и
+  // Считывает контрольную точку SQLite или файл предыдущей версии и
   // запускает агентный цикл с той же историей (новое окно лимита шагов).
   async function continueAgent(convId, controller, text, requestId) {
     const remoteSafe = remoteConversation(convId);
@@ -1976,7 +1987,7 @@ function registerIpc() {
       return { ok: false, error: 'нет сохранённого состояния задачи', convId };
     }
     const owner = state.projectId ? projectOrchestration?.get(convId) : store?.getAgentRun?.(convId);
-    if (state.runtimeId && state.runtimeId !== owner?.id) {
+    if (state.runtimeId && (state.runtimeId !== owner?.id || !['paused','error'].includes(owner.status))) {
       return { ok:false, error:'Контрольная точка принадлежит другой задаче. Проверьте текущий план.', convId };
     }
     if ((state.workspaceId ?? null) !== projectPermissions.chat(convId).active) {
@@ -1994,7 +2005,7 @@ function registerIpc() {
         projectId: state.projectId, projectFallback, provider: projectFallback ? null : provider,
         profile: state.profile, delegationCount: state.providerRequests || 0, restoredStrategy: state.strategyState });
     };
-    return remoteSafe || !projectOrchestration ? execute() : trackedTurn(convId, state.projectId, execute, true);
+    return !projectOrchestration ? execute() : trackedTurn(convId, state.projectId, execute, true);
   }
   handle('agent:continue', async () => {
     if (browserChanging || remoteChanging || ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь применения настроек' };
@@ -2005,8 +2016,7 @@ function registerIpc() {
     if (plan && projectIntent(plan, 'Продолжи')) {
       try {
         projectAccess(plan, projectPermissions).check('.', 'list');
-        projectOrchestration.projectMessage(convId, 'Продолжи', randomUUID(), plan.id);
-        return await resumeProject(convId);
+        return await resumeProject(convId, plan);
       } catch (error) {
         const diagnostic = diagnose(error, 'recovery', { convId });
         return { ok: false, error: diagnostic.message, diagnostic, convId };
@@ -2339,8 +2349,8 @@ function projectReport(run) {
 }
 
 function trackedTurn(convId, projectId, execute, continuing = false) {
-  return projectOrchestration.agentTurn(convId, projectId, (run, save) =>
-    execute({ ...workspace.turn(convId, agentObserver(run, save)), actions: { owner:run, save } }, run), continuing);
+  return projectOrchestration.agentTurn(convId, projectId, (run, save, checkpoint) =>
+    execute({ ...workspace.turn(convId, agentObserver(run, save)), checkpoint, actions: { owner:run, save } }, run), continuing);
 }
 
 async function fallbackAgent(run, controller, payload, last) {
@@ -2392,7 +2402,7 @@ function saveSubmission(convId, text, requestId, attachments = []) {
   }
 }
 
-async function resumeProject(convId) {
+async function resumeProject(convId, expected) {
   if (ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь обновления Ollama' };
   const engine = config.getConfig().engine;
   if (engine.localGguf || (ollama.enabled(engine) && !engine.structuredTools && (await ollama.capabilities(engine))?.tools !== true)) {
@@ -2403,8 +2413,15 @@ async function resumeProject(convId) {
   currentAbort = controller;
   activeProjectTurn = convId;
   try {
-    return await telegramGate.gate(() => projectRun(convId, controller,
-      () => projectOrchestration.resume(convId, controller.signal)), { signal: controller.signal });
+    return await telegramGate.gate(() => projectRun(convId, controller, () => {
+      const current = projectOrchestration.checkCommand(convId, expected);
+      // Explicit continuation follows the same retry transition as the chat.
+      // Startup recovery never grants another attempt to a blocked stage.
+      if (expected && projectIntent(current, 'Продолжи') === 'resume') {
+        projectOrchestration.projectMessage(convId, 'Продолжи', randomUUID(), current.id);
+      }
+      return projectOrchestration.resume(convId, controller.signal);
+    }), { signal: controller.signal });
   } finally {
     activeProjectTurn = null;
     if (currentAbort === controller) currentAbort = null;
