@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { once } = require('node:events');
 const fs = require('node:fs/promises');
+const { realpathSync } = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
 const os = require('node:os');
@@ -22,7 +23,7 @@ function event(res, delta, usage) {
 }
 
 async function main() {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalai-provider-electron-'));
+  const dir = await fs.mkdtemp(path.join(realpathSync.native(os.tmpdir()), 'lokalai-provider-electron-'));
   const root = path.resolve(__dirname, '..');
   const cert = path.join(dir, 'ca.pem');
   const key = path.join(dir, 'key.pem');
@@ -213,12 +214,14 @@ async function main() {
     await fs.mkdir(project);
     const bound = await page.evaluate(async root=>{
       const added = await window.api.invoke('project:permissions',{action:'add',root,activate:true});
+      if (!added.ok || !added.active) return 'Регистрация папки: ' + added.error;
       const saved = await window.api.invoke('project:permissions',{action:'save',id:added.active,
         permissions:{read:true,list:true,create:true,edit:true,share:true}});
       const result = await window.api.invoke('project:settings',{mode:'autonomous',project:'',planner:'local'});
-      return saved.ok && result.ok;
+      if (!saved.ok) return 'Права проекта: ' + saved.error;
+      return result.ok ? true : 'Настройки: ' + result.error;
     }, project);
-    assert.ok(bound);
+    assert.equal(bound,true);
     await app.evaluate(({dialog})=>{
       globalThis.approvals = 0;
       dialog.showMessageBox = async()=>{globalThis.approvals++;return {response:0};};
