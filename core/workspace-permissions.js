@@ -209,6 +209,7 @@ function createWorkspacePermissions(file) {
       devImage: () => get(id)?.terminalPolicy === 'autonomous' && /^sha256:[a-f0-9]{64}$/.test(get(id).devImage) ? get(id).devImage : null,
       devOnline: () => get(id)?.terminalPolicy === 'autonomous' && get(id).devOnline === true,
       terminalPolicy: () => get(id)?.terminalPolicy || 'confirm',
+      commandRevision: () => [get(id)?.trustedCommands, get(id)?.commandApprovals, [...(commandSession.get(id) || [])]],
       commandAllowed(key, exact = false) {
         const project = get(id);
         return available('terminal') && !!((!exact && project?.trustedCommands) || project?.commandApprovals?.includes(key) ||

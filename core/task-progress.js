@@ -50,7 +50,11 @@ function progressSnapshot(run) {
   const metrics = run.telemetry || {};
   const ended = !['running', 'planning'].includes(run.status);
   return {
-    executor: run.executor, waiting: !ended && (run.activity?.kind === 'approval' || stages.some(s => s.activity?.kind === 'approval')),
+    escalationDecisions: run.escalationDecisions?.slice(-10),
+    consultations: run.consultations?.slice(-20),
+    runtimeRevision: run.runtimeRevision, executor: run.executor, lane: run.lane,
+    waiting: (run.status === 'paused' && !!run.waitingForApproval) || stages.some(s => s.status === 'approval') ||
+      (!ended && run.activity?.kind === 'approval'),
     id: run.id, convId: run.convId, title: run.goal, status: run.status, percent, stages, completed, total,
     startedAt: run.startedAt, lastActivityAt: run.lastActivityAt,
     elapsedMs: (run.elapsedMs || 0) + (run.activeSince && !ended ? Date.now() - run.activeSince : 0),

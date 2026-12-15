@@ -71,6 +71,8 @@ test('external providers run in parallel with local tools and preserve task stat
     const open = () => createDelegation({ file, settings: () => settings, authorize: () => allowed,
       resolve: (cfg, id) => ({ ...network.provider(cfg, id), ca }) });
     service = open();
+    assert.equal(service.redact(undefined), '');
+    assert.equal(service.redact(token), '[скрыто]');
     assert.throws(() => network.validateSettings({ providers: [{ ...definition, url: 'http://example.com/v1' }] }), /HTTPS/);
     assert.deepEqual(route('@DeepSeek Вопрос'), { id: 'deepseek', text: 'Вопрос' });
     assert.deepEqual(route('@local Продолжи'), { id: 'local', text: 'Продолжи' });
@@ -89,6 +91,7 @@ test('external providers run in parallel with local tools and preserve task stat
     const long = 'Техническое задание:\n' + 'a'.repeat(99970) + '\nконец';
     await service.turn('plan').plan('deepseek', long);
     assert.equal(wire.at(-1).data.messages.at(-1).content, long);
+    assert.match(wire.at(-1).data.messages[0].content, /JSON.*field.*value/);
     const previousWindow = settings.providers[0].contextSize;
     settings.providers[0].contextSize = 4096;
     const beforeBudget = wire.length;

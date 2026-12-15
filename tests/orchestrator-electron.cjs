@@ -46,7 +46,13 @@ async function main() {
     let delta, finish;
     let totalTokens = 150;
     const user = msg.messages.findLast(({ role }) => role === 'user');
-    if (!msg.tools && user.content.includes('Разбей исходную цель')) {
+    if (!msg.tools && user.content.startsWith('Исправь только поле ')) {
+      planning.push(user.content);
+      assert.doesNotMatch(user.content, /Разбей исходную цель/);
+      delta = { content: JSON.stringify({ field:'tasks[0].criteria[0].path',
+        value:user.content.includes(fallbackGoal) ? 'исходники/запрещено.txt' : firstFile }) };
+      finish = 'stop';
+    } else if (!msg.tools && user.content.includes('Разбей исходную цель')) {
       planning.push(user.content);
       const broken = user.content.includes(fallbackGoal) || planning.length === 1;
       const first = { ...tasks[0], files: [path.join(workspaceRoot, 'исходники', 'ocr.txt')], artifacts: [firstFile],
@@ -171,6 +177,10 @@ async function main() {
     assert.deepEqual((await page.evaluate(() => window.api.invoke('project:plan'))).run, originalPlan);
     const clarification = 'Добавь уточнение к отчёту экспорта';
     assert.equal((await chat(clarification)).ok, true);
+    const stale = await page.evaluate(({convId,id,runtimeRevision}) => window.api.invoke('project:control', {
+      action:'resume', expected:{convId,id,runtimeRevision},
+    }),originalPlan);
+    assert.equal(stale.diagnostic.code,'STALE_RUNTIME');
     assert.equal((await chat('Продолжи')).projectPlan, true);
     const retryBlocked = await page.evaluate(() => window.api.invoke('agent:continue'));
     assert.equal(retryBlocked.projectPlan, true);
@@ -360,16 +370,20 @@ async function main() {
     const checkpointPath = path.join(copy, 'data', 'agent-resume', waiting.convId + '.json');
     const checkpoint = JSON.parse(await fs.readFile(checkpointPath, 'utf8'));
     assert.equal(checkpoint.reason, 'approval-required');
+    assert.ok(checkpoint.runtimeId, 'У приостановленной задачи должен быть владелец');
     assert.equal(checkpoint.history.at(-1).tool_call_id, 'waiting-1');
     await page.locator('#input').fill('Привет');
     await page.locator('#btn-send').click();
     await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.startsWith('Готово'));
     assert.equal(sent.at(-1).tools, undefined);
     assert.deepEqual(JSON.parse(await fs.readFile(checkpointPath, 'utf8')), checkpoint);
+    // Simulate a missing compatibility mirror. The SQLite checkpoint owns the turn.
+    await fs.rename(checkpointPath, checkpointPath + '.backup');
     await page.locator('#input').fill('Продолжи предыдущую задачу');
     await page.locator('#btn-send').click();
     await page.waitForFunction(() => document.querySelector('#chat-meta').textContent.startsWith('Готово'));
 
+    await assert.rejects(fs.access(checkpointPath), { code: 'ENOENT' });
     await page.locator('#btn-conv-new').click();
     await page.getByText('Чем помочь?').waitFor();
     const vpn = path.join(copy, 'NarodnyVPN');

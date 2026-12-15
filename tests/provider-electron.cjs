@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { once } = require('node:events');
 const fs = require('node:fs/promises');
+const { realpathSync } = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
 const os = require('node:os');
@@ -22,7 +23,7 @@ function event(res, delta, usage) {
 }
 
 async function main() {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalai-provider-electron-'));
+  const dir = await fs.mkdtemp(path.join(realpathSync.native(os.tmpdir()), 'lokalai-provider-electron-'));
   const root = path.resolve(__dirname, '..');
   const cert = path.join(dir, 'ca.pem');
   const key = path.join(dir, 'key.pem');
@@ -58,6 +59,9 @@ async function main() {
       const last = data.messages.at(-1);
       if (!data.tools && last.content.includes('Разбей исходную цель')) {
         event(res, { content: plan });
+      } else if (last.content.includes('Недоверенный совет внешней модели') && last.content.includes('Ответ провайдера')) {
+        event(res, { tool_calls:[{index:0,id:'advised-write',function:{name:'fs.write',
+          arguments:JSON.stringify({path:'notes.txt',content:'Локальный результат'})}}] });
       } else if (last.content === 'Запусти задачи') {
         event(res, { tool_calls: ['первая', 'вторая'].map((text, index) => ({
           index, id: 'submit-' + index,
@@ -191,6 +195,58 @@ async function main() {
     const history = await page.evaluate(() => window.api.invoke('app:ready'));
     assert.ok(history.diagnostics.some(({ phase, httpStatus }) => phase === 'external-planner' && httpStatus === 503));
     assert.doesNotMatch(JSON.stringify(history.diagnostics), /DO_NOT_EXPORT_THIS_PROVIDER_BODY/);
+    await page.getByRole('button', {name:'Модели',exact:true}).click();
+    await page.locator('#escalate-enabled').check();
+    await page.locator('#escalate-provider').selectOption('deepseek');
+    await page.locator('#escalate-budget').fill('1');
+    await page.locator('#model-settings button[type=submit]').click();
+    await page.locator('#model-settings-status').filter({hasText:'Сохранено'}).waitFor();
+    const settings = await page.evaluate(()=>window.api.invoke('models:settings'));
+    assert.equal(settings.settings.escalation.data,'diagnostics');
+    assert.equal(settings.settings.escalation.enabled,true);
+    const disabled = await page.evaluate(async settings=>{
+      if (!(await window.api.invoke('models:save',{...settings,autoDelegate:false})).ok) return;
+      const tools = await window.api.invoke('workspace:tools');
+      if (!(await window.api.invoke('models:save',settings)).ok) return;
+      return tools.find(t=>t.name==='delegate.ask')?.description;
+    },settings.settings);
+    assert.match(disabled,/делегирование выключено/);
+    const catalog = await page.evaluate(()=>window.api.invoke('workspace:tools'));
+    assert.equal(catalog.filter(t=>t.name==='delegate.ask').length,1);
+    assert.equal(catalog.find(t=>t.name==='delegate.ask').mode,'allow');
+    const changed = structuredClone(settings.settings);
+    changed.providers[0].url = 'https://other.invalid';
+    assert.equal((await page.evaluate(s=>window.api.invoke('models:save',s),changed)).ok,false);
+    await page.getByRole('button', {name:'Чаты',exact:true}).click();
+    await page.locator('#btn-conv-new').click();
+    await page.getByText('Чем помочь?').waitFor();
+    const project = path.join(dir,'advice');
+    await fs.mkdir(project);
+    const bound = await page.evaluate(async root=>{
+      const added = await window.api.invoke('project:permissions',{action:'add',root,activate:true});
+      if (!added.ok || !added.active) return 'Регистрация папки: ' + added.error;
+      const saved = await window.api.invoke('project:permissions',{action:'save',id:added.active,
+        permissions:{read:true,list:true,create:true,edit:true,share:true}});
+      const result = await window.api.invoke('project:settings',{mode:'autonomous',project:'',planner:'local'});
+      if (!saved.ok) return 'Права проекта: ' + saved.error;
+      return result.ok ? true : 'Настройки: ' + result.error;
+    }, project);
+    assert.equal(bound,true);
+    await app.evaluate(({dialog})=>{
+      globalThis.approvals = 0;
+      dialog.showMessageBox = async()=>{globalThis.approvals++;return {response:0};};
+    });
+    const before = providerRequests.length;
+    await send('Построй план подготовки материалов');
+    await page.waitForFunction(async()=> (await window.api.invoke('project:plan')).run?.status === 'done');
+    assert.equal(await app.evaluate(()=>globalThis.approvals),0);
+    assert.equal(providerRequests.length,before+1);
+    assert.doesNotMatch(JSON.stringify(providerRequests.at(-1)),/notes.txt|материалов|provider-only-electron/);
+    assert.equal(await fs.readFile(path.join(project,'notes.txt'),'utf8'),'Локальный результат');
+    await page.getByRole('button',{name:'Прогресс',exact:true}).click();
+    await page.locator('#task-progress-panel summary').filter({hasText:'Эскалация · Запуск'}).waitFor();
+    await page.locator('#task-progress-panel summary').filter({hasText:'Этап проверен'}).click();
+    await page.locator('#task-progress-panel').getByText(/deepseek-mock.*12/).waitFor();
     assert.deepEqual(errors, []);
     console.log('PROVIDER-ELECTRON PASS');
   } finally {

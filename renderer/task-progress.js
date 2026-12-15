@@ -50,7 +50,9 @@ window.TaskProgress = (() => {
     const active = progress.stages.find(s => s.activity?.kind === 'approval') ||
       progress.stages.find(s => s.activity || ['running', 'verifying', 'retrying'].includes(s.status));
     const operation = progress.activity?.kind === 'approval' ? progress.activity : active?.activity || progress.activity;
-    box.append(node('span', [showTitle && progress.title.slice(0, 120), statuses[progress.status],
+    box.append(node('span', [showTitle && progress.title?.slice(0, 120),
+      progress.lane === 'chat' && progress.status === 'answered' ? 'Ответ получен' : statuses[progress.status],
+      progress.waiting && !operation && statuses.approval,
       active?.title, action(operation), progress.workspaceWarning, progress.percent != null && progress.percent + '%'].filter(Boolean).join(' · ')));
     if (progress.percent != null) box.append(meter(progress.percent));
     return box;
@@ -95,6 +97,26 @@ window.TaskProgress = (() => {
           stage.title + ' · ' + action(stage.activity)));
       }
     } else if (progress.activity) base.append(node('p', action(progress.activity)));
+    if (progress.escalationDecisions?.length) {
+      const item = node('details');
+      item.dataset.stage = 'escalation-decisions';
+      item.open = opened.has(item.dataset.stage);
+      item.append(node('summary','Эскалация · ' + progress.escalationDecisions.at(-1).status));
+      for (const e of progress.escalationDecisions.slice().reverse()) {
+        item.append(node('p',[e.task || 'План',e.mode,e.provider,e.reason,e.status].filter(Boolean).join(' · ')));
+      }
+      base.append(item);
+    }
+    for (const entry of (progress.consultations || []).slice(-5).reverse()) {
+      const item = node('details');
+      item.dataset.stage = 'consult-' + entry.at;
+      item.open = opened.has(item.dataset.stage);
+      item.append(node('summary', 'Консультация · ' + entry.reason + ' · ' + entry.status));
+      item.append(node('p', (entry.task || 'План') + ' · ' + entry.provider + ' · ' + (entry.model || '—') +
+        ' · токенов ' + (entry.tokens ?? 'нет данных')));
+      if (entry.recommendation) item.append(node('p', entry.recommendation));
+      base.append(item);
+    }
     const total = progress.total ?? progress.stages.length;
     if (total) base.append(node('p', 'Завершено ' + progress.completed + ' · Осталось ' + (total - progress.completed)));
     else if (progress.stages.length) base.append(node('p', 'Обследование · основные этапы ещё не определены'));
@@ -162,7 +184,7 @@ window.TaskProgress = (() => {
       elements.push(box);
     }
     if (progress.stages.length) elements.push(stages);
-    if (openPlan) elements.push(button);
+    if (openPlan && progress.lane !== 'chat') elements.push(button);
     if (progress.errors.length) {
       const errors = node('details');
       errors.dataset.stage = 'errors';

@@ -10,8 +10,8 @@ const { migrate, windowSettings, windowDefaults, catalog } = require('../core/se
 const voiceService = require('./voice');
 const intent = require('../core/intent');
 const { newProject, legacyFolder, bindLegacy } = require('./project-binding');
-const { specification, settings: orchestrationSettings, projectBudget, chatIntent, projectIntent, shouldPlan } = require('../core/orchestrator');
-const { agentObserver, createProjectOrchestration, sandboxRoot, access: projectAccess, discover: discoverAndroid } = require('./project-orchestration');
+const { specification, settings: orchestrationSettings, projectBudget, chatIntent, requestRoute, projectIntent, shouldPlan } = require('../core/orchestrator');
+const { projectCatalog, agentObserver, createProjectOrchestration, sandboxRoot, access: projectAccess, discover: discoverAndroid } = require('./project-orchestration');
 const engine = require('../core/engine');
 const profileStore = require('../core/engine-profile-store');
 const { validate: validateEngineProfile } = require('../core/engine-profiles');
@@ -27,6 +27,7 @@ const modelNetwork = require('../core/model-network');
 const { textError, ipcError, providerContext } = require('../core/input-budget');
 const { createDelegation, route } = require('../core/provider-delegation');
 const remoteControl = require('../core/remote-control');
+const { catalog: toolCatalog } = require('../core/tools/contracts');
 const { createRegistry } = require('../core/tools/registry');
 const monitor = require('../core/monitor');
 const { progressSnapshot } = require('../core/task-progress');
@@ -62,7 +63,22 @@ let nativeReasoningBudget = false;
 const workspace = createWorkspace({
   emit: publish, getRegistry: () => toolRegistry, getWindow: () => win,
   getContext: () => currentSlotContext, dialog, shell, redactSecrets: (text) => delegation?.redact(text) ?? text,
-  getExtraTools: () => [modelNetwork.delegationTool(modelSettings), ...delegationTools('settings').tools].filter(Boolean),
+  getExtraTools: () => {
+    const extra = [modelNetwork.delegationTool(modelSettings), ...delegationTools('settings').tools].filter(Boolean);
+    // Settings metadata only. Never register an unavailable tool for execution.
+    if (!extra.some(tool => tool.name === 'delegate.ask')) {
+      const why = modelSettings.role !== 'coordinator' ? 'нужна роль координатора' :
+        !modelSettings.autoDelegate ? 'делегирование выключено' :
+        !modelSettings.providers.length ? 'нет внешних профилей' : 'сервис делегирования недоступен';
+      extra.push({name:'delegate.ask',description:'Консультация недоступна · ' + why});
+    }
+    const scope = currentConvId && projectPermissions.scope(projectPermissions.chat(currentConvId).active);
+    if (scope) {
+      const scoped = toolsIndex.buildTools(config.getConfig(), { scope });
+      extra.push(...scoped.list().filter(tool => !toolRegistry?.get(tool.name)));
+    }
+    return extra;
+  },
 });
 
 const browserSettingsFile = path.join(config.ROOT, 'data', 'browser-settings.json');
@@ -308,7 +324,9 @@ const RESUME_DIR = path.join(config.ROOT, 'data', 'agent-resume');
 function resumeFile(convId) {
   return path.join(RESUME_DIR, String(convId) + '.json');
 }
-function saveAgentResume(convId, state) {
+function saveAgentResume(convId, commit, state) {
+  // SQLite is authoritative. Mirror the legacy file for older installations.
+  commit?.(state);
   try {
     fs.mkdirSync(RESUME_DIR, { recursive: true });
     const file = resumeFile(convId);
@@ -321,6 +339,8 @@ function saveAgentResume(convId, state) {
 }
 function loadAgentResume(convId, remoteSafe = remoteConversation(convId)) {
   try {
+    const saved = store?.getRuntimeCheckpoint?.(convId);
+    if (saved) return !!saved.remoteSafe === remoteSafe ? saved : null;
     const f = resumeFile(convId);
     if (!fs.existsSync(f)) return null;
     const state = JSON.parse(fs.readFileSync(f, 'utf8'));
@@ -329,7 +349,8 @@ function loadAgentResume(convId, remoteSafe = remoteConversation(convId)) {
     return null;
   }
 }
-function deleteAgentResume(convId) {
+function deleteAgentResume(convId, clear = true) {
+  if (clear) store?.clearRuntimeCheckpoint?.(convId);
   try {
     fs.unlinkSync(resumeFile(convId));
   } catch (e) {
@@ -346,7 +367,7 @@ function stepSummary(s) {
 
 // Причины остановки, при которых задачу можно продолжить.
 function isResumableReason(reason) {
-  return reason === 'max-steps' || reason === 'output-limit' || reason === 'workspace-permission' || reason === 'approval-required' || reason === 'generation-loop' || reason === 'semantic-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
+  return reason === 'effect-unknown' || reason === 'max-steps' || reason === 'output-limit' || reason === 'workspace-permission' || reason === 'approval-required' || reason === 'generation-loop' || reason === 'semantic-loop' || reason === 'same-action-repeated' || reason === 'action-cycle' || reason === 'max-loops';
 }
 
 function dialogueTaskData({ convId, scope } = {}) {
@@ -374,6 +395,35 @@ function dialogueTaskData({ convId, scope } = {}) {
 // Полный агентный ход: агентный цикл + сохранение в SQLite + состояние
 // задачи + стриминг финального ответа. Возвращает объект результата
 // (та же форма, что и chat:send для агентного пути).
+function chatRegistry({ convId, remoteSafe, provider, projectFallback, controller, delegationCount = 0 }) {
+  const cfg = config.getConfig();
+  const scope = remoteSafe ? null : projectFallback || projectPermissions.scope(projectPermissions.chat(convId).active);
+  const canShare = !projectFallback && !remoteSafe && projectPermissions.canShare(convId);
+  let localRegistry = scope ? toolsIndex.buildTools(cfg, { scope, canShare: () => canShare && projectPermissions.canShare(convId) }) : toolRegistry;
+  if (scope?.permissions?.().includes('share') && !provider && !projectFallback) {
+    localRegistry.addMany(toolRegistry.list().filter(({ name }) => name.startsWith('browser.')));
+  }
+  if (provider) {
+    localRegistry = createRegistry({ closed: true }).addMany(localRegistry.list().filter(({ name }) => !/^browser\.(?:upload_|handle_file_chooser$|telegram_|persist$)/.test(name)));
+  }
+  if (projectFallback && !projectFallback.id) {
+    localRegistry = createRegistry({ closed: true }).addMany(localRegistry.list().filter(({ name }) => ['fs.read', 'fs.write', 'fs.edit', 'fs.list', 'system.which', 'system.version', 'system.environment'].includes(name)));
+  }
+  if (!remoteSafe && !provider) {
+    const taskData = dialogueTaskData({ convId, scope });
+    if (taskData) localRegistry = createRegistry({ closed: true }).addMany([...localRegistry.list(), ...taskData.tools]);
+  }
+  const delegated = canShare && !provider ? delegationTools(convId, controller.signal, delegationCount) : { tools: [], count: () => 0 };
+  const legacySettings = delegated.sendWorker && modelSettings.autoDelegate ? modelSettings :
+    { ...modelSettings, workers: modelSettings.workers.filter((worker) => !worker.provider) };
+  const delegate = !canShare ? null : modelNetwork.delegationTool(legacySettings, controller.signal, delegated.sendWorker);
+  const extra = [delegate, ...delegated.tools].filter(Boolean);
+  if (provider) localRegistry = createRegistry({ closed: true }).addMany(localRegistry.list().filter(({ name }) => !name.startsWith('android.')));
+  const registry = remoteSafe ? safeTools() : extra.length
+    ? createRegistry({ closed: true }).addMany([...localRegistry.list(), ...extra]) : localRegistry;
+  return { registry, delegated, scope };
+}
+
 async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provider = projectPermissions.canShare(convId) ? primaryProvider(remoteSafe) : null, controller = new AbortController(), activity = workspace.turn(convId), profile, delegationCount = 0, projectId, projectFallback, restoredStrategy, modelLabel = provider?.model || config.getConfig().engine.modelId }) {
   currentAbort = controller;
   const t0 = Date.now();
@@ -383,30 +433,10 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     const gen = generation.resolve(cfg, profile, provider ? providerContext(provider) : currentSlotContext, remoteSafe);
     if (projectFallback && !projectFallback.id) gen.checkpoints = false;
     activity.setLimit(gen.steps);
-    const scope = remoteSafe ? null : projectFallback || projectPermissions.scope(projectPermissions.chat(convId).active);
-    const canShare = !projectFallback && !remoteSafe && projectPermissions.canShare(convId);
-    let localRegistry = scope ? toolsIndex.buildTools(cfg, { scope, canShare: () => canShare && projectPermissions.canShare(convId) }) : toolRegistry;
-    if (scope?.permissions?.().includes('share') && !provider && !projectFallback) {
-      localRegistry.addMany(toolRegistry.list().filter(({ name }) => name.startsWith('browser.')));
-    }
-    if (provider) {
-      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => !/^browser\.(?:upload_|handle_file_chooser$|telegram_|persist$)/.test(name)));
-    }
-    if (projectFallback && !projectFallback.id) {
-      localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => ['fs.read', 'fs.write', 'fs.edit', 'fs.list', 'system.which', 'system.version', 'system.environment'].includes(name)));
-    }
-    if (!remoteSafe && !provider) {
-      const taskData = dialogueTaskData({ convId, scope });
-      if (taskData) localRegistry = createRegistry().addMany([...localRegistry.list(), ...taskData.tools]);
-    }
-    const delegated = canShare && !provider ? delegationTools(convId, controller.signal, delegationCount) : { tools: [], count: () => 0 };
-    const legacySettings = delegated.sendWorker && modelSettings.autoDelegate ? modelSettings :
-      { ...modelSettings, workers: modelSettings.workers.filter((worker) => !worker.provider) };
-    const delegate = !canShare ? null : modelNetwork.delegationTool(legacySettings, controller.signal, delegated.sendWorker);
-    const extra = [delegate, ...delegated.tools].filter(Boolean);
-    if (provider) localRegistry = createRegistry().addMany(localRegistry.list().filter(({ name }) => !name.startsWith('android.')));
-    const registry = remoteSafe ? safeTools() : extra.length
-      ? createRegistry().addMany([...localRegistry.list(), ...extra]) : localRegistry;
+    const { registry, delegated, scope } = chatRegistry({ convId, remoteSafe, provider, projectFallback, controller, delegationCount });
+    const view = await toolCatalog(registry, workspace.mode, scope);
+    const api = activity.tools(registry, controller.signal, scope, projectPermissions.hasProjects());
+    activity.event('catalog', { hash: view.hash, names: view.names, decisions: view.decisions });
     const intermediateReplies = [];
     let finalReply = {};
     function callAgentModel(messages, opts) {
@@ -462,11 +492,21 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     }
     let strategyState = restoredStrategy;
     const ag = agentMod.createAgent({
-      llm: { chatComplete: callAgentModel },
-      tools: activity.tools(registry, controller.signal, scope, projectPermissions.hasProjects()),
-      system: scope ? agentMod.agentSystemPrompt({ isolated: !!scope.devImage?.() }) + '\nРабочая директория: ' + JSON.stringify(scope.root) +
+      llm: { chatComplete: callAgentModel }, actions: activity.actions && { ...activity.actions,
+        policy: name => require('../core/action-journal').policyKey(scope, [view.hash,view.decisions[name]]) },
+      tools: { ...api, openai: () => view.schemas, call(name, args) {
+        if (view.names.includes(name)) return api.call(name, args);
+        const reason = view.decisions[name];
+        const code = reason ? 'TOOL_DENIED' : 'TOOL_UNAVAILABLE';
+        const error = reason ? 'Инструмент запрещён политикой' : 'Инструмент отсутствует в текущем каталоге';
+        activity.event('tool', { name, state: 'denied', code, result: error });
+        return { ok: false, code, error };
+      } },
+      onCatalog: wire => activity.event('catalog-wire', wire),
+      system: agentMod.agentSystemPrompt({ names: view.names, isolated: !!scope?.devImage?.() }) +
+        (scope ? '\nРабочая директория: ' + JSON.stringify(scope.root) +
         '\nРазрешения проекта: ' + (scope.permissions?.().join(', ') || 'локальные файловые инструменты с подтверждением записи') +
-        '. Используй относительные пути. При отказе используй указанную разрешённую альтернативу либо сообщи о блокировке. Не повторяй отказанный запрос.' : undefined,
+        '. Используй относительные пути. При отказе выбери разрешённую альтернативу или сообщи о блокировке.' : ''),
       takeUpdates: delegated.takeUpdates,
       ackUpdates: delegated.ackUpdates,
       onUpdateIteration: () => {
@@ -493,7 +533,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         summarizer: makeSummarizer(controller.signal, activity, provider, gen),
       } : null,
       onCheckpoint: gen.checkpoints && convId ? (messages) => {
-        saveAgentResume(convId, { prompt, projectId, remoteSafe, profile, history: messages, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: 'checkpoint', limit: gen.steps, at: Date.now() });
+        saveAgentResume(convId, activity.checkpoint, { prompt, projectId, runtimeId: activity.actions?.owner.id, remoteSafe, profile, history: messages, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: 'checkpoint', limit: gen.steps, at: Date.now() });
       } : undefined,
       onCompressed: (s) => {
         if (store && convId && s) {
@@ -528,9 +568,9 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     }
     const resumable = r.reason === 'approval-required' || gen.checkpoints && (isResumableReason(r.reason) || (['llm-error', 'aborted'].includes(r.reason) && !!loadAgentResume(convId, remoteSafe)));
     if (resumable && Array.isArray(r.history) && r.history.length) {
-      saveAgentResume(convId, { prompt, projectId, remoteSafe, profile, history: r.history, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
+      saveAgentResume(convId, activity.checkpoint, { prompt, projectId, runtimeId: activity.actions?.owner.id, remoteSafe, profile, history: r.history, strategyState, workspaceId: scope?.id ?? null, providerRequests: delegated.count(), reason: r.reason, limit: r.limit, at: Date.now() });
     } else if (r.reason === 'done') {
-      deleteAgentResume(convId);
+      deleteAgentResume(convId, !activity.checkpoint);
     }
     const work = activity.snapshot();
     const agentInfo = {
@@ -543,7 +583,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       steps: (r.steps || []).map((s) => ({
         kind: s.kind,
         name: s.name || null,
-        ok: s.ok,
+        ok: s.ok, code: s.code, phase: s.phase, actionId: s.actionId, source: s.source,
         ms: s.ms,
         error: s.error ? inspect(s.error).text : undefined,
         summary: stepSummary(s),
@@ -595,7 +635,8 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     } else {
       let stopText;
       if (r.reason === 'generation-loop') stopText = 'зацикливание генерации';
-      if (r.reason === 'semantic-loop') stopText = r.error || 'Повтор безрезультатной стратегии, данные сохранены';
+      else if (r.reason === 'effect-unknown') stopText = r.error;
+      else if (r.reason === 'semantic-loop') stopText = r.error || 'Повтор безрезультатной стратегии, данные сохранены';
       else if (r.reason === 'approval-required') stopText = r.error;
       else if (r.reason === 'workspace-permission') stopText = r.error || 'доступ к рабочей директории отклонён';
       else if (r.reason === 'output-limit') stopText = 'достигнут лимит выходных токенов';
@@ -896,43 +937,71 @@ function registerIpc() {
     const invalid = textError(command) || ipcError(input);
     if (invalid) return { ok: false, error: invalid };
 
-    if (projectIntent(projectOrchestration?.get(convId), command) || ['conversation', 'question', 'resume'].includes(chatIntent(command))) return { ok: true, mode, passthrough: true };
     const previous = saved?.workspaceId === workspaceId && input.action === 'reply' ? saved : null;
+    const run = projectOrchestration?.get(convId);
+    // A reply belongs to the existing draft even when it looks like a command.
+    if (projectIntent(run, command) || (!previous && !['project','clarify'].includes(requestRoute(command)))) {
+      return { ok:true, mode, passthrough:true };
+    }
     const original = previous?.spec.original || command;
     const answers = [...(previous?.answers || []), ...(previous ? [{ question: previous.spec.question, answer: command }] : [])];
     const policy = readProjectSettings();
     const project = workspaceId ? projectPermissions.get(workspaceId) : null;
-    const run = projectOrchestration.get(convId);
-    const context = {
-      project: project?.root || null,
-      history: store.recentIntentMessages(convId).map((item) => ({ ...item, content: delegation?.redact(item.content) ?? item.content })),
-      constraints: policy.constraints,
-      permissions: project?.permissions || {},
-      model: cfg.engine.modelId,
-      budgets: { context: policy.context, steps: policy.steps, tokens: policy.tokenBudget },
-      tools: toolRegistry?.openai().map((entry) => entry.function.name).slice(0, 100) || [],
-      toolRule: 'Доступ к каждому инструменту определяется действующей политикой проекта и подтверждениями при выполнении.',
-      lastPlan: run && { status: run.status, stages: run.tasks.slice(-8).map(({ title, status }) => ({ title, status })),
-        error: run.errors?.at(-1)?.error },
-    };
     const controller = new AbortController();
     currentAbort = controller;
+    let phase = 'context', result;
     try {
-      const result = await telegramGate.gate(() => llm.chatStream(intent.prompt(original, context, answers, mode), {
+      const provider = projectPermissions.canShare(convId) ? primaryProvider(false) : null;
+      const supportsTools = provider || (!cfg.engine.localGguf && (!ollama.enabled(cfg.engine) ||
+        cfg.engine.structuredTools || (await ollama.capabilities(cfg.engine))?.tools === true));
+      const chat = supportsTools && cfg.agent?.enabled !== false && toolRegistry && chatRegistry({ convId, provider, controller });
+      const chatView = chat ? await toolCatalog(chat.registry, workspace.mode, chat.scope) : null;
+      const projectView = workspaceId && supportsTools && policy.mode !== 'agent' ?
+        await projectCatalog({ id: run?.id || 'preview', convId, workspaceId, config: policy },
+          projectPermissions, store, controller.signal, workspace.mode, true) : null;
+      const view = projectView || chatView;
+      const context = {
+        project: project?.root || null,
+        history: store.recentIntentMessages(convId).map((item) => ({ ...item, content: delegation?.redact(item.content) ?? item.content })),
+        constraints: policy.constraints,
+        permissions: project?.permissions || {},
+        model: cfg.engine.modelId,
+        budgets: { context: policy.context, steps: policy.steps, tokens: policy.tokenBudget },
+        tools: view?.names || [], toolScope: projectView ? 'project' : 'chat',
+        confirm: view?.names.filter(name => view.decisions[name] === 'confirm') || [],
+        toolRule: 'Доступ к каждому инструменту определяется действующей политикой проекта и подтверждениями при выполнении.',
+        lastPlan: run && { status: run.status, stages: run.tasks.slice(-8).map(({ title, status }) => ({ title, status })),
+          error: run.errors?.at(-1)?.error },
+      };
+      phase = 'transport';
+      result = await telegramGate.gate(() => llm.chatStream(intent.prompt(original, context, answers, mode), {
         signal: controller.signal, provider: null, contextBudget: generation.resolve(cfg, input.profile, currentSlotContext).budget, maxTokens: 1800, thinking: 'off', temperature: 0.15, timeoutMs: 90000,
       }), { signal: controller.signal });
       controller.signal.throwIfAborted();
-      if (result.finishReason === 'length') throw new Error('Техническое задание обрезано моделью');
+      phase = 'generation';
+      if (['length','repetition','reasoning-limit','incomplete-tool-call','content_filter','tool_calls'].includes(result.finishReason)) {
+        throw new Error('Ответ интерпретатора прерван (' + result.finishReason + ')');
+      }
+      phase = 'spec';
       const spec = intent.readSpec(result.content, original, context);
       if (spec.question && answers.some(({ question }) => question.toLocaleLowerCase('ru').trim() === spec.question.toLocaleLowerCase('ru').trim())) {
-        throw new Error('Вопрос уже был задан');
+        throw Object.assign(new Error('Вопрос уже был задан'), { field:'question', kind:'schema' });
       }
-      const draft = { workspaceId, answers, spec, blocker: null };
+      const draft = { workspaceId, answers, spec, blocker: null, catalogHash: view?.hash };
+      phase = 'storage';
       store.saveIntent(convId, draft);
       return { ok: true, mode, draft };
     } catch (error) {
-      if (!controller.signal.aborted && [engineHttp.code, 'INPUT_BUDGET'].includes(error.code)) return { ok: false, code: error.code, error: error.message };
-      return { ok: false, error: controller.signal.aborted ? 'Интерпретация отменена' : 'Модель не сформировала корректное техническое задание' };
+      if (controller.signal.aborted) return { ok:false, error:'Интерпретация отменена' };
+      const failure = intent.failure(phase, error, result,
+        [cfg.engine.apiKey, cfg.engineProfiles?.legacy?.apiKey, engineHttp.current().apiKey],
+        value => delegation?.redact(value) ?? value);
+      if ([engineHttp.code, 'INPUT_BUDGET'].includes(error.code)) {
+        failure.code = error.code;
+        failure.message = diagnosticReport(error, phase).message;
+      }
+      const diagnostic = diagnose(error, phase, { convId, level:'WARN', failure });
+      return { ok:false, code:diagnostic.code, error:diagnostic.message, diagnostic };
     } finally { if (currentAbort === controller) currentAbort = null; }
   });
   handle('generation:get', (evt) => fromMainFrame(evt) ? generationState() : { ok: false });
@@ -1088,6 +1157,14 @@ function registerIpc() {
     let saved;
     try {
       saved = modelNetwork.validateSettings(input);
+      if (saved.escalation?.enabled) {
+        const chosen = p => p.id === saved.escalation.provider;
+        const prior = modelSettings.providers.find(chosen);
+        const next = saved.providers.find(chosen);
+        if (!prior || prior.url !== next.url || prior.model !== next.model || prior.keyEnv !== next.keyEnv) {
+          throw new Error('Сначала сохраните изменённый профиль без консультаций и заново подтвердите передачу данных.');
+        }
+      }
     } catch (error) {
       return { ok: false, error: error.message };
     }
@@ -1470,8 +1547,7 @@ function registerIpc() {
         reqMsgs = reqMsgs.map((message, index) => index === last ? { ...message, content: routed.text } : message);
         userText = routed.text;
       }
-      const conversationOnly = payload.projectQuestion || !routed && chatIntent(userText) === 'conversation';
-      if (store && convId && userText && !conversationOnly) deleteAgentResume(convId);
+      const conversationOnly = payload.projectQuestion || !payload.attachments?.length && requestRoute(userText, payload.intentKind) === 'chat';
       const cfg = config.getConfig();
       const profile = payload.profile;
       const gen = generation.resolve(cfg, profile, provider ? providerContext(provider) : currentSlotContext, remoteSafe);
@@ -1528,7 +1604,13 @@ function registerIpc() {
         }
         const prompt = splitAt < msgs.length ? String((msgs[splitAt] && msgs[splitAt].content) || userText) : userText;
         const history = msgs.slice(0, splitAt);
-        const r = await runAgentTurn({ convId, prompt, history, remoteSafe, provider, controller, activity, profile, modelLabel });
+        // Only a new executor may supersede a paused agent. Plain chat and
+        // direct provider replies leave both checkpoint and SQLite owner intact.
+        const execute = turn => {
+          if (store && convId) deleteAgentResume(convId);
+          return runAgentTurn({ convId, prompt, history, remoteSafe, provider, controller, activity:turn, profile, modelLabel });
+        };
+        const r = !projectOrchestration ? await execute(activity) : await trackedTurn(convId, null, execute);
         // Слияние: сжатие контекста ДО запроса (шаг 2) + сжатие внутри цикла.
         if (r && compression.did) {
           if (!r.compression) r.compression = { did: true, before: 0, after: 0 };
@@ -1720,6 +1802,10 @@ function registerIpc() {
     const convId = currentConvId;
     if (!fromMainFrame(evt) || !projectOrchestration || !convId || remoteConversation(convId) || useRemoteChat(false)) return { ok: false };
     try {
+      if (input?.expected) {
+        const stopping = ['pause-project','pause','cancel-project'].includes(input.action) && runningProject?.convId === convId;
+        projectOrchestration.checkCommand(convId, input.expected, stopping);
+      }
       if (['pause-project', 'cancel-project'].includes(input?.action) && runningProject?.convId === convId) {
         if (input.action === 'cancel-project') runningProject.cancel = true;
         runningProject.controller.abort(Object.assign(new Error('Проект остановлен пользователем'), { code: 'PROJECT_CONTROL' }));
@@ -1736,12 +1822,16 @@ function registerIpc() {
           try { projectAccess(saved, projectPermissions).check('.', 'list'); }
           catch (error) { throw Object.assign(error, { phase: 'workspace' }); }
         }
-        return await resumeProject(convId);
+        return await resumeProject(convId, saved);
       } else if (input?.action === 'increase-budget') {
         try { projectOrchestration.increaseBudget(convId, input.limit); }
         catch (error) { return { ok: false, error: error.message }; }
       } else if (input?.action === 'edit') {
-        projectOrchestration.edit(convId, input.plan);
+        try { projectOrchestration.edit(convId, input.plan); }
+        catch (error) {
+          if (error.field) return { ok:false, error: require('../core/error-log').scrub(error.message).slice(0, 900) };
+          throw error;
+        }
       } else {
         projectOrchestration.modify(convId, input?.id, input?.action);
       }
@@ -1831,9 +1921,7 @@ function registerIpc() {
           savedRun.goal === last.content && savedRun.planningAttempts?.length) {
         return await telegramGate.gate(() => fallbackAgent(savedRun, controller, payload, last), { signal: controller.signal });
       }
-      const handle = () => remoteSafe || !projectOrchestration || (savedRun?.tasks.length && !['done', 'cancelled'].includes(savedRun.status))
-        ? chatSendHandler(payload, controller, convId, remoteSafe, routed)
-        : trackedTurn(convId, null, activity => chatSendHandler(payload, controller, convId, remoteSafe, routed, activity));
+      const handle = () => chatSendHandler(payload, controller, convId, remoteSafe, routed);
       const r = (routed ? routed.id !== 'local' : useRemoteChat(remoteSafe)) ? await handle() : await telegramGate.gate(handle, { signal: controller.signal });
       lastChatResult = r; // Phase 4: --agent-verify читает результат на main-стороне
       return r;
@@ -1877,9 +1965,11 @@ function registerIpc() {
     return { ok: true, items: ipcConversationsItems() };
   });
   handle('conversations:delete', (evt, id) => {
-    if (runningProject?.convId === id) return { ok: false, error: 'Сначала остановите проект' };
+    if (!Number.isSafeInteger(id) || id <= 0) return { ok:false };
+    if (runningProject?.convId === id || activeProjectTurn === id) return { ok: false, error: 'Сначала остановите проект' };
     if (!store) return { ok: false, current: currentConvId, items: [] };
     store.deleteConversation(id);
+    deleteAgentResume(id, false);
     if (currentConvId === id) {
       const rest = store.listConversations();
       currentConvId = rest.length ? rest[0].id : store.createConversation();
@@ -1916,7 +2006,7 @@ function registerIpc() {
     return { ok: true };
   });
   // Продолжение агентной задачи после остановки по лимиту/loop-guard.
-  // Считывает сохранённое состояние (data/agent-resume/<convId>.json) и
+  // Считывает контрольную точку SQLite или файл предыдущей версии и
   // запускает агентный цикл с той же историей (новое окно лимита шагов).
   async function continueAgent(convId, controller, text, requestId) {
     const remoteSafe = remoteConversation(convId);
@@ -1929,6 +2019,10 @@ function registerIpc() {
     const state = loadAgentResume(convId, remoteSafe);
     if (!state || !Array.isArray(state.history) || state.history.length === 0) {
       return { ok: false, error: 'нет сохранённого состояния задачи', convId };
+    }
+    const owner = state.projectId ? projectOrchestration?.get(convId) : store?.getAgentRun?.(convId);
+    if (state.runtimeId && (state.runtimeId !== owner?.id || !['paused','error'].includes(owner.status))) {
+      return { ok:false, error:'Контрольная точка принадлежит другой задаче. Проверьте текущий план.', convId };
     }
     if ((state.workspaceId ?? null) !== projectPermissions.chat(convId).active) {
       return { ok: false, error: 'Откройте прежний проект, чтобы продолжить задачу', convId };
@@ -1945,7 +2039,7 @@ function registerIpc() {
         projectId: state.projectId, projectFallback, provider: projectFallback ? null : provider,
         profile: state.profile, delegationCount: state.providerRequests || 0, restoredStrategy: state.strategyState });
     };
-    return remoteSafe || !projectOrchestration ? execute() : trackedTurn(convId, state.projectId, execute);
+    return !projectOrchestration ? execute() : trackedTurn(convId, state.projectId, execute, true);
   }
   handle('agent:continue', async () => {
     if (browserChanging || remoteChanging || ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь применения настроек' };
@@ -1956,8 +2050,7 @@ function registerIpc() {
     if (plan && projectIntent(plan, 'Продолжи')) {
       try {
         projectAccess(plan, projectPermissions).check('.', 'list');
-        projectOrchestration.projectMessage(convId, 'Продолжи', randomUUID(), plan.id);
-        return await resumeProject(convId);
+        return await resumeProject(convId, plan);
       } catch (error) {
         const diagnostic = diagnose(error, 'recovery', { convId });
         return { ok: false, error: diagnostic.message, diagnostic, convId };
@@ -2233,9 +2326,10 @@ async function autoStartEngine() {
 }
 
 // ---------- SQLite: история диалогов, память, задачи ----------
-function diagnose(error, phase, { convId = currentConvId, taskId, level = 'ERROR' } = {}) {
-  const report = diagnosticReport(error, phase, { convId, taskId });
-  diagnosticLog.write(level, report);
+function diagnose(error, phase, { convId = currentConvId, taskId, level = 'ERROR', failure } = {}) {
+  const report = { ...diagnosticReport(error, phase, { convId, taskId }), ...failure };
+  const { response, ...summary } = report;
+  diagnosticLog.write(level, summary);
   if (level === 'ERROR' && error instanceof Error && typeof error.stack === 'string') {
     // Preserve local stack locations, omitting the arbitrary error message and response body.
     const localError = new Error(report.message);
@@ -2271,7 +2365,7 @@ function projectReport(run) {
   if (!run.tasks.length) {
     const status = run.status === 'cancelled' ? 'Планирование отменено.' :
       run.status === 'paused' ? 'Планирование приостановлено.' : 'План проекта не сформирован. Этапы не запускались.';
-    return [status, run.diagnostic?.message, 'Подробности в панели «План проекта».'].filter(Boolean).join('\n');
+    return [status, run.planningAttempts?.at(-1)?.error || run.diagnostic?.message, 'Подробности в панели «План проекта».'].filter(Boolean).join('\n');
   }
   const done = run.tasks.filter((task) => task.status === 'done');
   const issue = run.tasks.find((task) => task.status === 'blocked' || task.status === 'paused');
@@ -2289,9 +2383,9 @@ function projectReport(run) {
     typeof detail === 'string' ? detail : detail?.error].filter(Boolean).join('\n');
 }
 
-function trackedTurn(convId, projectId, execute) {
-  return projectOrchestration.agentTurn(convId, projectId, (run, save) =>
-    execute(workspace.turn(convId, agentObserver(run, save)), run));
+function trackedTurn(convId, projectId, execute, continuing = false) {
+  return projectOrchestration.agentTurn(convId, projectId, (run, save, checkpoint) =>
+    execute({ ...workspace.turn(convId, agentObserver(run, save)), checkpoint, actions: { owner:run, save } }, run), continuing);
 }
 
 async function fallbackAgent(run, controller, payload, last) {
@@ -2343,7 +2437,7 @@ function saveSubmission(convId, text, requestId, attachments = []) {
   }
 }
 
-async function resumeProject(convId) {
+async function resumeProject(convId, expected) {
   if (ollamaUpdating || engineSwitching) return { ok: false, error: 'Дождитесь обновления Ollama' };
   const engine = config.getConfig().engine;
   if (engine.localGguf || (ollama.enabled(engine) && !engine.structuredTools && (await ollama.capabilities(engine))?.tools !== true)) {
@@ -2354,8 +2448,15 @@ async function resumeProject(convId) {
   currentAbort = controller;
   activeProjectTurn = convId;
   try {
-    return await telegramGate.gate(() => projectRun(convId, controller,
-      () => projectOrchestration.resume(convId, controller.signal)), { signal: controller.signal });
+    return await telegramGate.gate(() => projectRun(convId, controller, () => {
+      const current = projectOrchestration.checkCommand(convId, expected);
+      // Explicit continuation follows the same retry transition as the chat.
+      // Startup recovery never grants another attempt to a blocked stage.
+      if (expected && projectIntent(current, 'Продолжи') === 'resume') {
+        projectOrchestration.projectMessage(convId, 'Продолжи', randomUUID(), current.id);
+      }
+      return projectOrchestration.resume(convId, controller.signal);
+    }), { signal: controller.signal });
   } finally {
     activeProjectTurn = null;
     if (currentAbort === controller) currentAbort = null;
@@ -2433,9 +2534,18 @@ function initDb() {
       store, confirmProject: workspace.confirm, workspacePermissions: projectPermissions, toolMode: workspace.mode, providers: () => modelSettings, context: () => currentSlotContext, reasoningSupport: () => nativeReasoningBudget,
       changed: (convId) => publish('project:changed', { convId }),
       failure: (error, phase, run) => diagnose(error, phase, { convId: run.convId, taskId: run.id }),
-      redact: (value) => delegation?.redact(value) ?? value,
+      redact(value) {
+        let safe = delegation?.redact(value) ?? value;
+        const cfg = config.getConfig();
+        for (const key of [cfg.engine.apiKey, cfg.engineProfiles?.legacy?.apiKey, engineHttp.current().apiKey]) {
+          if (key) safe = safe.replaceAll(key, '[скрыто]');
+        }
+        return safe;
+      },
       tools: (convId, registry, signal, scope, unattended, observe) => workspace.turn(convId, observe).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects(), true, unattended, scope?.sandbox),
       model: {
+        advisor: (convId, signal, used, approve) => delegation?.turn(String(convId), signal, used, approve)
+          .tools.find(tool => tool.name === 'delegate.ask'),
         providerReady: (id) => delegation?.providers().find((provider) => provider.id === id)?.ready ?? false,
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),
         async external(convId, provider, text, signal, used) {

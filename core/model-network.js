@@ -106,7 +106,15 @@ function validateSettings(input) {
       tokenEnv: envName(listener.tokenEnv), certEnv: envName(listener.certEnv), keyEnv: envName(listener.keyEnv),
     };
   }
-  return { primary, role, providers: parsedProviders, workers: parsedWorkers, listener: parsedListener, autoDelegate, maxProviderRequests, maxConcurrentTasks };
+  const escalation = input.escalation;
+  if (escalation !== undefined && (!escalation || typeof escalation.enabled !== 'boolean' ||
+      typeof escalation.provider !== 'string' || (escalation.enabled && !models.has(escalation.provider)) ||
+      !Number.isInteger(escalation.budget) || escalation.budget < 1 || escalation.budget > 20 ||
+      ![1,2,3].includes(escalation.threshold) || !['diagnostics','goal','snippets'].includes(escalation.data))) {
+    throw new Error('Проверьте модель, бюджет, чувствительность и разрешение передачи данных для консультаций');
+  }
+  return { ...(escalation && { escalation: {enabled:escalation.enabled, provider:escalation.provider,
+    budget:escalation.budget, threshold:escalation.threshold, data:escalation.data} }), primary, role, providers: parsedProviders, workers: parsedWorkers, listener: parsedListener, autoDelegate, maxProviderRequests, maxConcurrentTasks };
 }
 
 function taskInput(input, kinds) {

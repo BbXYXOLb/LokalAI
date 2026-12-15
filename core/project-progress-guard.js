@@ -16,6 +16,7 @@ function createProgressGuard(task, { limit, recoveries, save }) {
     // Transport and stream repairs have their own bounded retry paths in createAgent.
     const interrupted = ['model-error', 'reasoning-limit', 'repetition', 'aborted', 'invalid-call', 'length', 'empty'].includes(round.response);
     round.cause = round.fresh.length ? 'progress' : interrupted ? round.response :
+      round.tools.length && round.tools.every(t => t.outcome === 'runtime') ? 'runtime' :
       round.tools.some(t => t.outcome === 'permission') ? 'permission' :
       round.tools.some(t => t.outcome === 'syntax') ? 'syntax' :
       round.tools.some(t => t.outcome === 'arguments') ? 'arguments' :
@@ -30,10 +31,10 @@ function createProgressGuard(task, { limit, recoveries, save }) {
       stagnant = retries = 0;
       requested = false;
     } else if (!interrupted && !repairUsed && round.tools.some(t => t.recoverable) &&
-        ['syntax', 'arguments'].includes(round.cause)) {
+        (['syntax', 'arguments'].includes(round.cause) || round.tools.some(t => t.code === 'PROJECT_SCOPE' && t.recoverable))) {
       // One corrective turn per streak. A rejected request is never evidence.
       repairUsed = round.repair = true;
-    } else if (!interrupted) stagnant++;
+    } else if (!interrupted && round.cause !== 'runtime') stagnant++;
     task.progressDiagnostics = [...(task.progressDiagnostics || []), {
       ...round, stagnant, limit, recovery,
     }].slice(-60);
@@ -54,8 +55,8 @@ function createProgressGuard(task, { limit, recoveries, save }) {
       return true;
     },
     request(details) { if (round) round.request = details; },
-    tool(name, outcome, code, recoverable, detail) {
-      if (round && round.tools.length < 24) round.tools.push({ name, outcome, ...(recoverable ? { recoverable: true } : {}), ...(detail ? { detail } : {}),
+    tool(name, outcome, code, recoverable, detail, actionId, source) {
+      if (round && round.tools.length < 24) round.tools.push({ name, outcome, actionId, source, ...(recoverable ? { recoverable: true } : {}), ...(detail ? { detail } : {}),
         ...(/^[A-Z_]{2,48}$/.test(code) ? { code } : {}) });
     },
     response(kind) { if (round) round.response = kind; },
@@ -64,8 +65,10 @@ function createProgressGuard(task, { limit, recoveries, save }) {
       requested = true;
       return true;
     },
-    next() {
+    next(advised = false) {
       flush();
+      // One local attempt with new advice; keep the evidence and recovery budget.
+      if (advised) { requested = false; stagnant = 0; }
       let recovery = false;
       if (requested || stagnant >= limit) {
         requested = false;

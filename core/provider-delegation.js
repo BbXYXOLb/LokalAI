@@ -48,7 +48,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
   const shutdown = Promise.withResolvers();
 
   const configKeys = () => settings().providers.map(({ keyEnv }) => process.env[keyEnv]).filter(Boolean);
-  const redact = (text) => clean(text, configKeys());
+  const redact = (text) => typeof text === 'string' ? clean(text, configKeys()) : '';
   const textOnly = (text, maxLength) => {
     if (typeof text !== 'string' || !text.trim() || text.length > maxLength ||
         /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(text)) {
@@ -64,7 +64,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     });
   }
 
-  async function request(target, text, { signal, stream = false, review = false, instruction, onDelta, onReasoningDelta } = {}) {
+  async function request(target, text, { signal, stream = false, review = false, instruction, onDelta, onReasoningDelta, planning = false } = {}) {
     const started = Date.now();
     const count = stats.get(target.id) || { requests: 0, tokens: null };
     stats.set(target.id, { ...count, requests: count.requests + 1 });
@@ -101,7 +101,8 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
         { role: 'user', content: clean(text, keys) },
       ];
       const reply = await (stream ? client.chatStream : client.chatComplete)(messages, {
-        provider: target, signal: combined, maxTokens, timeoutMs: 90000,
+        provider: target, signal: combined,
+        maxTokens: planning ? Math.min(8192, Math.max(maxTokens, providerContext(target) - estimateTokens(messages) - 128)) : maxTokens, timeoutMs: 90000,
         onDelta: safeStream(onDelta), onReasoningDelta: safeStream(onReasoningDelta),
       });
       if (combined.aborted || reply.aborted) throw new Error('aborted');
@@ -110,7 +111,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
       const previous = stats.get(target.id);
       stats.set(target.id, { ...previous, status: 'Подключён', lastError: null, durationMs: Date.now() - started,
         tokens: Number.isSafeInteger(tokens) && tokens >= 0 ? (previous.tokens ?? 0) + tokens : previous.tokens });
-      return { provider: target.id, model: target.model, content: clean(reply.content, keys),
+      return { provider: target.id, model: target.model, content: clean(reply.content, keys), finishReason: reply.finishReason,
         reasoning: typeof reply.reasoning === 'string' ? clean(reply.reasoning, keys) : '',
         usage: Number.isSafeInteger(tokens) && tokens >= 0 ? { total_tokens: tokens } : null,
         timing: { ms: Date.now() - started } };
@@ -128,7 +129,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     }
   }
 
-  async function prepare(id, text, { signal, check, maxLength = maxText, instruction } = {}) {
+  async function prepare(id, text, { signal, check, maxLength = maxText, instruction } = {}, approval = authorize) {
     const target = resolve(settings(), id);
     if (!target) throw new Error('Выберите внешнего провайдера');
     const input = textOnly(text, maxLength);
@@ -137,7 +138,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     const limit = providerContext(target) - maxTokens;
     const tokens = estimateTokens([{ content: input }, { content: instruction || 'Ответь на запрос пользователя текстом.' }]);
     if (tokens > limit) throw budgetError(tokens, Math.max(0, limit));
-    if (!check && !await authorize({ provider: id, model: target.model, text: input, signal })) throw new Error('Отправка отклонена');
+    if (!check && !await approval({ provider: id, model: target.model, text: input, signal })) throw new Error('Отправка отклонена');
     signal?.throwIfAborted();
     return { target, input };
   }
@@ -191,12 +192,12 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     return true;
   }
 
-  function turn(scope, signal, priorCount = 0) {
+  function turn(scope, signal, priorCount = 0, approveAsk = authorize) {
     let count = priorCount;
-    async function claim(provider, text, maxLength) {
+    async function claim(provider, text, maxLength, approval) {
       if (closed || !settings().autoDelegate) throw new Error('Делегирование отключено');
       if (count >= settings().maxProviderRequests) throw new Error('Достигнут лимит внешних запросов на задачу');
-      const prepared = await prepare(provider, text, { signal, maxLength });
+      const prepared = await prepare(provider, text, { signal, maxLength }, approval);
       if (closed || !settings().autoDelegate) throw new Error('Делегирование отключено');
       if (count >= settings().maxProviderRequests) throw new Error('Достигнут лимит внешних запросов на задачу');
       count++;
@@ -226,7 +227,8 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
       }, required: ['provider', 'text'] },
       async run({ provider, text }) {
         if (name === 'submit' && jobs.size >= 100) throw new Error('Очередь фоновых задач заполнена');
-        return run(await claim(provider, text));
+        // A host-supplied, one-use approval is confined to this turn's ask tool.
+        return run(await claim(provider, text, maxText, name === 'ask' ? approveAsk : authorize));
       },
     });
     const tools = [
@@ -260,7 +262,8 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
       tools, sendWorker,
       async plan(provider, text) {
         const { target, input } = await claim(provider, text, maxTextBytes);
-        return request(target, input, { signal });
+        return request(target, input, { signal, planning: true,
+          instruction: 'Верни только JSON указанной в запросе формы. При адресном исправлении верни только объект field и value.' });
       },
       count: () => count,
       takeUpdates: () => db.prepare(`SELECT id AS task_id, provider, status FROM provider_tasks

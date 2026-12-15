@@ -61,11 +61,11 @@ function retrySampling(options, attempt) {
 }
 
 function badToolBatch(reply) {
-  if (reply.finishReason === 'incomplete-tool-call') return true;
+  if (reply.finishReason === 'incomplete-tool-call' || reply.finishReason === 'tool_calls' && !reply.toolCalls?.length) return true;
   if (!Array.isArray(reply.toolCalls) || !reply.toolCalls.length) return false;
   const ids = reply.toolCalls.filter((t) => t?.id).map((t) => t.id);
   return (new Set(ids).size < ids.length || reply.finishReason === 'length' || reply.toolCalls.some((t) => !t?.name ||
-      typeof t.arguments === 'string' || Array.isArray(t.arguments) ||
+      t.arguments === null || typeof t.arguments === 'string' || Array.isArray(t.arguments) ||
       (t.arguments != null && typeof t.arguments !== 'object')));
 }
 

@@ -106,11 +106,11 @@ function createFsTools(opts = {}) {
         },
         required: ['path', 'content'],
       },
-      run(args) {
-        const resolved = checkWrite(args.path);
+      run(args, { createOnly = false } = {}) {
+        const resolved = checkWrite(args.path, createOnly ? 'create' : 'write');
         fs.mkdirSync(path.dirname(resolved), { recursive: true });
         if (opts.check) {
-          const existing = fs.existsSync(resolved);
+          const existing = !createOnly && fs.existsSync(resolved);
           opts.check(resolved, existing ? 'edit' : 'create');
           const flags = existing ? fs.constants.O_WRONLY : fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL;
           const fd = fs.openSync(resolved, flags | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
@@ -121,7 +121,7 @@ function createFsTools(opts = {}) {
             fs.ftruncateSync(fd);
             fs.writeFileSync(fd, args.content, 'utf8');
           } finally { fs.closeSync(fd); }
-        } else fs.writeFileSync(resolved, args.content, 'utf8');
+        } else fs.writeFileSync(resolved, args.content, { flag: createOnly ? 'wx' : 'w' });
         return { path: resolved, bytes: Buffer.byteLength(args.content) };
       },
     },

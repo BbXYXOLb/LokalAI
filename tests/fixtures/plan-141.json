@@ -1,0 +1,398 @@
+{
+  "decisions": [],
+  "tasks": [
+    {
+      "id": "design",
+      "title": "Проектирование: обследование папки, выбор технологий и структуры проекта",
+      "goal": "Прочитать рабочую папку D:/ai_projects через fs.list/fs.read/fs.search, убедиться, что готового кода приложения нет, и зафиксировать в DESIGN.md (промежуточный результат разработки, не конечный артефакт) решения: стек — чистые HTML/CSS/JS без сборки, хранение в localStorage под ключом \"finance.transactions.v1\", модель операции {id, type: \"income\"|\"expense\", amount, category, date, comment}, структура файлов index.html, css/styles.css, js/storage.js, js/finance.js, js/app.js, tests/tests.html, tests/tests.js, README.md, TEST_REPORT.md; способы запуска — открытие index.html в браузере и python -m http.server 8000; перечень будущих проверок (открытие без ошибок, добавление/редактирование/удаление операций, корректность баланса и статистики по категориям, сохранение данных после перезагрузки, русский интерфейс, адаптивный дизайн).",
+      "priority": 1,
+      "weight": 12,
+      "model": "local",
+      "dependencies": [],
+      "inputs": [
+        "ТЗ пользователя",
+        "рабочая папка D:/ai_projects"
+      ],
+      "files": [
+        "DESIGN.md"
+      ],
+      "artifacts": [
+        "DESIGN.md"
+      ],
+      "criteria": [
+        {
+          "type": "changed",
+          "path": "DESIGN.md"
+        },
+        {
+          "type": "contains",
+          "path": "DESIGN.md",
+          "text": "# Проектирование"
+        },
+        {
+          "type": "contains",
+          "path": "DESIGN.md",
+          "text": "localStorage"
+        }
+      ],
+      "covers": [
+        1
+      ]
+    },
+    {
+      "id": "ui-layout",
+      "title": "Каркас интерфейса и современный адаптивный дизайн на русском языке",
+      "goal": "Создать index.html с семантической разметкой на русском языке: шапка «Учёт личных финансов», карточка баланса, форма операции (тип доход/расход, сумма, категория, дата, комментарий) с кнопками «Добавить»/«Сохранить»/«Отмена», таблица операций с колонками и кнопками «Изменить»/«Удалить», блок статистики по категориям. Проставить id элементам для привязки логики. Создать css/styles.css: современная типографика (system-ui, переменные цветов, контраст), карточки, скругления, тени, состояния кнопок и полей, адаптивность через media queries для мобильных экранов, без устаревших элементов и inline-стилей. Подключить css/styles.css из index.html.",
+      "priority": 1,
+      "weight": 40,
+      "model": "local",
+      "dependencies": [
+        "design"
+      ],
+      "inputs": [
+        "DESIGN.md",
+        "выбранный стек HTML/CSS/JS + localStorage"
+      ],
+      "files": [
+        "index.html",
+        "css/styles.css"
+      ],
+      "artifacts": [
+        "index.html",
+        "css/styles.css"
+      ],
+      "criteria": [
+        {
+          "type": "changed",
+          "path": "index.html"
+        },
+        {
+          "type": "contains",
+          "path": "index.html",
+          "text": "<html lang=\"ru\">"
+        },
+        {
+          "type": "contains",
+          "path": "index.html",
+          "text": "css/styles.css"
+        },
+        {
+          "type": "changed",
+          "path": "css/styles.css"
+        },
+        {
+          "type": "contains",
+          "path": "css/styles.css",
+          "text": "@media"
+        }
+      ],
+      "covers": [
+        1,
+        2
+      ]
+    },
+    {
+      "id": "storage",
+      "title": "Логика хранения операций в localStorage",
+      "goal": "Создать js/storage.js — модуль персистентности на глобальном объекте window.FinanceStorage с методами load(), save(list), add(op), update(id, patch), remove(id) и генерацией уникального id. Ключ хранения \"finance.transactions.v1\", сериализация через JSON.stringify/JSON.parse, устойчивость к повреждённым данным (возврат пустого массива), сохранение после перезагрузки страницы. Формат операции соответствует модели из DESIGN.md.",
+      "priority": 1,
+      "weight": 55,
+      "model": "local",
+      "dependencies": [
+        "design"
+      ],
+      "inputs": [
+        "DESIGN.md",
+        "модель операции {id, type, amount, category, date, comment}"
+      ],
+      "files": [
+        "js/storage.js"
+      ],
+      "artifacts": [
+        "js/storage.js"
+      ],
+      "contracts": [
+        {
+          "kind": "api",
+          "path": "js/storage.js",
+          "text": "window.FinanceStorage = {"
+        }
+      ],
+      "criteria": [
+        {
+          "type": "changed",
+          "path": "js/storage.js"
+        },
+        {
+          "type": "javascript",
+          "path": "js/storage.js"
+        },
+        {
+          "type": "contains",
+          "path": "js/storage.js",
+          "text": "localStorage"
+        }
+      ],
+      "covers": [
+        3
+      ]
+    },
+    {
+      "id": "finance-calc",
+      "title": "Расчёты баланса и статистики по категориям",
+      "goal": "Создать js/finance.js — чистые функции расчётов на глобальном объекте window.Finance: balance(list) — разница доходов и расходов; totalsByType(list) — суммы доходов и расходов; byCategory(list) — группировка сумм по категориям с разделением на доходы и расходы. Функции не обращаются к DOM и не читают localStorage, принимают массив операций аргументом и возвращают новые объекты/массивы.",
+      "priority": 2,
+      "weight": 50,
+      "model": "local",
+      "dependencies": [
+        "design"
+      ],
+      "inputs": [
+        "DESIGN.md",
+        "модель операции {id, type, amount, category, date, comment}"
+      ],
+      "files": [
+        "js/finance.js"
+      ],
+      "artifacts": [
+        "js/finance.js"
+      ],
+      "contracts": [
+        {
+          "kind": "api",
+          "path": "js/finance.js",
+          "text": "window.Finance = {"
+        }
+      ],
+      "criteria": [
+        {
+          "type": "changed",
+          "path": "js/finance.js"
+        },
+        {
+          "type": "javascript",
+          "path": "js/finance.js"
+        },
+        {
+          "type": "contains",
+          "path": "js/finance.js",
+          "text": "byCategory"
+        }
+      ],
+      "covers": [
+        3
+      ]
+    },
+    {
+      "id": "app-wiring",
+      "title": "Связывание интерфейса с хранилищем и расчётами",
+      "goal": "Создать js/app.js: обработчики формы (добавление, редактирование по кнопке «Изменить», удаление по кнопке «Удалить»), рендер таблицы операций, обновление баланса и статистики по категориям после каждой операции, форматирование сумм в рублях и дат по-русски. Использовать только контракты window.FinanceStorage (load/save/add/update/remove) и window.Finance (balance/totalsByType/byCategory). В index.html подключить перед закрывающим body скрипты js/storage.js, js/finance.js, js/app.js в указанном порядке.",
+      "priority": 1,
+      "weight": 75,
+      "model": "local",
+      "dependencies": [
+        "ui-layout",
+        "storage",
+        "finance-calc"
+      ],
+      "inputs": [
+        "index.html",
+        "css/styles.css",
+        "js/storage.js",
+        "js/finance.js",
+        "DESIGN.md"
+      ],
+      "files": [
+        "index.html",
+        "js/app.js",
+        "js/storage.js",
+        "js/finance.js"
+      ],
+      "artifacts": [
+        "js/app.js",
+        "index.html"
+      ],
+      "contracts": [
+        {
+          "kind": "api",
+          "path": "js/storage.js",
+          "text": "window.FinanceStorage = {"
+        },
+        {
+          "kind": "api",
+          "path": "js/finance.js",
+          "text": "window.Finance = {"
+        }
+      ],
+      "criteria": [
+        {
+          "type": "changed",
+          "path": "js/app.js"
+        },
+        {
+          "type": "javascript",
+          "path": "js/app.js"
+        },
+        {
+          "type": "changed",
+          "path": "index.html"
+        },
+        {
+          "type": "contains",
+          "path": "index.html",
+          "text": "js/app.js"
+        }
+      ],
+      "covers": [
+        2,
+        3
+      ]
+    },
+    {
+      "id": "functional-tests",
+      "title": "Функциональные тесты приложения",
+      "goal": "Создать tests/tests.html и tests/tests.js — автономный браузерный раннер без внешних зависимостей, подключающий js/storage.js, js/finance.js и app-разметку. Тесты покрывают: добавление, редактирование и удаление операции; корректность баланса и статистики по категориям; сохранение операций в localStorage и восстановление после перезагрузки страницы; отсутствие ошибок при открытии приложения. Результат выводится в DOM списком «пройдено/не пройдено» и в console. Прогон выполняется открытием tests/tests.html и index.html через локальный сервер python -m http.server 8000.",
+      "priority": 2,
+      "weight": 60,
+      "model": "local",
+      "dependencies": [
+        "app-wiring"
+      ],
+      "inputs": [
+        "index.html",
+        "js/storage.js",
+        "js/finance.js",
+        "js/app.js"
+      ],
+      "files": [
+        "tests/tests.html",
+        "tests/tests.js",
+        "js/storage.js",
+        "js/finance.js",
+        "js/app.js",
+        "index.html"
+      ],
+      "artifacts": [
+        "tests/tests.html",
+        "tests/tests.js"
+      ],
+      "contracts": [
+        {
+          "kind": "api",
+          "path": "js/storage.js",
+          "text": "window.FinanceStorage = {"
+        },
+        {
+          "kind": "api",
+          "path": "js/finance.js",
+          "text": "window.Finance = {"
+        }
+      ],
+      "criteria": [
+        {
+          "type": "changed",
+          "path": "tests/tests.js"
+        },
+        {
+          "type": "javascript",
+          "path": "tests/tests.js"
+        },
+        {
+          "type": "changed",
+          "path": "tests/tests.html"
+        },
+        {
+          "type": "contains",
+          "path": "tests/tests.html",
+          "text": "tests.js"
+        },
+        {
+          "type": "launch"
+        }
+      ],
+      "covers": [
+        4
+      ]
+    },
+    {
+      "id": "test-report",
+      "title": "Отчёт о проведённых тестах",
+      "goal": "Создать TEST_REPORT.md: перечень проверок из раздела «Проверка» ТЗ (открытие в браузере без ошибок, работа всех кнопок и форм, корректность расчётов баланса, статистика по категориям, сохранение данных после перезагрузки, русский интерфейс, адаптивность), шаги воспроизведения, фактический результат и статус каждого пункта по итогам прогона tests/tests.html, без вымышленных данных.",
+      "priority": 3,
+      "weight": 25,
+      "model": "local",
+      "dependencies": [
+        "functional-tests"
+      ],
+      "inputs": [
+        "tests/tests.js",
+        "tests/tests.html",
+        "результаты прогона тестов"
+      ],
+      "files": [
+        "TEST_REPORT.md",
+        "tests/tests.js"
+      ],
+      "artifacts": [
+        "TEST_REPORT.md"
+      ],
+      "criteria": [
+        {
+          "type": "changed",
+          "path": "TEST_REPORT.md"
+        },
+        {
+          "type": "contains",
+          "path": "TEST_REPORT.md",
+          "text": "# Отчёт о тестировании"
+        }
+      ],
+      "covers": [
+        4
+      ]
+    },
+    {
+      "id": "readme",
+      "title": "Инструкция по запуску приложения",
+      "goal": "Создать README.md: назначение приложения, выбранный стек и структура проекта, требования (современный браузер), два способа запуска — открытие index.html напрямую и запуск локального сервера python -m http.server 8000, раздел проверки функциональности (добавление/редактирование/удаление, баланс, статистика по категориям, сохранение после перезагрузки), описание формата хранения данных в localStorage и ключа \"finance.transactions.v1\", ссылка на TEST_REPORT.md.",
+      "priority": 3,
+      "weight": 30,
+      "model": "local",
+      "dependencies": [
+        "test-report"
+      ],
+      "inputs": [
+        "index.html",
+        "DESIGN.md",
+        "TEST_REPORT.md"
+      ],
+      "files": [
+        "README.md",
+        "index.html",
+        "TEST_REPORT.md"
+      ],
+      "artifacts": [
+        "README.md"
+      ],
+      "criteria": [
+        {
+          "type": "changed",
+          "path": "README.md"
+        },
+        {
+          "type": "contains",
+          "path": "README.md",
+          "text": "# Учёт личных финансов"
+        },
+        {
+          "type": "contains",
+          "path": "README.md",
+          "text": "python -m http.server 8000"
+        }
+      ],
+      "covers": [
+        5
+      ]
+    }
+  ]
+}

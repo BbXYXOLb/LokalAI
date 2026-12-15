@@ -4,6 +4,10 @@ on:
     branches: [main, integration/autonomous-stability]
   workflow_dispatch:
     inputs:
+      acceptance_only:
+        description: Build the Windows installer as an artifact without publishing a release
+        type: boolean
+        default: false
       tag:
         description: Approved stable tag on main. Leave blank for a Nightly from the selected ref.
         required: false
@@ -266,7 +270,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && inputs.acceptance_only != true
     concurrency:
       group: windows-release-${{ needs.package.outputs.tag }}
     needs: [build, package, sandbox]

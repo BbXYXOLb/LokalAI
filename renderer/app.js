@@ -399,7 +399,11 @@ async function compileIntent(command) {
     const reply = !!intentDraft;
     const result = await invoke('intent:compile', { action: reply ? 'reply' : 'compile', command, profile: $('#generation-chat-profile').value });
     if (chatId !== conversation || field.value !== command) return false;
-    if (!result.ok) { notify(result.error || 'Интерпретация недоступна'); return false; }
+    if (!result.ok) {
+      if (result.diagnostic) showDiagnostic(result.diagnostic);
+      notify(result.error || 'Интерпретация недоступна');
+      return false;
+    }
     if (!result.draft) return result.passthrough ? 'passthrough' : true;
     showIntent(result.draft);
     if (result.draft.spec.question) {
@@ -491,12 +495,12 @@ async function voiceCommand(text, spoken = true) {
       return say(error ? typeof error === 'string' ? error : error.error : 'Ошибок проекта не зарегистрировано.');
     }
     if (action === 'continue') {
-      if (project?.stages?.length && ['paused', 'blocked'].includes(project.status)) return projectControl('resume');
+      if (project?.stages?.length && ['paused', 'blocked'].includes(project.status)) return projectControl('resume', {}, project);
       if (resumable) return send(true);
       return say('Нет задачи, доступной для продолжения.');
     }
     if (project?.id && (project.status === 'running' || project.status === 'planning')) {
-      return projectControl('pause-project');
+      return projectControl('pause-project', {}, project);
     }
     if (activeTurn || compilingIntent) window.api.send('chat:abort');
     else say('Нет выполняющейся задачи.');
@@ -902,6 +906,14 @@ function showModelSettings(result) {
   $('#model-settings-json').value = JSON.stringify(result.settings, null, 2);
   $('#model-auto-delegate').checked = result.settings.autoDelegate;
   $('#model-request-limit').value = result.settings.maxProviderRequests;
+  const policy = result.settings.escalation;
+  $('#escalate-enabled').checked = !!policy?.enabled;
+  $('#escalate-provider').replaceChildren(new Option('Выберите сохранённый профиль',''),
+    ...result.settings.providers.map(p => new Option(p.id + ' · ' + p.model, p.id)));
+  $('#escalate-provider').value = policy?.provider || '';
+  $('#escalate-data').value = policy?.data || 'diagnostics';
+  $('#escalate-threshold').value = policy?.threshold || 2;
+  $('#escalate-budget').value = policy?.budget || 2;
   $('#model-concurrency').value = result.settings.maxConcurrentTasks;
   renderProviderState(result);
 }
@@ -950,7 +962,7 @@ const projectStates = {
   planning: 'Планирование', pending: 'Ожидает', running: 'Выполняется', verifying: 'Проверяется',
   skipped: 'Пропущен · выбран запасной способ', paused: 'Приостановлен', done: 'Завершён', error: 'Ошибка', blocked: 'Заблокирован', cancelled: 'Отменён',
 };
-let shownPlan;
+let shownPlan, editBase;
 let planRefreshPending = false;
 let planDirty = false;
 function showProjectSettings(result) {
@@ -1017,7 +1029,9 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
   $('#orchestration-attempts').replaceChildren(...attempts.map((attempt) => {
     const details = element('details');
     details.append(element('summary', '', 'Попытка ' + attempt.number + ' · ' + attempt.source));
-    if (attempt.error) details.append(element('p', '', attempt.error));
+    if (attempt.escalation) details.append(element('p', '', 'Эскалация · ' + attempt.escalation));
+    if (attempt.error) details.append(element('p', '', [({incomplete:'Неполный ответ',syntax:'Синтаксис JSON',schema:'Схема',semantic:'Смысл плана'})[attempt.kind], attempt.error].filter(Boolean).join(' · ')));
+    if (attempt.repairField) details.append(element('p', '', 'Повторная проверка поля ' + attempt.repairField));
     if (attempt.value !== undefined) details.append(element('p', '', 'Отклонённое значение: ' + attempt.value));
     if (attempt.raw != null) {
       const raw = element('textarea');
@@ -1026,6 +1040,15 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
       raw.setAttribute('aria-label', 'Ответ планировщика, попытка ' + attempt.number);
       raw.value = attempt.raw;
       details.append(raw);
+    }
+    if (!active && !plan.tasks.length && attempt.raw && !attempt.truncated && plan.status !== 'cancelled') {
+      const review = element('button', '', 'Открыть ответ в редакторе плана');
+      review.onclick = () => {
+        editBase = plan;
+        $('#orchestration-json').value = attempt.raw;
+        $('#orchestration-edit-form').hidden = false;
+      };
+      details.append(review);
     }
     if (attempt.truncated) details.append(element('p', '', 'Ответ сохранён частично.'));
     return details;
@@ -1102,13 +1125,17 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
         'model-error': 'ошибка запроса', 'invalid-call': 'повреждённый вызов', aborted: 'отмена', empty: 'пустой ответ' };
       details.append(element('summary', '', 'Диагностика прогресса'));
       if (caps) details.append(element('pre', '', [
+        ...(plan.plannerCatalog ? ['Планировщик — ' + plan.plannerCatalog.tools.join(', ')] : []),
         'Инструменты последней попытки — ' + caps.tools.join(', '), 'Права проекта — ' + (caps.permissions.join(', ') || 'локальная область'),
         'Терминал — ' + caps.terminal, 'Git — ' + caps.git, 'Веб — ' + caps.web, ...(caps.gradle ? ['Gradle — ' + caps.gradle] : []), 'Проверка — ' + caps.verification,
-        ...(caps.denied.length ? ['Отключены политикой — ' + caps.denied.join(', ')] : []),
+        ...(caps.denied.length ? ['Отключены политикой — ' + caps.denied.map(name => name + ' (' + (caps.decisions?.[name] || 'policy') + ')').join(', ')] : []),
       ].join('\n')));
       details.append(element('pre', '', task.progressDiagnostics.map((round) =>
         'Запрос ' + round.query + ' · ' + round.response + ' · без прогресса ' + round.stagnant + '/' + round.limit +
         ' · смен стратегии ' + round.recovery + ' · ' + (reasons[round.cause] || '') + '\n' +
+        (round.request?.wire ? 'Адаптер ' + round.request.wire.adapter + ' · ' + round.request.wire.names.length +
+          ' инструментов · ' + (round.request.wire.hash === round.request.catalogHash ? 'схемы совпадают' : 'состав или схема изменены') +
+          ' · ' + round.request.wire.hash.slice(0, 12) + '\n' : '') +
         (round.request?.estimated ? 'Оценка входа ' + round.request.estimated + ' · окно ' + round.request.capacity + ' · символов инструмента ' + round.request.toolChars + '\n' : '') +
         (round.request ? 'Бюджет входа/ответа ' + round.request.input + '/' + round.request.output + ' · рассуждения ' +
           (round.request.thinking || 'auto') + ' · токены ' + (round.request.reasoningBudgetTokens ?? 'не переданы') +
@@ -1147,9 +1174,12 @@ async function refreshProjectPlan() {
     }
   } finally { planRefreshPending = false; }
 }
-async function projectControl(action, payload = {}) {
+function planVersion(plan) {
+  return plan && { convId: plan.convId, id: plan.id, runtimeRevision: plan.runtimeRevision };
+}
+async function projectControl(action, payload = {}, plan = action === 'edit' ? editBase : shownPlan) {
   const output = $('#orchestration-control-status');
-  const result = await invoke('project:control', { action, ...payload });
+  const result = await invoke('project:control', { action, ...payload, expected: planVersion(plan) });
   output.textContent = result.ok ? '' : result.error || 'Операция недоступна';
   await refreshProjectPlan();
   return result.ok;
@@ -1214,12 +1244,12 @@ function scheduleTaskProgress() {
         window.TaskProgress.panel($('#task-progress-panel'), current, current?.id ? () => show('project-plan') : null, {
           navigate: show,
           check: () => run(async () => {
-            const result = await invoke('project:control', { action: 'recheck' });
+            const result = await invoke('project:control', { action: 'recheck', expected: planVersion(current) });
             notify(result.ok ? 'Проверка завершена. Состояние этапов обновлено.' : result.error || 'Проверка недоступна');
             scheduleTaskProgress();
           }),
-          retry: (id) => run(() => projectControl('retry', { id })),
-          resume: () => run(() => projectControl('resume')),
+          retry: (id) => run(() => projectControl('retry', { id }, current)),
+          resume: () => run(() => projectControl('resume', {}, current)),
         });
         const list = $('#background-progress');
         const items = view.background || [];
@@ -1262,6 +1292,7 @@ for (const action of ['resume', 'pause', 'cancel']) {
   $('#orchestration-' + action).onclick = () => run(() => projectControl(action === 'resume' ? action : action + '-project'));
 }
 $('#orchestration-edit').onclick = () => {
+  editBase = shownPlan;
   $('#orchestration-json').value = !shownPlan.tasks.length && shownPlan.planningAttempts?.at(-1)?.raw ||
     JSON.stringify({ tasks: shownPlan.tasks, decisions: shownPlan.decisions }, null, 2);
   $('#orchestration-edit-form').hidden = false;
@@ -1271,7 +1302,7 @@ $('#orchestration-edit-form').onsubmit = (event) => {
   event.preventDefault();
   run(async () => {
     try {
-      if (await projectControl('edit', { plan: JSON.parse($('#orchestration-json').value) })) $('#orchestration-edit-form').hidden = true;
+      if (await projectControl('edit', { plan: $('#orchestration-json').value })) $('#orchestration-edit-form').hidden = true;
     } catch { $('#orchestration-control-status').textContent = 'Проверьте JSON плана'; }
   });
 };
@@ -1886,6 +1917,16 @@ $('#model-settings').onsubmit = (event) => {
       settings.autoDelegate = $('#model-auto-delegate').checked;
       settings.maxProviderRequests = Number($('#model-request-limit').value);
       settings.maxConcurrentTasks = Number($('#model-concurrency').value);
+      settings.escalation = { enabled:$('#escalate-enabled').checked, provider:$('#escalate-provider').value,
+        data:$('#escalate-data').value, threshold:Number($('#escalate-threshold').value), budget:Number($('#escalate-budget').value) };
+      if (settings.escalation.enabled) {
+        const profile = settings.providers.find(p => p.id === settings.escalation.provider);
+        const selected = $('#escalate-provider').selectedOptions[0];
+        if (!profile || selected.textContent !== profile.id + ' · ' + profile.model) {
+          info.textContent = 'Сначала сохраните профиль с выключенными консультациями, затем выберите консультанта.';
+          return;
+        }
+      }
       const result = await invoke('models:save', settings);
       info.textContent = result.ok ? 'Сохранено. LAN: ' + result.status : result.error || 'Не удалось сохранить';
       if (result.ok) showModelSettings(result);

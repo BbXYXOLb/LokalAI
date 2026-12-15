@@ -119,6 +119,8 @@ function createTerminalTools(opts = {}) {
   function dockerTool(name) {
     return { name, description: (name === 'terminal.run' ? require('./dev-sandbox').description(opts.scope) : dev.descriptions[name]) +
         ' Пример ' + JSON.stringify(dev.examples[name]),
+      parent: name === 'terminal.run' ? undefined : 'terminal.run',
+      availability: () => name === 'terminal.http' && !opts.scope.devOnline() ? 'network-policy' : null,
       inputSchema: dev.schemas[name], example: dev.examples[name],
       safeCommand: args => checked(args, name),
       commandError: args => inspectDev(args, name),
@@ -130,6 +132,7 @@ function createTerminalTools(opts = {}) {
       name: 'terminal.run',
       commandError: args => inspectDev(args, 'terminal.run'),
       description: 'Выполнить одну команду в shell (cmd на Windows, bash в Linux-WSL). Команда одноразовая, не интерактивная. cwd по умолчанию — песочница.',
+      example: { cmd: 'node --version', cwd: '.' },
       inputSchema: {
         type: 'object',
         properties: {
