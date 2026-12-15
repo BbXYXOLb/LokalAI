@@ -65,6 +65,13 @@ const workspace = createWorkspace({
   getContext: () => currentSlotContext, dialog, shell, redactSecrets: (text) => delegation?.redact(text) ?? text,
   getExtraTools: () => {
     const extra = [modelNetwork.delegationTool(modelSettings), ...delegationTools('settings').tools].filter(Boolean);
+    // Settings metadata only. Never register an unavailable tool for execution.
+    if (!extra.some(tool => tool.name === 'delegate.ask')) {
+      const why = modelSettings.role !== 'coordinator' ? 'нужна роль координатора' :
+        !modelSettings.autoDelegate ? 'делегирование выключено' :
+        !modelSettings.providers.length ? 'нет внешних профилей' : 'сервис делегирования недоступен';
+      extra.push({name:'delegate.ask',description:'Консультация недоступна · ' + why});
+    }
     const scope = currentConvId && projectPermissions.scope(projectPermissions.chat(currentConvId).active);
     if (scope) {
       const scoped = toolsIndex.buildTools(config.getConfig(), { scope });

@@ -36,7 +36,7 @@ function computeTiming(usage, ms) {
 }
 
 // Decode once for both transports. A broken sibling invalidates the batch.
-function normalizeToolCalls(raw, originalName) {
+function normalizeToolCalls(raw, originalName, streamed = false) {
   if (raw == null || Array.isArray(raw) && !raw.length) return null;
   if (!Array.isArray(raw) || raw.length > 256) return false;
   const ids = new Set();
@@ -51,7 +51,9 @@ function normalizeToolCalls(raw, originalName) {
       try { args = JSON.parse(args); } catch { return false; }
     }
     if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
-    out.push({ id: tc.id || null, name: originalName(fn.name), arguments: args });
+    const name = originalName(fn.name);
+    require('./tools/contracts').traceArguments(name, args, streamed ? tc.fragments : null);
+    out.push({ id: tc.id || null, name, arguments: args });
   }
   return out;
 }
@@ -416,6 +418,7 @@ function rawChatStream(messages, opts = {}) {
                   if (fn.name != null && typeof fn.name !== 'string') corrupt = true;
                   else if (fn.name && fn.name !== slot.function.name) slot.function.name += fn.name;
                   if (fn.arguments === undefined || fn.arguments === '') continue;
+                  slot.fragments = (slot.fragments || 0) + 1;
                   if (typeof slot.function.arguments !== 'string') { corrupt = true; continue; }
                   if (typeof fn.arguments === 'string') {
                     if (feed('tool:' + idx, fn.arguments)) return;
@@ -443,7 +446,7 @@ function rawChatStream(messages, opts = {}) {
           for (const [channel, detector] of detectors) {
             if (detector.finish()) { stopLoop(channel); return; }
           }
-          decoded = normalizeToolCalls(toolCallsAcc, originalName);
+          decoded = normalizeToolCalls(toolCallsAcc, originalName, true);
           if (corrupt || decoded === false || toolCallsAcc && !terminalFrame || finishReason === 'tool_calls' && !decoded ||
               buffer.trim().startsWith('data:') && buffer.trim() !== 'data: [DONE]') {
             finish(null, { toolCalls: null, finishReason: 'incomplete-tool-call' });

@@ -19,6 +19,12 @@ function validateArgs(schema, args) {
       validators.set(schema, check);
     }
     if (check(args)) return null;
+    if (check.errors.some(e => e.keyword === 'oneOf' && !e.instancePath)) {
+      const alternatives = schema.oneOf?.map(branch => branch.required?.length === 1 && branch.required[0]);
+      if (alternatives?.every(Boolean) && alternatives.filter(key => Object.hasOwn(args,key)).length !== 1) {
+        return '/ — укажи ровно одно поле из вариантов ' + alternatives.join(', ');
+      }
+    }
     const { keyword, instancePath, params, message } = check.errors[0];
     const reason = {
       required: 'нет обязательного аргумента ' + params.missingProperty,
@@ -35,13 +41,25 @@ function validateArgs(schema, args) {
   }
 }
 
+// Keep transport provenance off the wire and out of checkpoints. Never log argument values.
+const wireArgs = new WeakMap();
+function traceArguments(name, args, fragments) {
+  if (name !== 'terminal.run') return;
+  const fields = ['cmd','command','executable','args','cwd','timeout'].filter(k=>Object.hasOwn(args,k));
+  const other = Object.keys(args).length - fields.length;
+  const origin = fragments == null ? 'HTTP' : 'SSE, фрагментов ' + fragments;
+  wireArgs.set(args, {hash:digest(args), summary:origin + ', поля ' + (fields.join(', ') || '—') + (other ? ', прочих ' + other : '')});
+}
+
 function argumentIssue(tool, args) {
   const schema = tool.inputSchema;
   const error = validateArgs(schema, args);
   if (!error) return null;
   const invalid = error === schemaError;
   if (invalid) return { ok: false, code: 'INVALID_TOOL_SCHEMA', error, recoverable: false };
-  return { ok: false, error, code: 'INVALID_TOOL_ARGUMENTS',
+  const wire = wireArgs.get(args);
+  const trace = wire ? ' · ' + wire.summary + (wire.hash === digest(args) ? ' · без изменений' : ' · изменены до проверки') : '';
+  return { ok: false, error:error + trace, code: 'INVALID_TOOL_ARGUMENTS',
     recoverable: true, example: tool.example || Object.fromEntries((schema?.required || []).map(field => {
       const spec = schema.properties?.[field] || {};
       return [field, spec.enum?.[0] ?? ({ array: [], integer: spec.minimum ?? 1, number: 1, boolean: false, object: {} }[spec.type] ?? '<' + field + '>')];
@@ -101,4 +119,4 @@ async function catalog(registry, mode, scope, unattended = false) {
   return { schemas, decisions, ...manifest(schemas) };
 }
 
-module.exports = { toolFailure, validateArgs, argumentIssue, outcome, catalog, manifest, digest };
+module.exports = { traceArguments, toolFailure, validateArgs, argumentIssue, outcome, catalog, manifest, digest };

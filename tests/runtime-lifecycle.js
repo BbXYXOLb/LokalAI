@@ -180,6 +180,14 @@ test('OpenAI-compatible HTTP — объект, строковые фрагмен
       frame({tool_calls:[call(0,'terminal.','{"cmd":"node ')]});
       frame({tool_calls:[{index:0,function:{name:'run',arguments:'--check probe.js","cwd":"."}'}}]},'tool_calls');
     } else if (requests.length===4) frame({content:'Проверено'},'stop');
+    else if (requests.length===7) {
+      frame({tool_calls:[call(0,'terminal.run','{"comm')]});
+      frame({tool_calls:[{index:0,function:{arguments:'and":"PRIVATE"}'}}]},'tool_calls');
+    } else if (requests.length===8) frame({content:'Остановлено'},'stop');
+    else if (requests.length===9) {
+      frame({tool_calls:[call(0,'terminal.run','{"exe')]});
+      frame({tool_calls:[{index:0,function:{arguments:'cutable":"node","args":["--version"]}'}}]},'tool_calls');
+    }
     else if (requests.length===5) frame({tool_calls:[call(0,'terminal.run',terminal)]},'tool_calls');
     else {
       frame({tool_calls:[call(0,'terminal.run',terminal)]});
@@ -210,6 +218,22 @@ test('OpenAI-compatible HTTP — объект, строковые фрагмен
   assert.equal(JSON.parse(message.content).ok,true,message.content);
   assert.deepEqual((await llm.chatStream(user)).toolCalls[0].arguments,terminal);
   assert.equal((await llm.chatStream(user)).finishReason,'incomplete-tool-call');
+  const isolated = require('../core/tools').buildTools({}, {scope:{...scope,devImage:()=> 'test'}});
+  const validation = require('../main/workspace').createWorkspace({emit(){},getWindow:()=>assert.fail('подтверждение')})
+    .turn(convId).tools(isolated,new AbortController().signal,scope,true,true,true);
+  const agent2 = createAgent({llm:{chatComplete:llm.chatStream},generation:{input:65536,output:512},
+    tools:{...validation,openai:()=>isolated.openai().filter(t=>t.function.name==='terminal.run')}});
+  await agent2.run({prompt:user[0].content});
+  const receipt = requests[7].messages.find(m=>m.role==='tool').content;
+  assert.match(receipt,/executable, cmd.*SSE, фрагментов 2.*command.*без изменений/);
+  assert.doesNotMatch(receipt,/PRIVATE/);
+  const args = (await llm.chatStream(user)).toolCalls[0].arguments;
+  assert.deepEqual(args,{executable:'node',args:['--version']});
+  const {argumentIssue} = require('../core/tools/contracts');
+  const tool = isolated.get('terminal.run');
+  assert.equal(argumentIssue(tool,args),null);
+  assert.equal(argumentIssue(tool,{cmd:'pwd'}),null);
+  for (const bad of [{},{args:[]},{cmd:'pwd',executable:'node'}]) assert.match(argumentIssue(tool,bad).error,/ровно одно поле/);
   assert.deepEqual(fs.readdirSync(root),['probe.js']);
 });
 

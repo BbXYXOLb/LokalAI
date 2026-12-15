@@ -48,7 +48,7 @@ function report(error, phase, { convId, taskId } = {}) {
     return frame ? ['    at ' + frame[1].replace(/\\/g, '/') + ':' + frame[2] + ':' + frame[3]] : [];
   }).slice(0, 24).join('\n');
   if (!Object.hasOwn(messages, phase)) phase = 'submission';
-  const reason = ['length', 'repetition', 'aborted', 'llm-error', 'generation-loop', 'semantic-loop', 'max-steps', 'output-limit',
+  const reason = ['missing-stage-coverage', 'length', 'repetition', 'aborted', 'llm-error', 'generation-loop', 'semantic-loop', 'max-steps', 'output-limit',
     'workspace-permission', 'approval-required', 'same-action-repeated', 'action-cycle'].includes(err.stopReason) ? err.stopReason : null;
   const planField = phase === 'plan-validation' && /^(?:JSON|decisions|tasks(?:\[\d{1,2}\])?(?:\.(?:files|artifacts|criteria|dependencies|id|model|title|goal|inputs|contracts|covers|priority|weight|discovery|context|output|steps|optionalResearch)(?:\[\d{1,2}\])?(?:\.(?:path|type|text|kind))?)?)$/.test(err.field)
     ? err.field : null;
@@ -89,7 +89,9 @@ function report(error, phase, { convId, taskId } = {}) {
     LLM_REASONING_LIMIT: 'Защита остановила рассуждение без полезного ответа.',
     LLM_HTTP_ERROR: 'Сервер модели отклонил запрос.',
   }[code];
-  const message = detail || workspaceMessages[code] ||
+  const missingStages = reason === 'missing-stage-coverage' && Array.isArray(err.value?.missingStages)
+    ? err.value.missingStages.filter(n=>Number.isSafeInteger(n) && n>0 && n<=12).slice(0,12) : [];
+  const message = (missingStages.length && 'Исполняемые задачи не покрывают пункты ТЗ ' + missingStages.join(', ') + '.') || detail || workspaceMessages[code] ||
     (reason === 'generation-loop' ? 'В потоке генерации повторяется текст. Варианты восстановления исчерпаны.' :
       ['same-action-repeated', 'action-cycle'].includes(reason) ? 'Обнаружен цикл повторных действий инструментов.' : null) || (approval ? 'Для продолжения проверьте разрешения проекта и повторите этап или проверку.' :
     code === 'PROJECT_PLAN_EXISTS' ? 'В чате уже есть план. Продолжите его или отмените в панели «План проекта», чтобы начать новый.' :
@@ -103,7 +105,7 @@ function report(error, phase, { convId, taskId } = {}) {
   return { id, component: phase === 'ipc' ? 'Electron IPC' : phase === 'workspace' ? 'Workspace Manager' :
     phase === 'database' ? 'SQLite' : 'Task Orchestrator', phase,
     taskId: typeof taskId === 'string' && /^[a-f0-9-]{36}$/i.test(taskId) ? taskId : id,
-    convId: Number.isSafeInteger(convId) ? convId : null, exception, code, httpStatus, reason, cancelInitiator, planField, ...(operation ? { operation } : {}), ...(path ? { path } : {}), at: Date.now(), stack,
+    convId: Number.isSafeInteger(convId) ? convId : null, exception, code, httpStatus, reason, ...(missingStages.length ? {missingStages} : {}), cancelInitiator, planField, ...(operation ? { operation } : {}), ...(path ? { path } : {}), at: Date.now(), stack,
     message: message + (path ? ' Файл «' + path + '».' : '') + (planField ? ' Поле: ' + planField + '.' : '') + (httpStatus ? ' HTTP ' + httpStatus + '.' : '') };
 }
 

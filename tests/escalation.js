@@ -59,10 +59,10 @@ function setup(t, respond, options={}) {
       local(messages,opts) {
         const advice = messages.some(m=>m.content?.includes('проверь структуру входа'));
         local.push({advice,stage:!!opts.tools});
-        return respond({advice,stage:!!opts.tools,n:local.filter(x=>x.stage).length,permissions,workspaceId});
+        return respond({messages,advice,stage:!!opts.tools,n:local.filter(x=>x.stage).length,permissions,workspaceId});
       }}});
   return {requests,local,store,convId,root,engine,cfg,async run(){
-    const initial = await engine.start({signal:new AbortController().signal,convId,workspaceId,root,goal:'Подготовь материалы',config:settings({
+    const initial = await engine.start({signal:new AbortController().signal,convId,workspaceId,root,goal:options.goal || 'Подготовь материалы',config:settings({
       mode:'autonomous',attempts:2,noProgress:3,steps:9,...options.runtime}),providers:[]});
     return initial.tasks.length ? engine.resume(convId) : initial;
   }};
@@ -109,6 +109,11 @@ for (const options of [{offline:true},{readMode:'deny'},{share:false},{policyMod
     const f = setup(t,({stage,n})=>!stage ? plan : n===3 ? write('verified') : {content:'Попробую иначе'},options);
     const run = await f.run();
     assert.equal(f.requests.length,options.offline ? 1 : 0);
+    const decisions = progressSnapshot(f.store.getOrchestration(f.convId)).escalationDecisions;
+    const expected = options.policyMode ? 'delegate.ask · ' + options.policyMode :
+      options.runtime ? 'автономный режим' : options.policy ? 'выключена' :
+      options.readMode ? 'fs.read' : options.offline ? '503' : 'всех использованных папок';
+    assert.ok(decisions.some(d=>d.status.includes(expected)),JSON.stringify(decisions));
     if (options.offline) assert.match(run.consultations[0].status,/503/);
     assert.equal(run.status,'done',JSON.stringify(run.errors));
     assert.doesNotMatch(JSON.stringify(run.consultations||[]),/HIDDEN/);
@@ -162,4 +167,39 @@ test('порог и профиль сохраняются в настройка�
   for (const override of [{provider:'unknown'},{threshold:0},{data:'all'},{budget:21}]) {
     assert.throws(()=>validateSettings({...config,escalation:{...config.escalation,...override}}),/консультаций/);
   }
+});
+
+const goal = 'Этапы\n1. Собери материалы\n2. Проверь материалы';
+test('nightly.153 — неполное покрытие, консультация только с номерами, проверка исправленного плана',async t=>{
+  const f = setup(t,({messages,stage,n,advice})=>{
+    if (stage) return n===1 ? write('verified') : {content:'Готово'};
+    if (advice) assert.match(messages.at(-1).content,/Добавь исполнение пунктов ТЗ 2/);
+    return {content:JSON.stringify({tasks:[{...task,covers:advice?[1,2]:[1]}]})};
+  },{goal,policy:{data:'diagnostics',budget:3}});
+  const run = await f.run();
+  assert.equal(run.status,'done',JSON.stringify(run.errors));
+  assert.equal(f.requests.length,1);
+  assert.match(f.requests[0],/"missingStages":\[2\]/);
+  assert.doesNotMatch(f.requests[0],/Проверь материалы|result.txt/);
+  const snapshot = f.store.getOrchestration(f.convId);
+  assert.match(snapshot.planningAttempts[0].escalation,/1 из 2/);
+  assert.match(snapshot.planningAttempts[1].escalation,/Запуск/);
+  assert.equal(progressSnapshot(snapshot).escalationDecisions[1].provider,'deepseek');
+});
+
+test('nightly.153 — четыре отказа с объяснением режима, без передачи данных',async t=>{
+  const f = setup(t,()=>plan,{goal,runtime:{mode:'project',attempts:4}});
+  const run = await f.run();
+  assert.equal(run.planningAttempts.length,4);
+  assert.equal(run.tasks.length,0);
+  assert.equal(f.requests.length,0);
+  assert.match(run.planningAttempts[3].escalation,/полностью автономный/);
+  const {checkCoverage,specification} = require('../core/orchestrator');
+  assert.throws(()=>checkCoverage({specification:specification(goal)},[task]),error=>{
+    const report = require('../core/orchestrator-diagnostics').report(error,'plan-validation');
+    assert.equal(report.reason,'missing-stage-coverage');
+    assert.deepEqual(report.missingStages,[2]);
+    assert.doesNotMatch(JSON.stringify(report),/Проверь материалы/);
+    return true;
+  });
 });

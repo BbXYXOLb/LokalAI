@@ -204,6 +204,16 @@ async function main() {
     const settings = await page.evaluate(()=>window.api.invoke('models:settings'));
     assert.equal(settings.settings.escalation.data,'diagnostics');
     assert.equal(settings.settings.escalation.enabled,true);
+    const disabled = await page.evaluate(async settings=>{
+      if (!(await window.api.invoke('models:save',{...settings,autoDelegate:false})).ok) return;
+      const tools = await window.api.invoke('workspace:tools');
+      if (!(await window.api.invoke('models:save',settings)).ok) return;
+      return tools.find(t=>t.name==='delegate.ask')?.description;
+    },settings.settings);
+    assert.match(disabled,/делегирование выключено/);
+    const catalog = await page.evaluate(()=>window.api.invoke('workspace:tools'));
+    assert.equal(catalog.filter(t=>t.name==='delegate.ask').length,1);
+    assert.equal(catalog.find(t=>t.name==='delegate.ask').mode,'allow');
     const changed = structuredClone(settings.settings);
     changed.providers[0].url = 'https://other.invalid';
     assert.equal((await page.evaluate(s=>window.api.invoke('models:save',s),changed)).ok,false);
@@ -234,6 +244,7 @@ async function main() {
     assert.doesNotMatch(JSON.stringify(providerRequests.at(-1)),/notes.txt|материалов|provider-only-electron/);
     assert.equal(await fs.readFile(path.join(project,'notes.txt'),'utf8'),'Локальный результат');
     await page.getByRole('button',{name:'Прогресс',exact:true}).click();
+    await page.locator('#task-progress-panel summary').filter({hasText:'Эскалация · Запуск'}).waitFor();
     await page.locator('#task-progress-panel summary').filter({hasText:'Этап проверен'}).click();
     await page.locator('#task-progress-panel').getByText(/deepseek-mock.*12/).waitFor();
     assert.deepEqual(errors, []);

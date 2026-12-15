@@ -97,6 +97,16 @@ window.TaskProgress = (() => {
           stage.title + ' · ' + action(stage.activity)));
       }
     } else if (progress.activity) base.append(node('p', action(progress.activity)));
+    if (progress.escalationDecisions?.length) {
+      const item = node('details');
+      item.dataset.stage = 'escalation-decisions';
+      item.open = opened.has(item.dataset.stage);
+      item.append(node('summary','Эскалация · ' + progress.escalationDecisions.at(-1).status));
+      for (const e of progress.escalationDecisions.slice().reverse()) {
+        item.append(node('p',[e.task || 'План',e.mode,e.provider,e.reason,e.status].filter(Boolean).join(' · ')));
+      }
+      base.append(item);
+    }
     for (const entry of (progress.consultations || []).slice(-5).reverse()) {
       const item = node('details');
       item.dataset.stage = 'consult-' + entry.at;

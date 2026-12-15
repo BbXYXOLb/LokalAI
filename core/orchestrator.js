@@ -327,7 +327,7 @@ function checkCoverage(run, tasks, continuation = false) {
   const spec = run.specification;
   const execution = tasks.filter(task => !preliminary(task, spec));
   if (!continuation && !execution.length) return;
-  const fail = message => { throw Object.assign(new Error(message), { field: 'tasks', code: 'INVALID_PLAN' }); };
+  const fail = (message, details) => { throw Object.assign(new Error(message), { field: 'tasks', code: 'INVALID_PLAN', ...details }); };
   if ((continuation || spec.development) && !execution.some(task => task.model === 'local')) fail('После обследования нужны этапы выполнения.');
   if (spec.stages.length) {
     const covered = new Set(execution.flatMap((task, index) => task.covers ?? [index + 1]));
@@ -340,7 +340,17 @@ function checkCoverage(run, tasks, continuation = false) {
       }
     }
     const missing = spec.stages.filter((stage, index) => !covered.has(index + 1));
-    if (missing.length) fail('План не охватывает этапы ТЗ: ' + missing.join('; '));
+    if (missing.length) {
+      const missingStages = spec.stages.flatMap((_, i) => covered.has(i + 1) ? [] : [i + 1]);
+      const preliminaryIndexes = tasks.flatMap((task, i) => execution.includes(task) ? [] : [i]);
+      fail('План не охватывает этапы ТЗ: ' + missing.join('; '), {
+        stopReason:'missing-stage-coverage', value:{missingStages, preliminaryIndexes},
+        expected:'Добавь исполнение пунктов ТЗ ' + missingStages.join(', ') +
+          ' и укажи их номера в covers соответствующих задач. Сохрани остальные пункты и проверки.' +
+          (preliminaryIndexes.length ? ' Предварительные задачи не учитываются: ' +
+            preliminaryIndexes.map(i=>'tasks[' + i + ']').join(', ') + '.' : '')
+      });
+    }
   }
   const outputs = execution.flatMap(task => task.artifacts);
   const declared = tasks.flatMap(task => task.artifacts);

@@ -1029,6 +1029,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
   $('#orchestration-attempts').replaceChildren(...attempts.map((attempt) => {
     const details = element('details');
     details.append(element('summary', '', 'Попытка ' + attempt.number + ' · ' + attempt.source));
+    if (attempt.escalation) details.append(element('p', '', 'Эскалация · ' + attempt.escalation));
     if (attempt.error) details.append(element('p', '', [({incomplete:'Неполный ответ',syntax:'Синтаксис JSON',schema:'Схема',semantic:'Смысл плана'})[attempt.kind], attempt.error].filter(Boolean).join(' · ')));
     if (attempt.repairField) details.append(element('p', '', 'Повторная проверка поля ' + attempt.repairField));
     if (attempt.value !== undefined) details.append(element('p', '', 'Отклонённое значение: ' + attempt.value));

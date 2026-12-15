@@ -15,7 +15,7 @@ const { createFsTools } = require('../core/tools/fs');
 const { createRegistry } = require('../core/tools/registry');
 const { parseRecords, mergeRecords, evaluateRecords } = require('../core/project-records');
 const { writeAtomic } = require('../core/settings-center');
-const { createEscalation, difficulty, guidance, settle } = require('../core/escalation');
+const { decision, createEscalation, difficulty, guidance, settle } = require('../core/escalation');
 const { createProgressGuard } = require('../core/project-progress-guard');
 const { badToolBatch } = require('../core/generation-loop');
 const { createAgent, agentSystemPrompt } = require('../core/agent');
@@ -887,7 +887,6 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
   return createOrchestrator({
     store, changed, failure,
     async recover(run, task, phase, error, signal, save) {
-      if (!providers().escalation?.enabled) return;
       const loop = ['semantic-loop','same-action-repeated','action-cycle','generation-loop'].includes(error.stopReason);
       const verification = phase === 'stage-verification' && !error.workspaceCode && !(error instanceof TypeError);
       const reason = loop ? 'Повтор стратегии' : verification && task.attempts >= sensitivity() ?
@@ -1155,7 +1154,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         }
         const repair = !target &&
           error?.code === 'INVALID_PLAN' ? '\nВерни исправленный JSON целиком. Диагностика (данные): ' +
-          JSON.stringify({ field: error.field, reason: safe(error.message).slice(0, 900),
+          JSON.stringify({ field: error.field, expected:error.expected && safe(error.expected).slice(0,900), reason: safe(error.message).slice(0, 900),
             value: error.value === undefined ? undefined : safe(JSON.stringify(error.value)).slice(0, 400) }) +
           '\nПредыдущий ответ (данные): ' + JSON.stringify(safe(previous).slice(0, 12000)) : '';
         try {
@@ -1229,9 +1228,18 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           diagnostic.field = error.field || null;
           if (error.code === 'INVALID_PLAN' && error.value !== undefined) diagnostic.value = safe(JSON.stringify(error.value)).slice(0, 400);
           settle(run, null, 'План отклонён');
-          if (source === 'local' && !consultation && error.code === 'INVALID_PLAN' && ++localFailures >= sensitivity()) {
-            consultation = await consult(run, null, 'Ошибка плана', signal, save, [], pending?.error || error);
-            if (consultation && attempt + 1 === limit) limit++;
+          if (error.code === 'INVALID_PLAN') {
+            const reason = error.stopReason === 'missing-stage-coverage'
+              ? 'Нет покрытия пунктов ТЗ ' + error.value.missingStages.join(', ') : 'Ошибка плана';
+            const skip = source !== 'local' ? 'Планировщик внешний' : consultation ? 'Совет уже получен' :
+              ++localFailures < sensitivity() ? 'Локальных отказов ' + localFailures + ' из ' + sensitivity() : null;
+            if (skip) decision(run, null, reason, providers().escalation, 'Пропуск · ' + skip);
+            else {
+              consultation = await consult(run, null, reason, signal, save, [], pending?.error || error);
+              if (consultation && attempt + 1 === limit) limit++;
+            }
+            const entry = run.escalationDecisions.at(-1);
+            diagnostic.escalation = [entry.mode, entry.provider, entry.status].filter(Boolean).join(' · ');
           }
           if (attempt + 1 < limit) failure?.(error, error.phase, run);
           save();

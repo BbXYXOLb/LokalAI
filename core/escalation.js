@@ -34,12 +34,22 @@ function guidance(event) {
     JSON.stringify(event.recommendation);
 }
 
+function decision(run, task, reason, policy, status) {
+  const events = run.escalationDecisions ??= [];
+  events.push({task:task?.id, mode:run.config.mode, provider:policy?.provider, reason, status, at:Date.now()});
+  if (events.length > 30) events.shift();
+}
+
 // Runs inside an existing plan/step. No independent executor or tool supplied by the adviser.
 function createEscalation({ providers, scopeFor, canShare, toolMode, tools, model, read, redact, observe }) {
   return async function consult(run, task, reason, signal, save, schemas = [], issue, argumentShape) {
-    if (run.config.mode !== 'autonomous' || !reason || signal?.aborted) return;
+    if (!reason && !difficulty(task || {}, 1)) return;
     const cfg = providers();
-    if (!cfg.escalation?.enabled) return;
+    const record = status => decision(run, task, reason || difficulty(task,1), cfg.escalation, status);
+    if (signal?.aborted) return record('Пропуск · отменено');
+    if (!cfg.escalation?.enabled) return record('Пропуск · автоматическая эскалация выключена');
+    if (run.config.mode !== 'autonomous') return record('Пропуск · нужен полностью автономный режим проекта');
+    if (!reason) return record('Пропуск · не достигнут порог ' + cfg.escalation.threshold);
     const policy = {...cfg.escalation};
     signal ??= new AbortController().signal;
     const selected = cfg.providers.find(p => p.id === policy.provider);
@@ -48,9 +58,11 @@ function createEscalation({ providers, scopeFor, canShare, toolMode, tools, mode
     const writes = (task?.checkpoint || []).filter(c => c.type === 'write').map(c => [c.path,c.hash]);
     const state = digest([task?.id, run.updates?.length, writes, task?.progressEvidence?.length, issue?.field]);
     const previous = history.filter(e => e.task === task?.id && e.sent);
-    if (previous.some(e => e.state === state || e.failed && e.provider === policy.provider)) return;
+    if (previous.some(e => e.failed && e.provider === policy.provider)) return record('Пропуск · предыдущая консультация не удалась');
+    if (previous.some(e => e.state === state)) return record('Пропуск · состояние не изменилось');
     const event = { task:task?.id, state, reason, provider:policy.provider, model:profile?.model, at:Date.now(), tokens:null };
     const skip = status => {
+      record('Блокировка · ' + status);
       if (!history.some(e => e.task === task?.id && !e.sent && e.status === status)) {
         history.push({...event,status});
         save();
@@ -68,17 +80,25 @@ function createEscalation({ providers, scopeFor, canShare, toolMode, tools, mode
     };
     let scope;
     try {
-      if (!profile || !model.advisor || model.providerReady?.(profile.id) === false) return skip('Профиль или ключ недоступен');
+      if (cfg.role !== 'coordinator') return skip('Нужна роль координатора');
+      if (!cfg.autoDelegate) return skip('Делегирование выключено в настройках моделей');
+      if (!profile) return skip('Профиль не найден');
+      if (!model.advisor) return skip('Сервис консультаций недоступен');
+      if (model.providerReady?.(profile.id) === false) return skip('Провайдер не готов, проверьте ключ');
+      if (!run.workspaceId) return skip('Нет привязки рабочей папки');
+      if (!canShare(run.convId)) return skip('Передача не разрешена для всех использованных папок чата');
       if (!allowed()) return skip('Передача проекта не разрешена');
       scope = scopeFor(run);
-      if (await toolMode('delegate.ask',{scope,unattended:true,autonomousProject:true}) !== 'allow') return skip('Нужно разрешение delegate.ask');
+      const mode = await toolMode('delegate.ask',{scope,unattended:true,autonomousProject:true});
+      if (mode !== 'allow') return skip('Нужно разрешение delegate.ask · ' + mode);
       if (policy.data === 'snippets' && await toolMode('fs.read',{scope,unattended:true,autonomousProject:true}) !== 'allow') {
         return skip('Нужно разрешение fs.read для фрагментов');
       }
       if (!allowed()) return skip('Разрешение отозвано');
     } catch { return skip('Проверьте привязку и разрешения проекта'); }
     signal?.throwIfAborted();
-    if (history.filter(e => e.sent).length >= policy.budget || run.providerRequests >= cfg.maxProviderRequests) return skip('Бюджет консультаций исчерпан');
+    if (history.filter(e => e.sent).length >= policy.budget) return skip('Бюджет консультаций исчерпан');
+    if (run.providerRequests >= cfg.maxProviderRequests) return skip('Общий лимит внешних запросов исчерпан');
 
     const safe = (value, limit) => {
       if (typeof value !== 'string') return undefined;
@@ -92,6 +112,7 @@ function createEscalation({ providers, scopeFor, canShare, toolMode, tools, mode
     const toolName = name => known.has(name) ? label(name) : undefined;
     const data = {
       reason, completed:run.tasks.filter(t=>t.status==='done').length,
+      missingStages:issue?.stopReason === 'missing-stage-coverage' ? issue.value.missingStages : undefined,
       argumentShape, verification:task?.verifiedChecks?.length, validation:label(issue?.kind),
       checks:task?.criteria.map(c=>c.type), field:issue?.field?.match(/^(?:JSON|tasks|decisions)[a-zA-Z0-9.\[\]]*$/)?.[0],
       errors:recent.map(r=>[label(r.cause),...r.tools.slice(-3).map(t=>[toolName(t.name),label(t.code),label(t.outcome)])]),
@@ -99,6 +120,7 @@ function createEscalation({ providers, scopeFor, canShare, toolMode, tools, mode
       actions:(task || run).actions?.slice(-6).map(e=>[toolName(e.name),label(e.state),label(e.code)]),
       tools:schemas.filter(s=>names.has(s.function.name)).slice(0,3).map(({function:f})=>({
         name:label(f.name), required:f.parameters.required?.map(label),
+        oneOf:f.parameters.oneOf?.slice(0,5).map(b=>b.required?.map(label)),
         fields:Object.entries(f.parameters.properties || {}).slice(0,15).map(([k,v])=>[label(k),label(v.type)]) })),
       prior:previous.slice(-2).map(e=>[e.reason,e.status,
         policy.data === 'snippets' && e.provider === profile.id ? safe(e.recommendation,250) : undefined]),
@@ -127,6 +149,7 @@ function createEscalation({ providers, scopeFor, canShare, toolMode, tools, mode
     run.providerRequests = used + 1;
     event.status = 'Запрос отправляется';
     event.sent = true;
+    record('Запуск · условия и разрешения проверены');
     history.push(event);
     save();
     let consumed = false;
@@ -173,8 +196,8 @@ function createEscalation({ providers, scopeFor, canShare, toolMode, tools, mode
       event.status = signal?.aborted ? 'Отменено' : 'Консультация недоступна · ' +
         (/HTTP \d{3}/.exec(error.message)?.[0] || (/время ожидания/i.test(error.message) ? 'тайм-аут' : 'проверьте доступ и соединение'));
       signal?.throwIfAborted();
-    } finally { save(); }
+    } finally { if (event.failed) record(event.status); save(); }
   };
 }
 
-module.exports = { createEscalation, difficulty, guidance, settle };
+module.exports = { decision, createEscalation, difficulty, guidance, settle };
