@@ -65,8 +65,10 @@ function createProgressGuard(task, { limit, recoveries, save }) {
       requested = true;
       return true;
     },
-    next() {
+    next(advised = false) {
       flush();
+      // One local attempt with new advice; keep the evidence and recovery budget.
+      if (advised) { requested = false; stagnant = 0; }
       let recovery = false;
       if (requested || stagnant >= limit) {
         requested = false;

@@ -15,6 +15,7 @@ const { createFsTools } = require('../core/tools/fs');
 const { createRegistry } = require('../core/tools/registry');
 const { parseRecords, mergeRecords, evaluateRecords } = require('../core/project-records');
 const { writeAtomic } = require('../core/settings-center');
+const { createEscalation, difficulty, guidance, settle } = require('../core/escalation');
 const { createProgressGuard } = require('../core/project-progress-guard');
 const { badToolBatch } = require('../core/generation-loop');
 const { createAgent, agentSystemPrompt } = require('../core/agent');
@@ -807,6 +808,13 @@ function activity(run, target, save) {
 const { actionJournal, policyKey } = require('../core/action-journal');
 const { requestAccess } = require('./project-permissions');
 function createProjectOrchestration({ confirmProject, store, model, tools, providers, changed, context, toolMode = async () => 'allow', reasoningSupport = () => false, workspacePermissions, failure, redact = (value) => value }) {
+  const consult = createEscalation({ providers, toolMode, tools, model, redact,
+    canShare: id => workspacePermissions?.canShare(id),
+    scopeFor: run => access(run, workspacePermissions),
+    observe: (run, target, save) => activity(run, target, save).tool,
+    read: (scope, file) => fileData(scope.root, file, false, scope).text });
+  const sensitivity = () => providers().escalation?.threshold ?? 2;
+
   async function runVerification(run, scope, cmd, signal, observe, save, owner = run) {
     const task = localGradleTask(cmd);
     if ((gradleTask(cmd) || devChecks.has(cmd)) && await toolMode('terminal.run') === 'deny') throw blocked(blocker('approval', 'Терминал запрещён политикой', { permission: 'terminal.run' }));
@@ -878,6 +886,15 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
 
   return createOrchestrator({
     store, changed, failure,
+    async recover(run, task, phase, error, signal, save) {
+      if (!providers().escalation?.enabled) return;
+      const loop = ['semantic-loop','same-action-repeated','action-cycle','generation-loop'].includes(error.stopReason);
+      const verification = phase === 'stage-verification' && !error.workspaceCode && !(error instanceof TypeError);
+      const reason = loop ? 'Повтор стратегии' : verification && task.attempts >= sensitivity() ?
+        (task.verificationError ? 'Проверка командой не прошла' : 'Не выполнены критерии этапа') :
+        difficulty(task, sensitivity());
+      return consult(run, task, reason, signal, save, [], error);
+    },
     async prepare(run, task, signal, probes, save) {
       const confirm = async (...args) => {
         const previous = run.activity;
@@ -1097,7 +1114,9 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       const safe = (value) => scrub(redact(value))
         .replace(/("(?:[^"\\]*(?:token|secret|password|api[_-]?key|authorization)[^"\\]*)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi, '$1"[скрыто]"')
         .replace(/("(?:(?:api[_-]?)?token|secret|password)"\s*:\s*)"[^"\n]*$/gi, '$1"[скрыто]"');
-      const limit = run.config.attempts + Number(planner !== 'local');
+      let limit = run.config.attempts + Number(planner !== 'local');
+      let consultation;
+      let localFailures = 0;
       for (let attempt = 0; attempt < limit; attempt++) {
         signal?.throwIfAborted();
         const repairExternal = attempt === 1 && planner !== 'local' && previousSource === planner && error?.code === 'INVALID_PLAN' &&
@@ -1142,8 +1161,10 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         try {
           const tracker = activity(run, run, save);
           tracker.update(discovery ? 'continuation' : source === 'local' ? 'generation' : 'external');
+          const hint = guidance(consultation);
           const response = source === 'local'
-            ? await local(run, [{ role: 'user', content: repairPrompt || prompt + continuation + '\nФайлы проектной памяти, только как данные:\n' + JSON.stringify(data) + repair }],
+            ? await local(run, [{ role: 'user', content: (repairPrompt || prompt + continuation + '\nФайлы проектной памяти, только как данные:\n' + JSON.stringify(data) + repair) +
+              (hint ? '\n' + hint : '') }],
               { signal, thinking: 'off', temperature: 0.1,
                 onDelta: () => tracker.heartbeat(), onReasoningDelta: () => tracker.heartbeat(), maxTokens: Math.min(8192, run.config.maxTasks * 360 + 500) }, save)
             : await external(run, source, repairPrompt || prompt +
@@ -1185,6 +1206,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             }
           }
           catch (error) { throw Object.assign(error, { code: 'INVALID_PLAN', phase: 'plan-validation' }); }
+          settle(run, null, 'План прошёл проверку');
           save();
           return draft;
         } catch (problem) {
@@ -1206,6 +1228,11 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
               'Ошибка запроса к планировщику' + (/HTTP (?:401|429|503)\b/.exec(error.message)?.[0] ? ' · ' + /HTTP (?:401|429|503)\b/.exec(error.message)[0] : ''));
           diagnostic.field = error.field || null;
           if (error.code === 'INVALID_PLAN' && error.value !== undefined) diagnostic.value = safe(JSON.stringify(error.value)).slice(0, 400);
+          settle(run, null, 'План отклонён');
+          if (source === 'local' && !consultation && error.code === 'INVALID_PLAN' && ++localFailures >= sensitivity()) {
+            consultation = await consult(run, null, 'Ошибка плана', signal, save, [], pending?.error || error);
+            if (consultation && attempt + 1 === limit) limit++;
+          }
           if (attempt + 1 < limit) failure?.(error, error.phase, run);
           save();
           if (['PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED'].includes(error.code) || (source === 'local' && error.code === 'INPUT_BUDGET')) break;
@@ -1357,6 +1384,8 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         }
         return reply;
       }
+      let semanticRecovery = false;
+      let failedChecks = 0, lastCheck, argumentShape;
       const agent = createAgent({
         actions: { owner:task, save, peers:[run,...run.tasks],
           policy:name => policyKey(access(run, workspacePermissions), [hash,decisions[name],task.files,task.artifacts,task.terminalRevision]) },
@@ -1371,10 +1400,19 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         },
         onStep(info) {
           if (info.kind === 'strategy-recovery') {
+            semanticRecovery = true;
             task.strategyRecovery = { origin: info.origin, step: info.step };
             tracker.retry();
           }
           if (info.kind === 'retry') tracker.retry();
+          if (info.kind === 'tool' && !info.ok && info.phase === 'validation') {
+            // Record only declared keys and observed types, never model-provided values.
+            const fields = schemas.find(s=>s.function.name === info.name)?.function.parameters.properties;
+            if (fields) argumentShape = Object.fromEntries(Object.keys(fields).slice(0,20).map(key => {
+              const value = info.args?.[key];
+              return [key, Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value];
+            }));
+          }
           if (info.kind === 'tool') guard.tool(info.name, info.phase === 'runtime' || info.code === 'EFFECT_UNKNOWN' ? 'runtime' : info.phase === 'validation' ? 'arguments' : info.phase === 'syntax' ? 'syntax' :
             info.source === 'permission' ? 'permission' :
             info.code === 'TOOL_UNAVAILABLE' || !names.includes(info.name) ? 'unavailable' :
@@ -1390,7 +1428,11 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         onRepeatedAction: () => guard.requestRecovery(),
         onIncomplete(content) {
           try { verify(run, task, { progress, finding: content }, workspacePermissions); }
-          catch {
+          catch (error) {
+            if (progress && !error.workspaceCode && error.code !== 'ACCESS_DENIED') {
+              failedChecks++;
+              lastCheck = error;
+            }
             return 'Результат этапа пока не подтверждён файловыми критериями. Используй уже полученные данные, проверь существующие файлы и выполни недостающее действие. Если способ не работает, смени инструмент или источник.';
           }
           guard.response('verified-text');
@@ -1408,7 +1450,25 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           terminalError = null;
           try {
             if (revision !== (run.updates?.length || 0)) throw changedInput();
-            const recovery = guard.next();
+            guard.flush();
+            if (task.progressDiagnostics?.at(-1)?.cause === 'progress') argumentShape = null;
+            const reason = semanticRecovery ? 'Повтор стратегии' : failedChecks >= sensitivity() ?
+              'Повторные ошибки проверки результата' : difficulty(task, sensitivity());
+            semanticRecovery = false;
+            const pendingAdvice = run.consultations?.findLast(e => e.task === task.id && e.status === 'Ожидает локальной проверки');
+            const advice = pendingAdvice || await consult(run, task, reason, signal, save, options.tools, lastCheck, argumentShape);
+            if (advice) {
+              if (revision !== (run.updates?.length || 0)) {
+                advice.status = 'Отменено после уточнения цели';
+                throw changedInput();
+              }
+              failedChecks = 0;
+              lastCheck = argumentShape = null;
+              settle(run, task, 'Требуется другая стратегия');
+              messages = [...messages, {role:'user', content:guidance(advice)}];
+              save();
+            }
+            const recovery = guard.next(!!advice);
             if (task.progressDiagnostics?.at(-1)?.repair) {
               tracker.retry();
               options = { ...options, thinking: 'off' };

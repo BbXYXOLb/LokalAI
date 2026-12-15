@@ -84,6 +84,7 @@ function list(value, limit, check, label) {
   return [...new Set(value)];
 }
 
+const { settle } = require('./escalation');
 const { parseModelJson, planObject } = require('./plan-response');
 const maxCriteria = 12;
 const artifactChecks = ['changed', 'contains', 'json', 'javascript', 'records', 'workbook'];
@@ -408,7 +409,7 @@ function taskInput(run, task) {
   };
 }
 
-function createOrchestrator({ store, plan, execute, verify, baseline, revalidate, integrate, prepare, failure = (error) => ({ message: String(error.message), code: error.code }), changed = () => {} }) {
+function createOrchestrator({ store, plan, execute, recover, verify, baseline, revalidate, integrate, prepare, failure = (error) => ({ message: String(error.message), code: error.code }), changed = () => {} }) {
   const active = new Map();
   const settled = task => task.status === 'done' || task.status === 'skipped';
   const deadlines = new WeakMap();
@@ -483,6 +484,14 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       pause(task, true);
     }
     if (interrupted) {
+      for (const event of run.consultations || []) {
+        if (event.status === 'Запрос отправляется') {
+          event.status = 'Ответ неизвестен после прерывания';
+          event.failed = true;
+        } else if (event.status === 'Передано исполнителю') {
+          event.status = 'Проверка прервана';
+        }
+      }
       stopClock(run, run.lastActivityAt || run.activeSince);
       if (run.integration?.status === 'verifying') delete run.integration;
       delete run.activity;
@@ -528,6 +537,8 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       thinking: ['on', 'off'].includes(thinking) ? thinking : 'auto',
       config, providers, plannerRequested: plannerRequested || config.planner, ...(plannerUnavailable ? { plannerUnavailable } : {}), startedAt: Date.now(), activeSince: Date.now(), status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
       localTokens: submissionId && previous?.submissionId === submissionId ? previous.localTokens || 0 : 0,
+      ...(submissionId && previous?.submissionId === submissionId && previous.consultations ?
+        { consultations:previous.consultations, actions:previous.actions } : {}),
       providerRequests: submissionId && previous?.submissionId === submissionId ? previous.providerRequests || 0 : 0,
       providerTokens: submissionId && previous?.submissionId === submissionId ? previous.providerTokens || 0 : 0,
       providerTokenReports: submissionId && previous?.submissionId === submissionId ? previous.providerTokenReports || 0 : 0 };
@@ -664,6 +675,7 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
       task.status = 'done';
       delete task.verificationPending;
       task.completedAt = Date.now();
+      settle(run, task, 'Этап проверен');
     } catch (error) {
       const detail = error?.checkpoint;
       if (detail) {
@@ -675,6 +687,17 @@ function createOrchestrator({ store, plan, execute, verify, baseline, revalidate
           task.status = 'pending';
           task.retryFrom = task.attempts;
           return;
+        }
+        settle(run, task, 'Этап не прошёл проверку');
+        if (recover && task.model === 'local' && !error.blocker && !awaitingApproval(error.code) &&
+            run.config.mode === 'autonomous' && !['ACCESS_DENIED','PROJECT_BUDGET','ENGINE_AUTH_REQUIRED','EFFECT_UNKNOWN'].includes(error.code)) {
+          const advice = await tracked(run, persist => recover(run, task, phase, error, signal, persist));
+          if (cancelled()) return;
+          if (advice) {
+            task.error = failure(error, phase, run).message;
+            task.status = 'pending';
+            return;
+          }
         }
         if (error.blocker) task.blocker = error.blocker;
         task.diagnostic = failure(error, phase, run);

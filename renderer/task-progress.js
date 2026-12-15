@@ -97,6 +97,16 @@ window.TaskProgress = (() => {
           stage.title + ' · ' + action(stage.activity)));
       }
     } else if (progress.activity) base.append(node('p', action(progress.activity)));
+    for (const entry of (progress.consultations || []).slice(-5).reverse()) {
+      const item = node('details');
+      item.dataset.stage = 'consult-' + entry.at;
+      item.open = opened.has(item.dataset.stage);
+      item.append(node('summary', 'Консультация · ' + entry.reason + ' · ' + entry.status));
+      item.append(node('p', (entry.task || 'План') + ' · ' + entry.provider + ' · ' + (entry.model || '—') +
+        ' · токенов ' + (entry.tokens ?? 'нет данных')));
+      if (entry.recommendation) item.append(node('p', entry.recommendation));
+      base.append(item);
+    }
     const total = progress.total ?? progress.stages.length;
     if (total) base.append(node('p', 'Завершено ' + progress.completed + ' · Осталось ' + (total - progress.completed)));
     else if (progress.stages.length) base.append(node('p', 'Обследование · основные этапы ещё не определены'));

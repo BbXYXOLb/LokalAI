@@ -906,6 +906,14 @@ function showModelSettings(result) {
   $('#model-settings-json').value = JSON.stringify(result.settings, null, 2);
   $('#model-auto-delegate').checked = result.settings.autoDelegate;
   $('#model-request-limit').value = result.settings.maxProviderRequests;
+  const policy = result.settings.escalation;
+  $('#escalate-enabled').checked = !!policy?.enabled;
+  $('#escalate-provider').replaceChildren(new Option('Выберите сохранённый профиль',''),
+    ...result.settings.providers.map(p => new Option(p.id + ' · ' + p.model, p.id)));
+  $('#escalate-provider').value = policy?.provider || '';
+  $('#escalate-data').value = policy?.data || 'diagnostics';
+  $('#escalate-threshold').value = policy?.threshold || 2;
+  $('#escalate-budget').value = policy?.budget || 2;
   $('#model-concurrency').value = result.settings.maxConcurrentTasks;
   renderProviderState(result);
 }
@@ -1908,6 +1916,16 @@ $('#model-settings').onsubmit = (event) => {
       settings.autoDelegate = $('#model-auto-delegate').checked;
       settings.maxProviderRequests = Number($('#model-request-limit').value);
       settings.maxConcurrentTasks = Number($('#model-concurrency').value);
+      settings.escalation = { enabled:$('#escalate-enabled').checked, provider:$('#escalate-provider').value,
+        data:$('#escalate-data').value, threshold:Number($('#escalate-threshold').value), budget:Number($('#escalate-budget').value) };
+      if (settings.escalation.enabled) {
+        const profile = settings.providers.find(p => p.id === settings.escalation.provider);
+        const selected = $('#escalate-provider').selectedOptions[0];
+        if (!profile || selected.textContent !== profile.id + ' · ' + profile.model) {
+          info.textContent = 'Сначала сохраните профиль с выключенными консультациями, затем выберите консультанта.';
+          return;
+        }
+      }
       const result = await invoke('models:save', settings);
       info.textContent = result.ok ? 'Сохранено. LAN: ' + result.status : result.error || 'Не удалось сохранить';
       if (result.ok) showModelSettings(result);

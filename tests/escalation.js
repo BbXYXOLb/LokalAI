@@ -1,0 +1,165 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { createStore } = require('../core/db');
+const { settings } = require('../core/orchestrator');
+const { createProjectOrchestration } = require('../main/project-orchestration');
+const { createWorkspacePermissions } = require('../core/workspace-permissions');
+const { createDelegation } = require('../core/provider-delegation');
+const { validateSettings } = require('../core/model-network');
+const { progressSnapshot } = require('../core/task-progress');
+const { createWorkspace } = require('../main/workspace');
+
+const task = { id:'one',title:'Материалы',goal:'Обработай данные',model:'local',priority:2,
+  dependencies:[],files:['result.txt','source.txt','private.txt','credentials.txt'],artifacts:['result.txt'],
+  criteria:[{type:'changed',path:'result.txt'},{type:'contains',path:'result.txt',text:'verified'}] };
+const plan = {content:JSON.stringify({tasks:[task]})};
+const write = content=>({toolCalls:[{id:'write',name:'fs.write',arguments:{path:'result.txt',content}}]});
+const granted = {read:true,list:true,create:true,edit:true,share:true};
+const config = {role:'coordinator',autoDelegate:true,maxProviderRequests:3,
+  providers:[{id:'deepseek',model:'advisor',url:'https://example.test/v1',keyEnv:'LOKALAI_TEST_ADVISOR'}],
+  escalation:{enabled:true,provider:'deepseek',threshold:2,budget:2,data:'snippets'}};
+
+function setup(t, respond, options={}) {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),'advice-'));
+  const root = path.join(home,'project');
+  fs.mkdirSync(root);
+  for (const [file,content] of Object.entries({'source.txt':'input = 42','private.txt':'password: HIDDEN','credentials.txt':'HIDDEN'})) {
+    fs.writeFileSync(path.join(root,file),content);
+  }
+  const permissions = createWorkspacePermissions(path.join(home,'policy.json'));
+  const store = createStore(path.join(home,'runs.sqlite'));
+  const convId = store.createConversation();
+  const workspaceId = permissions.add(root);
+  permissions.set(workspaceId,{...granted,share:options.share ?? true});
+  permissions.bind(convId,workspaceId);
+  const cfg = validateSettings({...config,escalation:{...config.escalation,...options.policy}});
+  const requests = [];
+  const local = [];
+  let dialogs = 0;
+  const service = createDelegation({file:path.join(home,'providers.sqlite'),settings:()=>cfg,
+    authorize:()=>{dialogs++;return false;},resolve:()=>({...cfg.providers[0],apiKey:'mock'}),
+    client:{async chatComplete(messages){
+      requests.push(messages.at(-1).content);
+      if (options.offline) throw new Error('HTTP 503 HIDDEN');
+      return {content:'Совет: проверь структуру входа',usage:{total_tokens:57},finishReason:'stop'};
+    }}});
+  t.after(async()=>{assert.equal(dialogs,0);await service.stop();store.close();fs.rmSync(home,{recursive:true,force:true});});
+  const policyPath = path.join(home,'tools.json');
+  fs.writeFileSync(policyPath,JSON.stringify({'fs.read':options.readMode || 'allow','fs.write':'allow','delegate.ask':options.policyMode || 'allow'}));
+  const workspace = createWorkspace({policyPath,emit(){},getWindow:()=>{dialogs++;}});
+  const engine = createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,
+    providers:()=>cfg,toolMode:workspace.mode,
+    tools:(id,tools,signal,scope,unattended,observe)=>workspace.turn(id,observe).tools(tools,signal,scope,true,true,unattended),
+    model:{advisor:(id,signal,count,approval)=>service.turn(String(id),signal,count,approval).tools.find(t=>t.name==='delegate.ask'),
+      local(messages,opts) {
+        const advice = messages.some(m=>m.content?.includes('проверь структуру входа'));
+        local.push({advice,stage:!!opts.tools});
+        return respond({advice,stage:!!opts.tools,n:local.filter(x=>x.stage).length,permissions,workspaceId});
+      }}});
+  return {requests,local,store,convId,root,engine,cfg,async run(){
+    const initial = await engine.start({signal:new AbortController().signal,convId,workspaceId,root,goal:'Подготовь материалы',config:settings({
+      mode:'autonomous',attempts:2,noProgress:3,steps:9,...options.runtime}),providers:[]});
+    return initial.tasks.length ? engine.resume(convId) : initial;
+  }};
+}
+
+test('повторные неверные аргументы → delegate.ask → локальная запись → проверка и журнал SQLite', async t=>{
+  const f = setup(t,({stage,advice,n})=>!stage ? plan : advice ? write('verified') :
+    n<3 ? {toolCalls:[{id:'invalid'+n,name:'fs.write',arguments:{path:'result.txt',unknown:n}}]} : {content:'Готово'});
+  const run = await f.run();
+  assert.equal(f.requests.length,1,JSON.stringify([run.errors,run.consultations,run.tasks[0]?.progressDiagnostics?.map(d=>d.cause)]));
+  assert.equal(run.status,'done',JSON.stringify(run.errors));
+  assert.match(f.requests[0],/fs.write/);
+  assert.match(f.requests[0],/argumentShape/);
+  assert.match(f.requests[0],/input = 42/);
+  assert.doesNotMatch(f.requests[0],/HIDDEN|\.env|password/);
+  assert.equal(run.providerTokens,57);
+  const [event] = progressSnapshot(f.store.getOrchestration(f.convId)).consultations;
+  assert.equal(event.status,'Этап проверен');
+  assert.ok(run.tasks[0].actions.some(a=>a.id===event.actionId && a.name==='delegate.ask'));
+  assert.equal(fs.readFileSync(path.join(f.root,'result.txt'),'utf8'),'verified');
+});
+
+test('нет прогресса — один совет без фиктивного завершения и повторной отправки', async t=>{
+  const f = setup(t,({stage})=>stage ? {content:'Готово'} : plan);
+  const run = await f.run();
+  assert.equal(f.requests.length,1,JSON.stringify(run.consultations));
+  assert.equal(run.status,'blocked');
+  assert.equal(run.consultations[0].status,'Этап не прошёл проверку');
+  assert.ok(f.local.some(m=>m.advice));
+});
+
+test('сломанный план исправляет локальная модель, совет не становится планом', async t=>{
+  const f = setup(t,({stage,advice,n})=>!stage ? advice ? {content:JSON.stringify({field:'tasks[0].criteria',value:task.criteria})} :
+    {content:JSON.stringify({tasks:[{...task,criteria:[]}]})} : n===1 ? write('verified') : {content:'Готово'});
+  const run = await f.run();
+  assert.equal(run.status,'done',JSON.stringify([run.errors,run.consultations]));
+  assert.equal(run.consultations[0].status,'План прошёл проверку');
+  assert.deepEqual(run.planningAttempts.map(a=>a.source),['local','local','local']);
+  assert.equal(run.providerRequests,1);
+});
+
+for (const options of [{offline:true},{readMode:'deny'},{share:false},{policyMode:'deny'},{policyMode:'confirm'},{policy:{enabled:false}},{runtime:{mode:'project'}}]) {
+  test('локальное восстановление при '+JSON.stringify(options),async t=>{
+    const f = setup(t,({stage,n})=>!stage ? plan : n===3 ? write('verified') : {content:'Попробую иначе'},options);
+    const run = await f.run();
+    assert.equal(f.requests.length,options.offline ? 1 : 0);
+    if (options.offline) assert.match(run.consultations[0].status,/503/);
+    assert.equal(run.status,'done',JSON.stringify(run.errors));
+    assert.doesNotMatch(JSON.stringify(run.consultations||[]),/HIDDEN/);
+  });
+}
+
+test('расход консультаций на план и выполнение общий, диагностика без текстов',async t=>{
+  const f = setup(t,({stage,advice})=>stage ? {content:'Готово'} : advice ? plan : {content:'{'},
+    {policy:{budget:1,data:'diagnostics'}});
+  const run = await f.run();
+  assert.equal(f.requests.length,1);
+  assert.doesNotMatch(f.requests[0],/материалы|input =|source.txt|result.txt/);
+  assert.ok(run.consultations.some(e=>/Бюджет/.test(e.status)),JSON.stringify(run.consultations));
+  assert.equal(run.status,'blocked');
+});
+
+test('повторная ошибка синтаксиса кода — локальная правка после совета и реальная проверка vm.Script',async t=>{
+  const file = 'module.js';
+  const build = {content:JSON.stringify({tasks:[{...task,files:[file],artifacts:[file],
+    criteria:[{type:'changed',path:file},{type:'javascript',path:file}]}]})};
+  const f = setup(t,({stage,n,advice})=>{
+    if (!stage) return build;
+    if (advice || n===1 || n===3) return {toolCalls:[{id:'step'+n,name:'fs.write',
+      arguments:{path:file,content:advice ? 'const value = 2;' : 'const value'+n+' = ;'}}]};
+    return {content:'Готово'};
+  });
+  const result = await f.run();
+  assert.equal(result.status,'done',JSON.stringify(result.errors));
+  assert.equal(f.requests.length,1);
+  assert.match(f.requests[0],/javascript/);
+  assert.equal(fs.readFileSync(path.join(f.root,file),'utf8'),'const value = 2;');
+  assert.equal(result.consultations[0].status,'Этап проверен');
+});
+
+test('отзыв share во время выполнения запрещает дальнейшие консультации',async t=>{
+  const f = setup(t,({stage,n,permissions,workspaceId})=>{
+    if (!stage) return plan;
+    if (n===2) permissions.set(workspaceId,{...granted,share:false});
+    return n===3 ? write('verified') : {content:'Попробую иначе'};
+  });
+  const result = await f.run();
+  assert.equal(result.status,'done');
+  assert.equal(f.requests.length,0);
+  assert.match(result.consultations[0].status,/не разрешена/);
+});
+
+test('порог и профиль сохраняются в настройках, некорректное согласие отклоняется',()=>{
+  const parsed = validateSettings(config);
+  assert.deepEqual(validateSettings(JSON.parse(JSON.stringify(parsed))).escalation,config.escalation);
+  assert.equal(validateSettings({}).escalation,undefined);
+  for (const override of [{provider:'unknown'},{threshold:0},{data:'all'},{budget:21}]) {
+    assert.throws(()=>validateSettings({...config,escalation:{...config.escalation,...override}}),/консультаций/);
+  }
+});

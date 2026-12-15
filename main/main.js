@@ -1150,6 +1150,14 @@ function registerIpc() {
     let saved;
     try {
       saved = modelNetwork.validateSettings(input);
+      if (saved.escalation?.enabled) {
+        const chosen = p => p.id === saved.escalation.provider;
+        const prior = modelSettings.providers.find(chosen);
+        const next = saved.providers.find(chosen);
+        if (!prior || prior.url !== next.url || prior.model !== next.model || prior.keyEnv !== next.keyEnv) {
+          throw new Error('Сначала сохраните изменённый профиль без консультаций и заново подтвердите передачу данных.');
+        }
+      }
     } catch (error) {
       return { ok: false, error: error.message };
     }
@@ -2519,9 +2527,18 @@ function initDb() {
       store, confirmProject: workspace.confirm, workspacePermissions: projectPermissions, toolMode: workspace.mode, providers: () => modelSettings, context: () => currentSlotContext, reasoningSupport: () => nativeReasoningBudget,
       changed: (convId) => publish('project:changed', { convId }),
       failure: (error, phase, run) => diagnose(error, phase, { convId: run.convId, taskId: run.id }),
-      redact: (value) => delegation?.redact(value) ?? value,
+      redact(value) {
+        let safe = delegation?.redact(value) ?? value;
+        const cfg = config.getConfig();
+        for (const key of [cfg.engine.apiKey, cfg.engineProfiles?.legacy?.apiKey, engineHttp.current().apiKey]) {
+          if (key) safe = safe.replaceAll(key, '[скрыто]');
+        }
+        return safe;
+      },
       tools: (convId, registry, signal, scope, unattended, observe) => workspace.turn(convId, observe).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects(), true, unattended, scope?.sandbox),
       model: {
+        advisor: (convId, signal, used, approve) => delegation?.turn(String(convId), signal, used, approve)
+          .tools.find(tool => tool.name === 'delegate.ask'),
         providerReady: (id) => delegation?.providers().find((provider) => provider.id === id)?.ready ?? false,
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),
         async external(convId, provider, text, signal, used) {

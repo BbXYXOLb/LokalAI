@@ -129,7 +129,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     }
   }
 
-  async function prepare(id, text, { signal, check, maxLength = maxText, instruction } = {}) {
+  async function prepare(id, text, { signal, check, maxLength = maxText, instruction } = {}, approval = authorize) {
     const target = resolve(settings(), id);
     if (!target) throw new Error('Выберите внешнего провайдера');
     const input = textOnly(text, maxLength);
@@ -138,7 +138,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     const limit = providerContext(target) - maxTokens;
     const tokens = estimateTokens([{ content: input }, { content: instruction || 'Ответь на запрос пользователя текстом.' }]);
     if (tokens > limit) throw budgetError(tokens, Math.max(0, limit));
-    if (!check && !await authorize({ provider: id, model: target.model, text: input, signal })) throw new Error('Отправка отклонена');
+    if (!check && !await approval({ provider: id, model: target.model, text: input, signal })) throw new Error('Отправка отклонена');
     signal?.throwIfAborted();
     return { target, input };
   }
@@ -192,12 +192,12 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     return true;
   }
 
-  function turn(scope, signal, priorCount = 0) {
+  function turn(scope, signal, priorCount = 0, approveAsk = authorize) {
     let count = priorCount;
-    async function claim(provider, text, maxLength) {
+    async function claim(provider, text, maxLength, approval) {
       if (closed || !settings().autoDelegate) throw new Error('Делегирование отключено');
       if (count >= settings().maxProviderRequests) throw new Error('Достигнут лимит внешних запросов на задачу');
-      const prepared = await prepare(provider, text, { signal, maxLength });
+      const prepared = await prepare(provider, text, { signal, maxLength }, approval);
       if (closed || !settings().autoDelegate) throw new Error('Делегирование отключено');
       if (count >= settings().maxProviderRequests) throw new Error('Достигнут лимит внешних запросов на задачу');
       count++;
@@ -227,7 +227,8 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
       }, required: ['provider', 'text'] },
       async run({ provider, text }) {
         if (name === 'submit' && jobs.size >= 100) throw new Error('Очередь фоновых задач заполнена');
-        return run(await claim(provider, text));
+        // A host-supplied, one-use approval is confined to this turn's ask tool.
+        return run(await claim(provider, text, maxText, name === 'ask' ? approveAsk : authorize));
       },
     });
     const tools = [

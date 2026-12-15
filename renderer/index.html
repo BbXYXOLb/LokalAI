@@ -227,6 +227,21 @@
             <label><input type="checkbox" id="model-auto-delegate"> Разрешить агенту предлагать делегирование</label>
             <label for="model-request-limit">Внешних запросов на задачу</label>
             <input type="number" id="model-request-limit" min="1" max="20" required>
+            <fieldset>
+              <legend>Помощь внешней модели в автономном проекте</legend>
+              <label><input id="escalate-enabled" type="checkbox"> Разрешаю автоматические консультации без отдельных подтверждений</label>
+              <p class="muted">Только для привязанных папок с правом передачи данных и разрешённым delegate.ask. Каждая консультация входит в общий лимит внешних запросов. Совет проверяет локальный исполнитель.</p>
+              <label for="escalate-provider">Профиль консультанта</label><select id="escalate-provider"></select>
+              <label for="escalate-budget">Консультаций на проект</label><input id="escalate-budget" type="number" min="1" max="20" required>
+              <label for="escalate-threshold">Чувствительность</label><select id="escalate-threshold">
+                <option value="1">Высокая · после первой ошибки</option><option value="2">Обычная · после двух</option><option value="3">Низкая · после трёх</option>
+              </select>
+              <label for="escalate-data">Разрешённые данные</label><select id="escalate-data">
+                <option value="diagnostics">Только коды, типы проверок и схемы инструментов</option>
+                <option value="goal">Также цель и относительные имена файлов</option>
+                <option value="snippets">Также фрагменты файлов этапа и ошибок проверки</option>
+              </select>
+            </fieldset>
             <label for="model-concurrency">Одновременных фоновых запросов</label>
             <input type="number" id="model-concurrency" min="1" max="8" required>
             <label for="model-settings-json">Настройки моделей (JSON)</label>
