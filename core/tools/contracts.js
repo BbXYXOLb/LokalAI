@@ -13,29 +13,36 @@ function validateArgs(schema, args) {
   try {
     let check = validators.get(schema);
     if (!check) {
-      ajv ??= new (require('ajv'))({ ownProperties: true, strict: false, addUsedSchema: false });
+      ajv ??= new (require('ajv'))({ allErrors:true, ownProperties: true, strict: false, addUsedSchema: false });
       check = ajv.compile(schema);
       if (check.$async) return schemaError;
       validators.set(schema, check);
     }
     if (check(args)) return null;
+    const reasons = [];
+    let choice = false;
     if (check.errors.some(e => e.keyword === 'oneOf' && !e.instancePath)) {
       const alternatives = schema.oneOf?.map(branch => branch.required?.length === 1 && branch.required[0]);
-      if (alternatives?.every(Boolean) && alternatives.filter(key => Object.hasOwn(args,key)).length !== 1) {
-        return '/ — укажи ровно одно поле из вариантов ' + alternatives.join(', ');
+      if (alternatives?.every(Boolean)) {
+        choice = true;
+        reasons.push('/ — укажи ровно одно поле из вариантов ' + alternatives.join(', '));
       }
     }
-    const { keyword, instancePath, params, message } = check.errors[0];
-    const reason = {
-      required: 'нет обязательного аргумента ' + params.missingProperty,
-      additionalProperties: 'неизвестное поле ' + params.additionalProperty,
-      type: 'ожидается ' + params.type,
-      enum: 'допустимые значения ' + JSON.stringify(params.allowedValues),
-      oneOf: 'нужен ровно один из вариантов схемы',
-      minimum: 'минимум ' + params.limit,
-      maximum: 'максимум ' + params.limit,
-    }[keyword] || message;
-    return (instancePath || '/') + ' — ' + reason;
+    for (const {keyword,instancePath,params,message,schemaPath} of check.errors) {
+      if (choice && schemaPath.startsWith('#/oneOf')) continue;
+      const reason = {
+        required: 'нет обязательного аргумента ' + params.missingProperty,
+        additionalProperties: 'неизвестное поле ' + params.additionalProperty,
+        type: 'ожидается ' + params.type,
+        enum: 'допустимые значения ' + JSON.stringify(params.allowedValues),
+        oneOf: 'нужен ровно один из вариантов схемы',
+        not: 'запрещённое сочетание полей',
+        minimum: 'минимум ' + params.limit,
+        maximum: 'максимум ' + params.limit,
+      }[keyword] || message;
+      reasons.push((instancePath || '/') + ' — ' + reason);
+    }
+    return [...new Set(reasons)].join(' · ');
   } catch {
     return schemaError;
   }

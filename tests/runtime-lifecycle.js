@@ -521,3 +521,80 @@ test('недостающие проверки дополняются без уд
   assert.deepEqual(run.tasks[0].criteria,[...task.criteria,check]);
   assert.deepEqual(run.tasks[0].artifacts,task.artifacts);
 });
+
+test('SSE — чередование вызовов по id, полные и обрезанные аргументы', async t=>{
+  const frames=[
+    [['alpha','fs.read','{"pa'],['beta','fs.list','{"path":'],['alpha',undefined,'th":"имя"}'],['beta',undefined,'"."}']],
+    [['c','terminal.run',JSON.stringify('{"cmd":"pwd"}')]],
+    [['d','terminal.run','{"cmd":"pwd"}']],
+    [['e','fs.write','{"path":"file"}'],['f','fs.read','{"path":']],
+  ];
+  const server=createServer((req,res)=>{
+    req.resume();
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    const frame=choice=>res.write('data: '+JSON.stringify({choices:[choice]})+'\n\n');
+    for (const [id,name,args] of frames.shift()) frame({delta:{tool_calls:[{id,function:{name,arguments:args}}]}});
+    frame({delta:{},finish_reason:frames.length===1?'length':'tool_calls'});
+    res.end('data: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const cfg=require('../core/config').getConfig().engine, before={...cfg};
+  t.after(()=>{server.close();Object.assign(cfg,before);});
+  Object.assign(cfg,{host:'127.0.0.1',port:server.address().port,backend:'llama'});
+  const request=()=>llm.chatStream([{role:'user',content:'Проверка'}]);
+  assert.deepEqual((await request()).toolCalls,[
+    {id:'alpha',name:'fs.read',arguments:{path:'имя'}},{id:'beta',name:'fs.list',arguments:{path:'.'}}]);
+  assert.deepEqual((await request()).toolCalls[0].arguments,{cmd:'pwd'});
+  for(let i=0;i<2;i++) {
+    const result=await request();
+    assert.equal(result.toolCalls,null);
+    assert.equal(result.finishReason,'incomplete-tool-call');
+  }
+});
+
+test('планировщик исправляет несколько этапов за одну правку, выполняет проверяемую работу',async t=>{
+  const {store,convId,workspaceId,root,permissions}=setup(t);
+  const a={id:'a',goal:'Запиши текст',priority:0,title:'Ввод',model:'local',dependencies:[],
+    files:['data.txt'],artifacts:['data.txt'],criteria:[{type:'changed',path:'data.txt'}]};
+  const b={...a,id:'b',priority:2,files:['result.txt'],artifacts:['../result.txt'],dependencies:['a'],
+    criteria:[{type:'changed',path:'result.txt'}]};
+  let calls=0;
+  const engine=createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,
+    providers:()=>({}),tools:(_,registry)=>registry,model:{local(messages,options){
+      if (!options.tools) {
+        if (++calls===1) return {content:fenced({tasks:[a,b]})};
+        assert.match(messages[0].content,/patches/);
+        return {content:fenced({patches:[{field:'tasks[0].priority',value:1},{field:'tasks[1].artifacts[0]',value:'result.txt'}]})};
+      }
+      const {task}=JSON.parse(messages.find(m=>m.role==='user').content);
+      return messages.some(m=>m.role==='tool') ? {content:'Готово'} :
+        {toolCalls:[{id:task.id,name:'fs.write',arguments:{path:task.artifacts[0],content:'verified'}}]};
+    }}});
+  const run=await engine.start({convId,workspaceId,root,goal:'Подготовь материалы',config:settings(),providers:[]});
+  assert.equal(run.tasks.length,2,JSON.stringify(run.errors));
+  assert.equal(run.planningAttempts[0].issues.length,2);
+  assert.equal(calls,2);
+  assert.equal((await engine.resume(convId)).status,'done');
+  assert.equal(fs.readFileSync(path.join(root,'result.txt'),'utf8'),'verified');
+});
+
+test('после открытия SQLite тот же запрос продолжает адресную правку и валидирует область заново',async t=>{
+  const {store,reopen,convId,workspaceId,root,permissions}=setup(t);
+  const input={convId,workspaceId,root,goal:'Подготовь материалы',config:settings({attempts:1}),providers:[],submissionId:'resume-one'};
+  const task={id:'a',goal:'Собрать отчёт',priority:2,title:'Отчёт',model:'local',dependencies:[],
+    files:['data.txt'],artifacts:['../data.txt'],criteria:[{type:'changed',path:'data.txt'}]};
+  const engine=(store,local)=>createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,
+    providers:()=>({}),model:{local}});
+  const first=await engine(store,()=>({content:fenced({tasks:[task]})})).start(input);
+  assert.equal(first.status,'error');
+  assert.equal(first.repairDraft.plan.tasks[0].goal,task.goal);
+  const fix = value=>engine(reopen(),messages=>{
+    assert.match(messages[0].content,/Исправь только поле tasks\[0\]\.artifacts\[0\]/);
+    return {content:JSON.stringify({field:'tasks[0].artifacts[0]',value})};
+  }).start(input);
+  assert.equal((await fix('../still-outside')).status,'error');
+  const corrected=await fix('data.txt');
+  assert.equal(corrected.tasks[0].goal,task.goal);
+  assert.equal(corrected.repairDraft,undefined);
+});

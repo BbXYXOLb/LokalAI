@@ -8,7 +8,7 @@ const options = {
   timeout: { type: 'integer', minimum: 1, maximum: 3600000, description: 'Тайм-аут запуска в миллисекундах' },
 };
 const args = { type: 'array', items: { type: 'string' }, maxItems: 128, description: 'Отдельные аргументы без кавычек shell' };
-const executable = { type: 'string', description: 'Имя программы без аргументов' };
+const executable = { type: 'string', pattern:'^\\S+$', description: 'Имя программы без аргументов' };
 const examples = {
   'terminal.run': { executable: 'node', args: ['--version'], cwd: '.', timeout: 30000 },
   'terminal.build': { executable: 'npm', args: ['run', 'build'], timeout: 300000 },
@@ -18,7 +18,7 @@ const examples = {
 const schema = (properties, required) => ({ type: 'object', additionalProperties: false, properties: { ...properties, ...options }, required });
 const schemas = {
   'terminal.run': { ...schema({ executable, args, cmd: { type: 'string', description: 'Вместо executable и args, для цепочек && и |' } }, []),
-    oneOf: [{ required: ['executable'] }, { required: ['cmd'] }] },
+    oneOf: [{ required: ['executable'] }, { required: ['cmd'] }], not:{required:['cmd','args']} },
   'terminal.build': schema({ executable, args }, ['executable']),
   'terminal.script': schema({ path: { type: 'string' }, args }, ['path']),
   'terminal.http': schema({ url: { type: 'string' } }, ['url']),

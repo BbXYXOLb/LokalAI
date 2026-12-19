@@ -131,10 +131,10 @@ function createTerminalTools(opts = {}) {
     docker ? dockerTool('terminal.run') : {
       name: 'terminal.run',
       commandError: args => inspectDev(args, 'terminal.run'),
-      description: 'Выполнить одну команду в shell (cmd на Windows, bash в Linux-WSL). Команда одноразовая, не интерактивная. cwd по умолчанию — песочница.',
+      description: 'Хост. Единственная строка cmd и необязательный cwd относительно рабочей папки. Применяется политика команд проекта. Без интерактивного ввода.',
       example: { cmd: 'node --version', cwd: '.' },
       inputSchema: {
-        type: 'object',
+        type: 'object', additionalProperties:false,
         properties: {
           cmd: { type: 'string', description: 'Команда' },
           cwd: { type: 'string', description: 'Каталог выполнения (по умолчанию песочница)' },

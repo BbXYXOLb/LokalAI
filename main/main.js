@@ -503,7 +503,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         return { ok: false, code, error };
       } },
       onCatalog: wire => activity.event('catalog-wire', wire),
-      system: agentMod.agentSystemPrompt({ names: view.names, isolated: !!scope?.devImage?.() }) +
+      system: agentMod.agentSystemPrompt({ names: view.names, isolated: !!view.schemas.find(s=>s.function.name==='terminal.run')?.function.parameters.properties?.executable }) +
         (scope ? '\nРабочая директория: ' + JSON.stringify(scope.root) +
         '\nРазрешения проекта: ' + (scope.permissions?.().join(', ') || 'локальные файловые инструменты с подтверждением записи') +
         '. Используй относительные пути. При отказе выбери разрешённую альтернативу или сообщи о блокировке.' : ''),
@@ -921,7 +921,7 @@ function registerIpc() {
     const cfg = config.getConfig();
     const mode = cfg.intent?.projects?.[workspaceId] || cfg.intent?.mode || 'direct';
     const saved = store.getIntent(convId);
-    if (input.action === 'restore') return { ok: true, mode, draft: saved?.workspaceId === workspaceId ? saved : null };
+    if (input.action === 'restore') return { ok: true, mode, draft: saved?.spec && saved.workspaceId === workspaceId ? saved : null };
     if (input.action === 'readiness' && saved?.workspaceId === workspaceId && saved?.spec) {
       if (currentAbort || runningProject) return { ok: false, error: 'Дождитесь окончания активной задачи' };
       // Older drafts could be blocked by Android heuristics before a plan existed.
@@ -930,14 +930,19 @@ function registerIpc() {
       store.saveIntent(convId, saved);
       return { ok: true, mode, draft: saved };
     }
-    if (input.action === 'clear') { store.clearIntent(convId); return { ok: true, mode }; }
+    if (input.action === 'clear') {
+      if (saved?.spec && saved.workspaceId===workspaceId && saved.recovery?.id && saved.recovery.id===input.submit) {
+        store.saveIntent(convId,{workspaceId,submitted:true,recovery:saved.recovery});
+      } else store.clearIntent(convId);
+      return {ok:true,mode};
+    }
     if (mode === 'direct') return { ok: true, mode };
     if (currentAbort || runningProject || engineSwitching || ollamaUpdating) return { ok: false, error: 'Дождитесь окончания активной задачи' };
     const command = input.command;
     const invalid = textError(command) || ipcError(input);
     if (invalid) return { ok: false, error: invalid };
 
-    const previous = saved?.workspaceId === workspaceId && input.action === 'reply' ? saved : null;
+    const previous = saved?.spec && saved.workspaceId === workspaceId && input.action === 'reply' ? saved : null;
     const run = projectOrchestration?.get(convId);
     // A reply belongs to the existing draft even when it looks like a command.
     if (projectIntent(run, command) || (!previous && !['project','clarify'].includes(requestRoute(command)))) {
@@ -949,7 +954,7 @@ function registerIpc() {
     const project = workspaceId ? projectPermissions.get(workspaceId) : null;
     const controller = new AbortController();
     currentAbort = controller;
-    let phase = 'context', result;
+    let phase = 'context';
     try {
       const provider = projectPermissions.canShare(convId) ? primaryProvider(false) : null;
       const supportsTools = provider || (!cfg.engine.localGguf && (!ollama.enabled(cfg.engine) ||
@@ -974,32 +979,26 @@ function registerIpc() {
           error: run.errors?.at(-1)?.error },
       };
       phase = 'transport';
-      result = await telegramGate.gate(() => llm.chatStream(intent.prompt(original, context, answers, mode), {
-        signal: controller.signal, provider: null, contextBudget: generation.resolve(cfg, input.profile, currentSlotContext).budget, maxTokens: 1800, thinking: 'off', temperature: 0.15, timeoutMs: 90000,
-      }), { signal: controller.signal });
+      const {spec,recovery} = await projectOrchestration.compileIntent({convId,workspaceId,policy,original,answers,context,mode,previous,
+        signal:controller.signal,generate:messages=>telegramGate.gate(()=>llm.chatStream(messages,{
+          signal:controller.signal,provider:null,contextBudget:generation.resolve(cfg,input.profile,currentSlotContext).budget,
+          maxTokens:1800,thinking:'off',temperature:0.15,timeoutMs:90000,
+        }),{signal:controller.signal})});
       controller.signal.throwIfAborted();
-      phase = 'generation';
-      if (['length','repetition','reasoning-limit','incomplete-tool-call','content_filter','tool_calls'].includes(result.finishReason)) {
-        throw new Error('Ответ интерпретатора прерван (' + result.finishReason + ')');
-      }
-      phase = 'spec';
-      const spec = intent.readSpec(result.content, original, context);
-      if (spec.question && answers.some(({ question }) => question.toLocaleLowerCase('ru').trim() === spec.question.toLocaleLowerCase('ru').trim())) {
-        throw Object.assign(new Error('Вопрос уже был задан'), { field:'question', kind:'schema' });
-      }
-      const draft = { workspaceId, answers, spec, blocker: null, catalogHash: view?.hash };
+      const draft = { workspaceId, answers, spec, blocker:null, catalogHash:view?.hash, recovery };
       phase = 'storage';
       store.saveIntent(convId, draft);
       return { ok: true, mode, draft };
     } catch (error) {
       if (controller.signal.aborted) return { ok:false, error:'Интерпретация отменена' };
-      const failure = intent.failure(phase, error, result,
+      const failure = intent.failure(error.phase === 'spec' || error.phase === 'generation' ? error.phase : phase, error, error.result,
         [cfg.engine.apiKey, cfg.engineProfiles?.legacy?.apiKey, engineHttp.current().apiKey],
         value => delegation?.redact(value) ?? value);
       if ([engineHttp.code, 'INPUT_BUDGET'].includes(error.code)) {
         failure.code = error.code;
         failure.message = diagnosticReport(error, phase).message;
       }
+      if (error.escalation) failure.message += ' · Эскалация · ' + error.escalation;
       const diagnostic = diagnose(error, phase, { convId, level:'WARN', failure });
       return { ok:false, code:diagnostic.code, error:diagnostic.message, diagnostic };
     } finally { if (currentAbort === controller) currentAbort = null; }

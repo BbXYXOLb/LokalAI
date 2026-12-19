@@ -1,6 +1,7 @@
 'use strict';
 
 const { validateArgs } = require('./tools/registry');
+const { objectResponse } = require('./structured-response');
 const { randomUUID } = require('node:crypto');
 
 function prepare(messages, tools) {
@@ -31,13 +32,12 @@ function parse(content, available) {
     throw new Error('Failed to parse tool call arguments as JSON: ' + reason);
   }
   if (typeof content !== 'string' || Buffer.byteLength(content) > 65536) invalid();
-  let payload;
-  try { payload = JSON.parse(content); } catch { invalid(); }
+  const payload = objectResponse(content);
   if (!payload || typeof payload.answer !== 'string' || !Array.isArray(payload.calls) || payload.calls.length > 4 ||
       Object.keys(payload).some((key) => key !== 'answer' && key !== 'calls')) invalid();
   const calls = payload.calls.map((call) => {
     const tool = call && available.find(({ name }) => name === call.name);
-    const args = call?.arguments;
+    const args = objectResponse(call?.arguments);
     if (!tool || !args || typeof args !== 'object' || Array.isArray(args) ||
         Object.keys(call).some((key) => key !== 'name' && key !== 'arguments')) invalid();
     const issue = validateArgs(tool.parameters, args);

@@ -46,11 +46,8 @@ function normalizeToolCalls(raw, originalName, streamed = false) {
     if (typeof fn?.name !== 'string' || !fn.name.trim() || tc.type && tc.type !== 'function') return false;
     if (tc.id && (typeof tc.id !== 'string' || ids.has(tc.id))) return false;
     if (tc.id) ids.add(tc.id);
-    let args = fn.arguments;
-    if (typeof args === 'string') {
-      try { args = JSON.parse(args); } catch { return false; }
-    }
-    if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
+    const args = require('./structured-response').objectResponse(fn.arguments);
+    if (!args) return false;
     const name = originalName(fn.name);
     require('./tools/contracts').traceArguments(name, args, streamed ? tc.fragments : null);
     out.push({ id: tc.id || null, name, arguments: args });
@@ -155,7 +152,8 @@ async function rawChatComplete(messages, opts = {}) {
       const content = typeof msg.content === 'string' ? msg.content : '';
       const reasoning = msg.reasoning_content || msg.reasoning || '';
       const usage = data.usage || null;
-      const calls = normalizeToolCalls(msg.tool_calls, originalName);
+      const parsedCalls = normalizeToolCalls(msg.tool_calls, originalName);
+      const calls = parsedCalls && ['length','content_filter'].includes(choice?.finish_reason) ? false : parsedCalls;
       resolve({ content, reasoning, usage, finishReason: calls === false || choice?.finish_reason === 'tool_calls' && !calls ? 'incomplete-tool-call' : opts.detectRepetition && (repeated(content) || repeated(reasoning) || (Array.isArray(msg.tool_calls) && msg.tool_calls.some((call) => repeated(call?.function?.arguments)))) ? 'repetition' : choice?.finish_reason, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: calls || null, raw: data });
     };
     const req = transport.request(
@@ -373,7 +371,8 @@ function rawChatStream(messages, opts = {}) {
               }
               const ch = evt.choices && evt.choices[0];
               if (ch?.finish_reason) { finishReason = ch.finish_reason; terminalFrame = true; }
-              const d = ch && ch.delta ? ch.delta : {};
+              const d = ch?.delta ?? ch?.message ?? {};
+              if (d.tool_calls?.length && ch?.message && toolCallsAcc && !ch.delta) { corrupt = true; continue; }
               const rDelta = d.reasoning_content || d.reasoning || '';
               const delta = d.content || '';
               if (delta.trim() || d.tool_calls?.length) {
@@ -402,7 +401,10 @@ function rawChatStream(messages, opts = {}) {
                 if (d.tool_calls.length && firstTokenAt == null) firstTokenAt = Date.now();
                 for (const [position,t] of d.tool_calls.entries()) {
                   const known = t?.id ? toolCallsAcc?.findIndex(slot => slot?.id === t.id) : -1;
-                  const idx = t?.index ?? (known >= 0 ? known : position);
+                  // Some endpoints identify parallel calls only by id and send
+                  // each delta in its own event. Never append a new id to slot 0.
+                  const idx = t?.index ?? (known >= 0 ? known : t?.id && toolCallsAcc?.[position]?.id ? toolCallsAcc.length : position);
+                  if (known >= 0 && known !== idx) { corrupt = true; continue; }
                   if (t?.index == null && !t?.id && toolCallsAcc?.length > 1 && d.tool_calls.length !== toolCallsAcc.length) {
                     corrupt = true; continue;
                   }
@@ -447,7 +449,7 @@ function rawChatStream(messages, opts = {}) {
             if (detector.finish()) { stopLoop(channel); return; }
           }
           decoded = normalizeToolCalls(toolCallsAcc, originalName, true);
-          if (corrupt || decoded === false || toolCallsAcc && !terminalFrame || finishReason === 'tool_calls' && !decoded ||
+          if (corrupt || decoded && ['length','content_filter'].includes(finishReason) || decoded === false || toolCallsAcc && !terminalFrame || finishReason === 'tool_calls' && !decoded ||
               buffer.trim().startsWith('data:') && buffer.trim() !== 'data: [DONE]') {
             finish(null, { toolCalls: null, finishReason: 'incomplete-tool-call' });
           } else if (!terminalFrame) {

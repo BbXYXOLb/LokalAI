@@ -61,7 +61,7 @@ function setup(t, respond, options={}) {
         local.push({advice,stage:!!opts.tools});
         return respond({messages,advice,stage:!!opts.tools,n:local.filter(x=>x.stage).length,permissions,workspaceId});
       }}});
-  return {requests,local,store,convId,root,engine,cfg,async run(){
+  return {requests,local,store,convId,workspaceId,root,engine,cfg,async run(){
     const initial = await engine.start({signal:new AbortController().signal,convId,workspaceId,root,goal:options.goal || 'Подготовь материалы',config:settings({
       mode:'autonomous',attempts:2,noProgress:3,steps:9,...options.runtime}),providers:[]});
     return initial.tasks.length ? engine.resume(convId) : initial;
@@ -202,4 +202,44 @@ test('nightly.153 — четыре отказа с объяснением реж
     assert.doesNotMatch(JSON.stringify(report),/Проверь материалы/);
     return true;
   });
+});
+
+test('ТЗ → план → выполнение делят бюджет, после сбоя черновика не передаётся текст', async t=>{
+  const f = setup(t,({stage,n})=>!stage ? plan : n===3 ? write('verified') : {content:'Проверяю'},
+    {policy:{data:'diagnostics',budget:1}});
+  const policy=settings({mode:'autonomous',noProgress:3,steps:9});
+  const args={convId:f.convId,workspaceId:f.workspaceId,policy,original:'Личная цель',answers:[],context:{},
+    mode:'auto',signal:new AbortController().signal};
+  let calls=0;
+  const {spec,recovery}=await f.engine.compileIntent({...args,generate(messages) {
+    calls++;
+    const request = JSON.parse(messages.at(-1).content);
+    if (calls===2) assert.deepEqual(request.repair.issues.map(i=>i.field),['requirements[1]','criteria[0]']);
+    return {content:calls===1 ? '{"kind":"multi-step","goal":"Верная цель","requirements":["Сохранить",42],"criteria":[{}]}' :
+      calls===2 ? '{"broken":' : '{"goal":"Замена","requirements":["Удалено","Проверить"],"criteria":["Проверено"]}',usage:{total_tokens:12}};
+  }});
+  assert.equal(calls,3);
+  assert.equal(spec.original,args.original);
+  assert.equal(spec.goal,'Верная цель');
+  assert.deepEqual(spec.requirements,['Сохранить','Проверить']);
+  assert.equal(recovery.localTokens,36);
+  assert.equal(f.requests.length,1);
+  assert.doesNotMatch(f.requests[0],/Личная цель|Верная цель|Сохранить|HIDDEN/);
+  f.store.saveIntent(f.convId,{submitted:true,workspaceId:f.workspaceId,recovery});
+  const run=await f.engine.start({...args,config:policy,goal:spec.goal,root:f.root,providers:[],submissionId:recovery.id});
+  assert.equal(run.providerRequests,1);
+  assert.equal(run.consultations[0].status,'ТЗ прошло проверку');
+  const end=await f.engine.resume(f.convId);
+  assert.equal(end.status,'done',JSON.stringify(end.errors));
+  assert.equal(f.requests.length,1);
+  assert.ok(end.consultations.some(e=>/Бюджет/.test(e.status)));
+});
+
+test('прерванная партия инструментов после локальной правки восстанавливается через консультацию',async t=>{
+  const f=setup(t,({stage,advice,n})=>!stage ? plan : advice ? write('verified') :
+    n<=2 ? {finishReason:'incomplete-tool-call'} : {content:'Готово'});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify([run.errors,run.consultations]));
+  assert.equal(f.requests.length,1);
+  assert.equal(fs.readFileSync(path.join(f.root,'result.txt'),'utf8'),'verified');
 });

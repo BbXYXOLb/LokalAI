@@ -519,7 +519,7 @@ async function send(continuation = false, retry, approvedIntent = false) {
   if (compilingIntent || activeTurn || switching || readingFiles || (remote && remoteReadOnly)) return;
   const input = $('#input');
   let draft = input.value;
-  let intentKind;
+  let intentKind, intentId;
   const files = attachments;
   if (!continuation && !retry && !files.length && !remote && intentMode !== 'direct' && (draft.trim() || approvedIntent) && !/^@[\w-]+(?:\s|$)/.test(draft.trimStart())) {
     if (!approvedIntent && window.VoiceLanguage.control(draft)) {
@@ -533,7 +533,8 @@ async function send(continuation = false, retry, approvedIntent = false) {
       draft = $('#intent-spec').value;
       if (!draft.trim() || intentDraft.spec.question || intentDraft.blocker) return;
       intentKind = intentDraft.spec.kind;
-      await invoke('intent:compile', { action: 'clear' });
+      intentId = intentDraft.recovery?.id;
+      await invoke('intent:compile', { action: 'clear', submit:intentId });
       $('#intent-card').open = false;
       intentDraft = null;
     }
@@ -566,7 +567,7 @@ async function send(continuation = false, retry, approvedIntent = false) {
   showDiagnostic(null);
   const request = retry?.request || { convId: conversation, draft, files, payload: {
     messages: messages.slice(), profile: $('#generation-chat-profile').value, attachments: previews,
-    requestId: globalThis.crypto.randomUUID(), intentKind,
+    requestId: intentId || globalThis.crypto.randomUUID(), intentKind,
   } };
   failedSubmission = null;
   let result;
@@ -1029,6 +1030,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
   $('#orchestration-attempts').replaceChildren(...attempts.map((attempt) => {
     const details = element('details');
     details.append(element('summary', '', 'Попытка ' + attempt.number + ' · ' + attempt.source));
+    if (attempt.issues?.length>1) for (const issue of attempt.issues.slice(1)) details.append(element('p','',issue.field+' · '+issue.expected));
     if (attempt.escalation) details.append(element('p', '', 'Эскалация · ' + attempt.escalation));
     if (attempt.error) details.append(element('p', '', [({incomplete:'Неполный ответ',syntax:'Синтаксис JSON',schema:'Схема',semantic:'Смысл плана'})[attempt.kind], attempt.error].filter(Boolean).join(' · ')));
     if (attempt.repairField) details.append(element('p', '', 'Повторная проверка поля ' + attempt.repairField));

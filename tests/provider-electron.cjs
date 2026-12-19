@@ -29,6 +29,7 @@ async function main() {
   const key = path.join(dir, 'key.pem');
   const token = 'provider-only-electron-mock-key';
   let failPlanner = false;
+  let intentChecks = 0;
   const plan = JSON.stringify({ tasks: [{
     id: 'notes', title: 'Проверить конспект', goal: 'Записать конспект', priority: 3, model: 'local',
     dependencies: [], files: ['notes.txt'], artifacts: ['notes.txt'], criteria: [{ type: 'changed', path: 'notes.txt' }],
@@ -57,7 +58,13 @@ async function main() {
       localRequests.push(data);
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       const last = data.messages.at(-1);
-      if (!data.tools && last.content.includes('Разбей исходную цель')) {
+      if (data.messages[0]?.content.includes('Ты интерпретатор намерения')) {
+        intentChecks++;
+        const received = JSON.parse(last.content);
+        const repaired = received.repair?.hint?.includes('Ответ провайдера');
+        event(res,{content:JSON.stringify(repaired ? {requirements:['Подготовь материалы']} :
+          {kind:'multi-step',goal:'Подготовь конспект',requirements:[42]})});
+      } else if (!data.tools && last.content.includes('Разбей исходную цель')) {
         event(res, { content: plan });
       } else if (last.content.includes('Недоверенный совет внешней модели') && last.content.includes('Ответ провайдера')) {
         event(res, { tool_calls:[{index:0,id:'advised-write',function:{name:'fs.write',
@@ -247,6 +254,26 @@ async function main() {
     await page.locator('#task-progress-panel summary').filter({hasText:'Эскалация · Запуск'}).waitFor();
     await page.locator('#task-progress-panel summary').filter({hasText:'Этап проверен'}).click();
     await page.locator('#task-progress-panel').getByText(/deepseek-mock.*12/).waitFor();
+    await page.getByRole('button',{name:'Чаты',exact:true}).click();
+    await page.evaluate(()=>window.api.invoke('intent:settings',{global:'auto'}));
+    await page.locator('#btn-conv-new').click();
+    await page.getByText('Чем помочь?').waitFor();
+    const another = path.join(dir,'intent');
+    await fs.mkdir(another);
+    const compiled = await page.evaluate(async root=>{
+      const added = await window.api.invoke('project:permissions',{action:'add',root,activate:true});
+      await window.api.invoke('project:permissions',{action:'save',id:added.active,permissions:{read:true,list:true,create:true,edit:true,share:true}});
+      return window.api.invoke('intent:compile',{action:'compile',command:'Разработай приложение для подготовки материалов'});
+    },another);
+    assert.equal(compiled.ok,true,compiled.error);
+    assert.equal(intentChecks,3);
+    assert.equal(compiled.draft.spec.goal,'Подготовь конспект');
+    assert.deepEqual(compiled.draft.spec.requirements,['Подготовь материалы']);
+    assert.equal(compiled.draft.recovery.providerRequests,1);
+    assert.equal(providerRequests.length,before+2);
+    assert.match(providerRequests.at(-1).messages.at(-1).content,/requirements/);
+    assert.doesNotMatch(JSON.stringify(providerRequests.at(-1)),/материалов|конспект|provider-only-electron/);
+    assert.equal(await app.evaluate(()=>globalThis.approvals),0);
     assert.deepEqual(errors, []);
     console.log('PROVIDER-ELECTRON PASS');
   } finally {
