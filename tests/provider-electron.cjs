@@ -266,7 +266,10 @@ async function main() {
     assert.doesNotMatch(JSON.stringify(providerRequests.at(-1)),/notes.txt|материалов|provider-only-electron/);
     assert.equal(await fs.readFile(path.join(project,'notes.txt'),'utf8'),'Локальный результат');
     await page.getByRole('button',{name:'Прогресс',exact:true}).click();
-    await page.locator('#task-progress-panel summary').filter({hasText:'Эскалация · Запуск'}).waitFor();
+    // The summary reflects the last decision, including skips after the repair.
+    const decisions = page.locator('#task-progress-panel details[data-stage="escalation-decisions"]');
+    await decisions.locator('summary').click();
+    await decisions.locator('p').filter({hasText:'Запуск · условия и разрешения проверены'}).waitFor();
     await page.locator('#task-progress-panel summary').filter({hasText:'Этап проверен'}).click();
     await page.locator('#task-progress-panel').getByText(/deepseek-mock.*12/).waitFor();
     await page.locator('#task-progress-panel').getByText(/fs.write · Вызов выполнен/).waitFor();
