@@ -51,11 +51,25 @@ function validateArgs(schema, args) {
 // Keep transport provenance off the wire and out of checkpoints. Never log argument values.
 const wireArgs = new WeakMap();
 function traceArguments(name, args, fragments) {
-  if (name !== 'terminal.run') return;
+
   const fields = ['cmd','command','executable','args','cwd','timeout'].filter(k=>Object.hasOwn(args,k));
   const other = Object.keys(args).length - fields.length;
   const origin = fragments == null ? 'HTTP' : 'SSE, фрагментов ' + fragments;
-  wireArgs.set(args, {hash:digest(args), summary:origin + ', поля ' + (fields.join(', ') || '—') + (other ? ', прочих ' + other : '')});
+  wireArgs.set(args, {hash:digest(args), origin, summary:origin + ', поля ' + (fields.join(', ') || '—') + (other ? ', прочих ' + other : '')});
+}
+
+// Report observed fields only. Do not copy unknown model keys or argument values.
+function argumentShape(schema, args) {
+  const wire = wireArgs.get(args);
+  const fields = schema.properties || {};
+  const keys = Object.keys(args);
+  const known = keys.filter(k => Object.hasOwn(fields,k));
+  return {
+    count:keys.length, unknown:keys.length-known.length,
+    present:Object.fromEntries(known.slice(0,20).map(k => [k,
+      Array.isArray(args[k]) ? 'array' : args[k] === null ? 'null' : typeof args[k]])),
+    ...(wire && {origin:wire.origin, unchanged:wire.hash === digest(args)}),
+  };
 }
 
 function argumentIssue(tool, args) {
@@ -126,4 +140,4 @@ async function catalog(registry, mode, scope, unattended = false) {
   return { schemas, decisions, ...manifest(schemas) };
 }
 
-module.exports = { traceArguments, toolFailure, validateArgs, argumentIssue, outcome, catalog, manifest, digest };
+module.exports = { traceArguments, argumentShape, toolFailure, validateArgs, argumentIssue, outcome, catalog, manifest, digest };

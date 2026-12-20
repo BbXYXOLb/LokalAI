@@ -65,8 +65,7 @@ function badToolBatch(reply) {
   if (!Array.isArray(reply.toolCalls) || !reply.toolCalls.length) return false;
   const ids = reply.toolCalls.filter((t) => t?.id).map((t) => t.id);
   return (new Set(ids).size < ids.length || reply.finishReason === 'length' || reply.toolCalls.some((t) => !t?.name ||
-      t.arguments === null || typeof t.arguments === 'string' || Array.isArray(t.arguments) ||
-      (t.arguments != null && typeof t.arguments !== 'object')));
+      !t.arguments || Array.isArray(t.arguments) || typeof t.arguments !== 'object'));
 }
 
 module.exports = { createLoopDetector, repeated, retrySampling, badToolBatch };

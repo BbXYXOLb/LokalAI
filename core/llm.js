@@ -36,7 +36,7 @@ function computeTiming(usage, ms) {
 }
 
 // Decode once for both transports. A broken sibling invalidates the batch.
-function normalizeToolCalls(raw, originalName, streamed = false) {
+function normalizeToolCalls(raw, originalName, streamed = false, fault) {
   if (raw == null || Array.isArray(raw) && !raw.length) return null;
   if (!Array.isArray(raw) || raw.length > 256) return false;
   const ids = new Set();
@@ -47,7 +47,13 @@ function normalizeToolCalls(raw, originalName, streamed = false) {
     if (tc.id && (typeof tc.id !== 'string' || ids.has(tc.id))) return false;
     if (tc.id) ids.add(tc.id);
     const args = require('./structured-response').objectResponse(fn.arguments);
-    if (!args) return false;
+    if (!args) {
+      // A transport failure never becomes an empty tool invocation.
+      fault.origin = streamed ? 'SSE' : 'HTTP';
+      fault.reason = fn.arguments == null || fn.arguments === '' ? 'missing-arguments' : 'invalid-object';
+      if (streamed) fault.fragments = tc.fragments || 0;
+      return false;
+    }
     const name = originalName(fn.name);
     require('./tools/contracts').traceArguments(name, args, streamed ? tc.fragments : null);
     out.push({ id: tc.id || null, name, arguments: args });
@@ -152,9 +158,10 @@ async function rawChatComplete(messages, opts = {}) {
       const content = typeof msg.content === 'string' ? msg.content : '';
       const reasoning = msg.reasoning_content || msg.reasoning || '';
       const usage = data.usage || null;
-      const parsedCalls = normalizeToolCalls(msg.tool_calls, originalName);
+      const fault = {};
+      const parsedCalls = normalizeToolCalls(msg.tool_calls, originalName, false, fault);
       const calls = parsedCalls && ['length','content_filter'].includes(choice?.finish_reason) ? false : parsedCalls;
-      resolve({ content, reasoning, usage, finishReason: calls === false || choice?.finish_reason === 'tool_calls' && !calls ? 'incomplete-tool-call' : opts.detectRepetition && (repeated(content) || repeated(reasoning) || (Array.isArray(msg.tool_calls) && msg.tool_calls.some((call) => repeated(call?.function?.arguments)))) ? 'repetition' : choice?.finish_reason, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: calls || null, raw: data });
+      resolve({ content, reasoning, usage, ...(fault.reason && {argumentFault:fault}), finishReason: calls === false || choice?.finish_reason === 'tool_calls' && !calls ? 'incomplete-tool-call' : opts.detectRepetition && (repeated(content) || repeated(reasoning) || (Array.isArray(msg.tool_calls) && msg.tool_calls.some((call) => repeated(call?.function?.arguments)))) ? 'repetition' : choice?.finish_reason, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: calls || null, raw: data });
     };
     const req = transport.request(
       url,
@@ -448,10 +455,14 @@ function rawChatStream(messages, opts = {}) {
           for (const [channel, detector] of detectors) {
             if (detector.finish()) { stopLoop(channel); return; }
           }
-          decoded = normalizeToolCalls(toolCallsAcc, originalName, true);
+          const fault = {};
+          decoded = normalizeToolCalls(toolCallsAcc, originalName, true, fault);
           if (corrupt || decoded && ['length','content_filter'].includes(finishReason) || decoded === false || toolCallsAcc && !terminalFrame || finishReason === 'tool_calls' && !decoded ||
               buffer.trim().startsWith('data:') && buffer.trim() !== 'data: [DONE]') {
-            finish(null, { toolCalls: null, finishReason: 'incomplete-tool-call' });
+            finish(null, { toolCalls: null, finishReason: 'incomplete-tool-call',
+              argumentFault: corrupt ? {origin:'SSE',reason:'invalid-stream'} :
+                !terminalFrame || finishReason === 'length' ? {origin:'SSE',reason:'interrupted'} :
+                fault.reason ? fault : {origin:'SSE',reason:'invalid-batch'} });
           } else if (!terminalFrame) {
             finish(transportError('LLM_STREAM_CLOSED', 'Поток модели завершился без финального события'));
           } else finish(null);

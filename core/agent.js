@@ -419,8 +419,7 @@ function createAgent(opts = {}) {
         type: 'function',
         function: {
           name: String(tc.name || ''),
-          arguments:
-            typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments == null ? {} : tc.arguments),
+          arguments: JSON.stringify(tc.arguments),
         },
       }));
       messages.push({ role: 'assistant', content: res.content || '', tool_calls: modelToolCalls });
@@ -442,7 +441,7 @@ function createAgent(opts = {}) {
         const tc = toolCalls[ti];
         stepNo++;
         const name = String(tc.name || '');
-        const args = tc.arguments || {};
+        const args = tc.arguments;
         // Браузерные задачи требуют длинных сессий: при первом вызове
         // browser.* лимит шагов автоматически повышается до 100
         // (никогда не понижается — пользовательский лимит 150/200 сохранён).

@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { createHash } = require('node:crypto');
 const {readAdvice,adviceFormat} = require('../core/structured-response');
-const { catalog, manifest, argumentIssue } = require('../core/tools/contracts');
+const { catalog, manifest, argumentShape: describeArguments, argumentIssue } = require('../core/tools/contracts');
 const { criteriaRule, legacyToolStop, checkCoverage, createOrchestrator, projectBudget, validId, relative, plannerPrompt, validatePlan, planPath } = require('../core/orchestrator');
 const { readCheckedFile } = require('../core/workspace-permissions');
 const { supportsStage: supportsAndroidStage, createAndroidTools, discover, localGradleTask, localBuildProblem } = require('../core/tools/android');
@@ -16,7 +16,7 @@ const { createFsTools } = require('../core/tools/fs');
 const { createRegistry } = require('../core/tools/registry');
 const { parseRecords, mergeRecords, evaluateRecords } = require('../core/project-records');
 const { writeAtomic } = require('../core/settings-center');
-const { decision, createEscalation, difficulty, guidance, settle } = require('../core/escalation');
+const { decision, createEscalation, difficulty, guidance, settle, observeRepair } = require('../core/escalation');
 const { createProgressGuard } = require('../core/project-progress-guard');
 const { badToolBatch } = require('../core/generation-loop');
 const { createAgent, agentSystemPrompt } = require('../core/agent');
@@ -1462,7 +1462,9 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         return reply;
       }
       let semanticRecovery = false;
-      let failedChecks = 0, lastCheck, argumentShape;
+      let failedChecks = 0, lastCheck, invalidCall;
+      let activeAdvice = run.consultations?.findLast(e => e.task === task.id && e.status === 'Передано исполнителю' &&
+        e.repair?.retry && e.repair.revision === revision);
       const agent = createAgent({
         actions: { owner:task, save, peers:[run,...run.tasks],
           policy:name => policyKey(access(run, workspacePermissions), [hash,decisions[name],task.files,task.artifacts,task.terminalRevision]) },
@@ -1482,13 +1484,16 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             tracker.retry();
           }
           if (info.kind === 'retry') tracker.retry();
-          if (info.kind === 'tool' && !info.ok && info.phase === 'validation') {
-            // Record only declared keys and observed types, never model-provided values.
-            const fields = schemas.find(s=>s.function.name === info.name)?.function.parameters.properties;
-            if (fields) argumentShape = Object.fromEntries(Object.keys(fields).slice(0,20).map(key => {
-              const value = info.args?.[key];
-              return [key, Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value];
-            }));
+          if (info.kind === 'tool') {
+            observeRepair(activeAdvice, info);
+            if (info.phase === 'validation') {
+              const schema = schemas.find(s=>s.function.name === info.name)?.function.parameters;
+              if (schema) {
+                invalidCall = {name:info.name, code:info.code, failedActionId:info.actionId,
+                  shape:describeArguments(schema,info.args), retry:true, revision};
+                if (activeAdvice?.repair?.retry && activeAdvice.repair.name === info.name) activeAdvice.repair.shape = invalidCall.shape;
+              }
+            } else if (invalidCall?.name === info.name) invalidCall = null;
           }
           if (info.kind === 'tool') guard.tool(info.name, info.phase === 'runtime' || info.code === 'EFFECT_UNKNOWN' ? 'runtime' : info.phase === 'validation' ? 'arguments' : info.phase === 'syntax' ? 'syntax' :
             info.source === 'permission' ? 'permission' :
@@ -1528,22 +1533,25 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           try {
             if (revision !== (run.updates?.length || 0)) throw changedInput();
             guard.flush();
-            if (task.progressDiagnostics?.at(-1)?.cause === 'progress') argumentShape = null;
+            if (task.progressDiagnostics?.at(-1)?.cause === 'progress') {
+              invalidCall = null;
+              if (activeAdvice?.repair) activeAdvice.repair.retry = false;
+            }
             const reason = semanticRecovery ? 'Повтор стратегии' : failedChecks >= sensitivity() ?
               'Повторные ошибки проверки результата' : difficulty(task, sensitivity());
             semanticRecovery = false;
             const pendingAdvice = run.consultations?.findLast(e => e.task === task.id && e.status === 'Ожидает локальной проверки');
-            const advice = pendingAdvice || await consult(run, task, reason, signal, save, options.tools, lastCheck, argumentShape);
+            const advice = pendingAdvice || await consult(run, task, reason, signal, save, options.tools, lastCheck, invalidCall?.shape);
             if (advice) {
               if (revision !== (run.updates?.length || 0)) {
                 advice.status = 'Отменено после уточнения цели';
                 throw changedInput();
               }
               failedChecks = 0;
-              lastCheck = argumentShape = null;
               settle(run, task, 'Требуется другая стратегия');
-              messages = [...messages, {role:'user', content:guidance(advice)}];
-              save();
+              activeAdvice = advice;
+              if (invalidCall) advice.repair = invalidCall;
+              lastCheck = invalidCall = null;
             }
             const recovery = guard.next(!!advice);
             if (task.progressDiagnostics?.at(-1)?.repair) {
@@ -1565,6 +1573,12 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
                 JSON.stringify({ targets, skipped, next: targets.length ? 'Создай следующий объявленный артефакт из имеющихся данных. При нехватке сведений прочитай конкретный файл или документацию.' : 'Проверь критерии и представь результат.', records: recordsState(), recent: (task.progressDiagnostics || []).slice(-3).map(({ tools, response }) => ({ tools, response })),
                   files: (task.checkpoint || []).filter(({ type }) => type === 'write').slice(-5).map(({ path }) => path) }) }];
               options = { ...options, thinking: 'off' };
+            }
+            // Keep the repair available across stream retries and context compaction.
+            // Only a new consultation gets the existing guard allowance.
+            if (advice || activeAdvice?.repair?.retry && options.tools.some(t=>t.function.name === activeAdvice.repair.name)) {
+              messages = [...messages, {role:'user', content:guidance(activeAdvice, options.tools)}];
+              if (advice) save();
             }
             const measured = recordsState();
             if (!finalizationSuggested && measured.length && measured.every(({ ok }) => ok)) {
@@ -1594,6 +1608,10 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
               maxReasoningBytes,
             }, save);
             if (revision !== (run.updates?.length || 0)) throw changedInput();
+            if (response.argumentFault) trace.argumentFault = response.argumentFault;
+            else if (response.toolCalls?.some(call=>call && call.arguments === undefined)) {
+              trace.argumentFault = {origin:'adapter',reason:'missing-arguments'};
+            }
             guard.response(response.aborted ? 'aborted' :
               ['reasoning-limit', 'repetition', 'length'].includes(response.finishReason) ? response.finishReason :
               badToolBatch(response) ? 'invalid-call' :

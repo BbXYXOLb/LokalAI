@@ -114,6 +114,8 @@ window.TaskProgress = (() => {
       item.append(node('summary', 'Консультация · ' + entry.reason + ' · ' + entry.status));
       item.append(node('p', (entry.task || 'План') + ' · ' + entry.provider + ' · ' + (entry.model || '—') +
         ' · токенов ' + (entry.tokens ?? 'нет данных')));
+      if (entry.repair) item.append(node('p', entry.repair.name + ' · ' +
+        (entry.repair.executed ? 'Вызов выполнен' : 'Исполнение не подтверждено') + ' · ' + entry.repair.code));
       if (entry.recommendation) item.append(node('p', entry.recommendation));
       base.append(item);
     }

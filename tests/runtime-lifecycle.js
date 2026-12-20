@@ -524,6 +524,7 @@ test('недостающие проверки дополняются без уд
 
 test('SSE — чередование вызовов по id, полные и обрезанные аргументы', async t=>{
   const frames=[
+    [['empty','fs.read',undefined]],
     [['alpha','fs.read','{"pa'],['beta','fs.list','{"path":'],['alpha',undefined,'th":"имя"}'],['beta',undefined,'"."}']],
     [['c','terminal.run',JSON.stringify('{"cmd":"pwd"}')]],
     [['d','terminal.run','{"cmd":"pwd"}']],
@@ -543,6 +544,9 @@ test('SSE — чередование вызовов по id, полные и о�
   t.after(()=>{server.close();Object.assign(cfg,before);});
   Object.assign(cfg,{host:'127.0.0.1',port:server.address().port,backend:'llama'});
   const request=()=>llm.chatStream([{role:'user',content:'Проверка'}]);
+  const empty = await request();
+  assert.equal(empty.toolCalls,null);
+  assert.deepEqual(empty.argumentFault,{origin:'SSE',reason:'missing-arguments',fragments:0});
   assert.deepEqual((await request()).toolCalls,[
     {id:'alpha',name:'fs.read',arguments:{path:'имя'}},{id:'beta',name:'fs.list',arguments:{path:'.'}}]);
   assert.deepEqual((await request()).toolCalls[0].arguments,{cmd:'pwd'});

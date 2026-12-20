@@ -35,8 +35,14 @@ function setup(t, respond, options={}) {
   const store = createStore(path.join(home,'runs.sqlite'));
   const convId = store.createConversation();
   const workspaceId = permissions.add(root);
-  permissions.set(workspaceId,{...granted,share:options.share ?? true});
+  permissions.set(workspaceId,{...granted,terminal:!!options.terminal,share:options.share ?? true});
   permissions.bind(convId,workspaceId);
+  if (options.terminal) {
+    fs.writeFileSync(path.join(root,'probe.js'),'const ok = true;');
+    const scope = permissions.scope(workspaceId);
+    const registry = require('../core/tools').buildTools({}, {scope});
+    scope.rememberCommand(registry.get('terminal.run').safeCommand(options.terminal).key, 'session');
+  }
   const cfg = validateSettings({...config,escalation:{...config.escalation,...options.policy}});
   const requests = [];
   const local = [];
@@ -50,7 +56,7 @@ function setup(t, respond, options={}) {
     }}});
   t.after(async()=>{assert.equal(dialogs,0);await service.stop();store.close();fs.rmSync(home,{recursive:true,force:true});});
   const policyPath = path.join(home,'tools.json');
-  fs.writeFileSync(policyPath,JSON.stringify({'fs.read':options.readMode || 'allow','fs.write':'allow','delegate.ask':options.policyMode || 'allow'}));
+  fs.writeFileSync(policyPath,JSON.stringify({'terminal.run':'allow','fs.read':options.readMode || 'allow','fs.write':'allow','delegate.ask':options.policyMode || 'allow'}));
   const workspace = createWorkspace({policyPath,emit(){},getWindow:()=>{dialogs++;}});
   const engine = createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,
     providers:()=>cfg,toolMode:workspace.mode,
@@ -76,11 +82,14 @@ test('повторные неверные аргументы → delegate.ask �
   assert.equal(run.status,'done',JSON.stringify(run.errors));
   assert.match(f.requests[0],/fs.write/);
   assert.match(f.requests[0],/argumentShape/);
+  assert.doesNotMatch(f.requests[0],/undefined/);
   assert.match(f.requests[0],/input = 42/);
   assert.doesNotMatch(f.requests[0],/HIDDEN|\.env|password/);
   assert.equal(run.providerTokens,57);
   const [event] = progressSnapshot(f.store.getOrchestration(f.convId)).consultations;
   assert.equal(event.status,'Этап проверен');
+  assert.equal(event.repair.executed,true);
+  assert.equal(event.repair.name,'fs.write');
   assert.ok(run.tasks[0].actions.some(a=>a.id===event.actionId && a.name==='delegate.ask'));
   assert.equal(fs.readFileSync(path.join(f.root,'result.txt'),'utf8'),'verified');
 });
@@ -242,4 +251,64 @@ test('прерванная партия инструментов после ло
   assert.equal(run.status,'done',JSON.stringify([run.errors,run.consultations]));
   assert.equal(f.requests.length,1);
   assert.equal(fs.readFileSync(path.join(f.root,'result.txt'),'utf8'),'verified');
+});
+
+test('повтор после совета → проверка терминала → продолжение без второй консультации', async t=>{
+  const terminal = {cmd:'node --check probe.js',cwd:'.'};
+  const f = setup(t,({stage,n,advice,messages})=>{
+    if (!stage) return plan;
+    if (n <= 4) {
+      if (n >= 3) {
+        assert.ok(advice);
+        assert.match(messages.at(-1).content,/Исправь вызов terminal.run.*cmd/);
+      }
+      return {toolCalls:[{id:'cli'+n,name:'terminal.run',arguments:[{}, {command:'PRIVATE'}, {cwd:'.'}, terminal][n-1]}]};
+    }
+    assert.ok(!advice);
+    if (n === 5) {
+      const result = JSON.parse(messages.at(-1).content);
+      assert.equal(result.result.exit,0);
+      return write('verified');
+    }
+    return {content:'Готово'};
+  },{terminal});
+  const run = await f.run();
+  assert.equal(run.status,'done',JSON.stringify(run.errors));
+  assert.equal(f.requests.length,1);
+  assert.doesNotMatch(f.requests[0],/PRIVATE|undefined/);
+  assert.match(f.requests[0],/"unknown":1/);
+  const event = f.store.getOrchestration(f.convId).consultations[0];
+  assert.equal(event.status,'Этап проверен');
+  assert.ok(event.repair.executed);
+  assert.ok(run.tasks[0].actions.some(a=>a.id===event.repair.actionId && a.name==='terminal.run' && a.state==='completed'));
+  assert.equal(fs.readFileSync(path.join(f.root,'result.txt'),'utf8'),'verified');
+});
+
+test('успех альтернативного инструмента не доказывает исправление ошибочного вызова', async t=>{
+  const f = setup(t,({stage,n,advice})=>!stage ? plan : n<3 ?
+    {toolCalls:[{id:'invalid'+n,name:'fs.read',arguments:{unknown:n}}]} :
+    advice ? write('verified') : {content:'Готово'});
+  const run = await f.run();
+  assert.equal(run.status,'done');
+  assert.match(run.consultations[0].status,/исправление вызова не подтверждено/);
+  assert.ok(!run.consultations[0].repair.executed);
+});
+
+test('пропуск arguments адаптером блокирует партию до диспетчеризации', ()=>{
+  const {badToolBatch} = require('../core/generation-loop');
+  assert.ok(badToolBatch({toolCalls:[{name:'fs.write',arguments:{}},{name:'terminal.run'}]}));
+  assert.ok(!badToolBatch({toolCalls:[{name:'system.environment',arguments:{}}]}));
+});
+
+test('корректный формат после совета не доказывает исполнение при отказе или ошибке процесса', ()=>{
+  const {observeRepair,settle} = require('../core/escalation');
+  for (const result of [{ok:false,phase:'policy',code:'ACCESS_DENIED'},
+    {ok:false,phase:'execution',code:'COMMAND_FAILED'}, {ok:true,phase:'completed',result:{cached:true}}]) {
+    const event = {status:'Передано исполнителю',task:'one',repair:{name:'tool',retry:true}};
+    observeRepair(event,{...result,name:'tool',actionId:'check'});
+    assert.equal(event.repair.executed,false);
+    assert.equal(event.repair.retry,false);
+    settle({consultations:[event]},task,'Этап не прошёл проверку');
+    assert.equal(event.status,'Этап не прошёл проверку');
+  }
 });
