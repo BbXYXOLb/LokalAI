@@ -31,7 +31,7 @@ function actionJournal({ owner, save, policy = () => '', peers = [], checkpointe
     }
     awaitingHistory.clear();
   }
-  function begin(name, args) {
+  function begin(name, args, executor) {
     const key = actionHash(name, args);
     const unresolved = entry => entry.key === key && (entry.state === 'pending' || entry.state === 'unknown' || entry.awaitingHistory && !awaitingHistory.has(entry));
     const previous = entries.findLast(unresolved) || peers.filter(peer => peer !== owner)
@@ -42,11 +42,19 @@ function actionJournal({ owner, save, policy = () => '', peers = [], checkpointe
     const refusal = denied.get(key);
     if (refusal && scope === refusal.scope) return { prior:refusal.id, refusal: { ...refusal.call, repeated:true } };
     const last = entries.findLast(entry => entry.key === key);
+    // A handback is not a request to repeat the effect. The prior receipt
+    // remains authoritative until another operation changes the workspace.
+    if (last?.executor && last.state === 'completed' && last.scope === scope &&
+        last === entries.findLast(e=>e.state === 'completed' && !e.name.startsWith('delegate.'))) {
+      return {prior:last.id, refusal:{ok:false,repeated:true,code:'ALREADY_EXECUTED',
+        error:'Внешний исполнитель уже выполнил действие. Проверь результат другим инструментом.'}};
+    }
     if (last?.state === 'failed' && last.scope === scope && deterministic.has(last.code)) {
       return { prior:last.id, refusal:{ ok:false, repeated:true, code:last.code, recoverable:last.recoverable,
         error:'Вызов уже отклонён (' + last.code + '). Аргументы и условия не изменились. Исправь вызов или выбери разрешённую альтернативу.' } };
     }
     const entry = { id:randomUUID(), name, key, scope, state:'pending', at:Date.now() };
+    if (executor) entry.executor = executor;
     entries.push(entry);
     save();
     return { entry, scope };

@@ -64,7 +64,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     });
   }
 
-  async function request(target, text, { signal, stream = false, review = false, instruction, onDelta, onReasoningDelta, planning = false } = {}) {
+  async function request(target, text, { signal, stream = false, review = false, instruction, onDelta, onReasoningDelta, planning = false, nativeTools } = {}) {
     const started = Date.now();
     const count = stats.get(target.id) || { requests: 0, tokens: null };
     stats.set(target.id, { ...count, requests: count.requests + 1 });
@@ -101,11 +101,18 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
         { role: 'user', content: clean(text, keys) },
       ];
       const reply = await (stream ? client.chatStream : client.chatComplete)(messages, {
-        provider: target, signal: combined,
+        provider: target, signal: combined, ...(nativeTools && {tools:nativeTools}),
         maxTokens: planning ? Math.min(8192, Math.max(maxTokens, providerContext(target) - estimateTokens(messages) - 128)) : maxTokens, timeoutMs: 90000,
         onDelta: safeStream(onDelta), onReasoningDelta: safeStream(onReasoningDelta),
       });
       if (combined.aborted || reply.aborted) throw new Error('aborted');
+      // A host-only capability, never an argument of delegate.ask.
+      if (nativeTools && reply.toolCalls?.length) {
+        if (reply.toolCalls.length !== 1 || reply.finishReason !== 'tool_calls') throw new Error('invalid tool batch');
+        const [call] = reply.toolCalls;
+        reply.content = JSON.stringify({name:call.name,arguments:call.arguments});
+        reply.finishReason = 'stop';
+      }
       if (!reply.content?.trim()) throw new Error('empty');
       const tokens = reply.usage?.total_tokens;
       const previous = stats.get(target.id);
@@ -192,7 +199,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     return true;
   }
 
-  function turn(scope, signal, priorCount = 0, approveAsk = authorize) {
+  function turn(scope, signal, priorCount = 0, approveAsk = authorize, nativeTools) {
     let count = priorCount;
     async function claim(provider, text, maxLength, approval) {
       if (closed || !settings().autoDelegate) throw new Error('Делегирование отключено');
@@ -245,7 +252,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     ];
     if (settings().role === 'coordinator' && settings().autoDelegate && settings().providers.length) {
       tools.push(
-        providerTool('ask', 'Задать вопрос внешней модели и дождаться ответа.', ({ target, input }) => request(target, input, { signal })),
+        providerTool('ask', 'Задать вопрос внешней модели и дождаться ответа.', ({ target, input }) => request(target, input, { signal, nativeTools })),
         providerTool('review', 'Запросить ревью и дождаться ответа.', ({ target, input }) => request(target, input, { signal, review: true })),
         providerTool('submit', 'Запусти независимую подзадачу в фоне, когда нужен совет или проверка сложного решения. Продолжай свою работу сразу после получения task_id. О завершении придёт уведомление.', ({ target, input }) => {
           const id = randomUUID();

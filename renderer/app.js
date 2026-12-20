@@ -905,7 +905,10 @@ function showModelSettings(result) {
   $('#model-auto-delegate').checked = result.settings.autoDelegate;
   $('#model-request-limit').value = result.settings.maxProviderRequests;
   const policy = result.settings.escalation;
-  $('#escalate-enabled').checked = !!policy?.enabled;
+  $('#escalate-mode').value = policy?.enabled ? policy.mode || 'advice' : 'off';
+  $('#escalate-price').value = policy?.price || '';
+  $('#escalate-cost').value = policy?.costLimit || '';
+  $('#escalate-tokens').value = policy?.tokenLimit || 60000;
   $('#escalate-provider').replaceChildren(new Option('Выберите сохранённый профиль',''),
     ...result.settings.providers.map(p => new Option(p.id + ' · ' + p.model, p.id)));
   $('#escalate-provider').value = policy?.provider || '';
@@ -1315,6 +1318,8 @@ const directoryPermissions = {
   read: 'Чтение файлов', list: 'Список файлов', create: 'Создание файлов',
   edit: 'Редактирование', delete: 'Удаление', terminal: 'Терминал',
   git: 'Git', share: 'Передача внешним моделям',
+  repairCalls: 'Внешняя модель может исправлять вызовы с исполнением в этом проекте',
+  takeover: 'Разрешаю внешней модели исправлять вызовы и временно выполнять этапы этого проекта',
 };
 
 function projectControls() {
@@ -1917,8 +1922,13 @@ $('#model-settings').onsubmit = (event) => {
       settings.autoDelegate = $('#model-auto-delegate').checked;
       settings.maxProviderRequests = Number($('#model-request-limit').value);
       settings.maxConcurrentTasks = Number($('#model-concurrency').value);
-      settings.escalation = { enabled:$('#escalate-enabled').checked, provider:$('#escalate-provider').value,
+      settings.escalation = { enabled:$('#escalate-mode').value !== 'off', mode:$('#escalate-mode').value,
+        tokenLimit:Number($('#escalate-tokens').value), provider:$('#escalate-provider').value,
         data:$('#escalate-data').value, threshold:Number($('#escalate-threshold').value), budget:Number($('#escalate-budget').value) };
+      if ($('#escalate-price').value || $('#escalate-cost').value) {
+        settings.escalation.price = Number($('#escalate-price').value);
+        settings.escalation.costLimit = Number($('#escalate-cost').value);
+      }
       if (settings.escalation.enabled) {
         const profile = settings.providers.find(p => p.id === settings.escalation.provider);
         const selected = $('#escalate-provider').selectedOptions[0];

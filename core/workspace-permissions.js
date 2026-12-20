@@ -102,7 +102,12 @@ function createWorkspacePermissions(file) {
   function set(id, permissions) {
     const project = get(id);
     if (!project) throw new Error('Рабочая директория недоступна');
-    update(() => { project.permissions = Object.fromEntries(kinds.map((kind) => [kind, permissions?.[kind] === true])); });
+    update(() => {
+      project.permissions = Object.fromEntries(kinds.map((kind) => [kind, permissions?.[kind] === true]));
+      // These approvals cannot be obtained through a tool's access request.
+      if (project.permissions.share && permissions.repairCalls === true) project.permissions.repairCalls = true;
+      if (project.permissions.share && permissions.takeover === true) project.permissions.takeover = true;
+    });
     session.delete(id);
     commandSession.delete(id);
   }
@@ -227,6 +232,8 @@ function createWorkspacePermissions(file) {
         });
       },
       permissions: () => kinds.filter(available),
+      externalControl: () => available('share') && (get(id).permissions.takeover ? 'execute' :
+        get(id).permissions.repairCalls ? 'repair' : null),
       inherit: () => scope(id, kinds.filter(available)),
       run(call, ask) {
         const single = new Set();

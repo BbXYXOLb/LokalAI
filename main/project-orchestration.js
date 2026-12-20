@@ -16,6 +16,7 @@ const { createFsTools } = require('../core/tools/fs');
 const { createRegistry } = require('../core/tools/registry');
 const { parseRecords, mergeRecords, evaluateRecords } = require('../core/project-records');
 const { writeAtomic } = require('../core/settings-center');
+const takeover = require('../core/takeover');
 const { decision, createEscalation, difficulty, guidance, settle, observeRepair } = require('../core/escalation');
 const { createProgressGuard } = require('../core/project-progress-guard');
 const { badToolBatch } = require('../core/generation-loop');
@@ -819,17 +820,58 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
   // This hook only prepares a model turn. It never dispatches a proposed action.
   function toolRecovery(run, task, guard, schemas, names, signal, save, changedInput) {
     const revision = run.updates?.length || 0;
-    let invalidCall;
+    let invalidCall, external, forced;
+    task.localExecutor = config.getConfig().engine.modelId || 'локальная модель';
+    const latest = () => run.consultations?.findLast(e=>e.sent && e.task === task.id);
+    // Never replay a proposal after a crash. Only a journalled receipt can advance it.
+    const interrupted = latest();
+    if (interrupted?.level && interrupted.level !== 'advice' && !interrupted.closed && !interrupted.failed && !interrupted.result) {
+      const row = interrupted.key && task.actions?.findLast(a=>a.key===interrupted.key);
+      interrupted.closed = 'Перезапуск · проверьте результат по журналу';
+      interrupted.status = row?.state === 'completed' ? 'Исполнение записано' : 'Исход не подтверждён';
+    }
+    function release(reason) {
+      const entry = latest();
+      if (entry?.level && entry.level !== 'advice' && !entry.closed) entry.closed = reason;
+      external = undefined;
+    }
+    const tried = new Set();
+    function recover(origin, reply) {
+      const cfg = providers();
+      const p = cfg.escalation;
+      if (!p?.enabled || !['repair','execute'].includes(p.mode) || run.config.mode !== 'autonomous' || !run.workspaceId ||
+          run.providerRequests >= cfg.maxProviderRequests || (run.consultations || []).filter(e=>e.sent).length >= p.budget ||
+          !takeover.modelFailure({request:reply})) return false;
+      const prev = latest();
+      if (prev && (prev.failed || prev.closed)) return false;
+      const key = prev?.state || 'initial';
+      if (forced) return true;
+      if (tried.has(key)) return false;
+      forced = origin === 'arguments' ? 'Повреждённые аргументы после локальной правки' : 'Повтор стратегии';
+      tried.add(key);
+      return true;
+    }
     let activeAdvice = run.consultations?.findLast(e => e.task === task.id && e.status === 'Передано исполнителю' &&
       e.repair?.retry && e.repair.revision === revision);
     function observe(info) {
       if (info.kind === 'tool') {
+        if (external && external.tool === info.name) {
+          takeover.receipt(external,info);
+          external.stateAfter = task.progressEvidence?.length;
+          if (info.phase === 'runtime' || info.source === 'permission' || info.code === 'EFFECT_UNKNOWN') release('Ограничение или неопределённый результат');
+          else if (external.level === 'repair' && external.result.ok) release('Вызов исполнен · локальная проверка');
+          else external = undefined;
+          save();
+        }
         observeRepair(activeAdvice, info);
         if (info.phase === 'validation') {
           const schema = schemas.find(s=>s.function.name === info.name)?.function.parameters;
           if (schema) {
             invalidCall = {name:info.name, code:info.code, failedActionId:info.actionId,
               shape:describeArguments(schema,info.args), retry:true, revision};
+            if (invalidCall.shape.unchanged === false) {
+              guard.fault({origin:'adapter',reason:'arguments-changed'});
+            }
             if (activeAdvice?.repair?.retry && activeAdvice.repair.name === info.name) activeAdvice.repair.shape = invalidCall.shape;
           }
         } else if (invalidCall?.name === info.name) invalidCall = null;
@@ -845,11 +887,43 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           scrub(redact(info.result)).slice(0, 240) : undefined, info.actionId, info.source);
     }
     async function prepare(options, reason, lastCheck) {
+      reason ||= forced;
+      forced = null;
       const previous = task.progressDiagnostics?.at(-1);
       const broken = previous?.request?.argumentFault;
       if (previous?.cause === 'progress') {
         invalidCall = null;
         if (activeAdvice?.repair) activeAdvice.repair.retry = false;
+      }
+      if (!takeover.modelFailure(previous) || invalidCall?.shape?.unchanged === false) {
+        release('Ошибка среды, транспорта или адаптера');
+        return;
+      }
+      const policy = providers().escalation;
+      let level = takeover.nextLevel(run,task,policy,reason);
+      if (level === 'repair' && !latest()?.repair && !previous?.request?.toolDiagnostic?.tool &&
+          (reason === 'Повтор стратегии' || !previous?.tools?.length) && policy.mode === 'execute') level = 'execute';
+      if (level) {
+        const request = async kind => consult(run,task,reason || (kind === 'repair' ? 'Совет не помог' : 'Проверка и продолжение этапа'),
+          signal,save,options.tools,lastCheck,invalidCall?.shape,kind);
+        let turn = await request(level);
+        if (!turn && level === 'repair' && latest()?.level === 'repair' && latest().invalid && policy.mode === 'execute') {
+          release('Исправление отклонено · смена стратегии');
+          turn = await request('execute');
+        }
+        if (revision !== (run.updates?.length || 0)) throw changedInput();
+        if (turn) {
+          external = turn.event;
+          task.externalAttempts = [...(task.externalAttempts || []),external.key].slice(-20);
+          invalidCall = null;
+          activeAdvice = undefined;
+          settle(run,task,'Совет не помог · внешнее исполнение');
+          save();
+          return turn;
+        }
+        release(run.escalationDecisions?.at(-1)?.status || 'Возврат локальной модели');
+        save();
+        return;
       }
       const pendingAdvice = run.consultations?.findLast(e => e.task === task.id && e.status === 'Ожидает локальной проверки');
       const advice = pendingAdvice || await consult(run, task, reason, signal, save, options.tools, lastCheck, invalidCall?.shape);
@@ -870,6 +944,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       return advice;
     }
     function deliver(messages, options, advice) {
+      if (advice?.reply) return {messages,advised:true,reply:advice.reply};
       const previous = task.progressDiagnostics?.at(-1);
       const broken = previous?.request?.argumentFault;
       const repeatHint = broken && activeAdvice?.status === 'Передано исполнителю' &&
@@ -882,7 +957,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       }
       return {messages,advised};
     }
-    return {observe,prepare,deliver};
+    return {observe,prepare,deliver,recover,release};
   }
 
   function directRecovery({run, save, scope, prompt, policy, schemas, names, signal, delegated, steps}) {
@@ -901,6 +976,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
     let loopRecoveryUsed = false;
     let trace;
     return {
+      recover:feedback.recover,
       recoverLoop() {
         if (loopRecoveryUsed) return false;
         loopRecoveryUsed = strategy = true;
@@ -921,7 +997,8 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         strategy = false;
         let advice;
         try {
-          if (reason || run.progressDiagnostics?.at(-1)?.cause === 'progress' ||
+          if (reason || ['execute','repair'].includes(providers().escalation?.mode) ||
+              run.progressDiagnostics?.at(-1)?.cause === 'progress' ||
               run.consultations?.some(e => e.task === run.id && e.status === 'Ожидает локальной проверки')) {
             advice = await feedback.prepare(options,reason);
           }
@@ -930,6 +1007,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         const turn = feedback.deliver(messages,options,advice);
         trace = {advised:turn.advised};
         guard.request(trace);
+        if (turn.reply) { guard.response('tool-calls'); return turn.reply; }
         return turn.messages;
       },
       response(reply) {
@@ -940,6 +1018,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         guard.response(badToolBatch(reply) ? 'invalid-call' : reply.toolCalls?.length ? 'tool-calls' : reply.finishReason || 'text');
       },
       finish() {
+        feedback.release('Завершение хода · локальная проверка');
         guard.flush();
         const event = run.consultations?.findLast(e=>e.task===run.id && e.status==='Передано исполнителю');
         if (event) settle(run,run,event.repair?.executed ? 'Вызов проверен' : 'Исправление не подтверждено');
@@ -1626,7 +1705,20 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         },
         // The retry without thinking already addresses this cutoff. Do not start a semantic loop recovery for it.
         recoverReasoningStream: false,
-        onRepeatedAction: () => guard.requestRecovery(),
+        verifiedAfterBatch() {
+          const last = run.consultations?.findLast(e=>e.sent && e.task===task.id);
+          if (last?.level !== 'execute' || last.closed || !last.result?.ok || task.discovery ||
+              !progress || revision !== (run.updates?.length || 0)) return false;
+          // This ends only inference. The ordinary stage and integration checks still run.
+          try {
+            const evidence = verify(run,task,{progress},workspacePermissions);
+            if (!evidence.changedFiles.length || !evidence.checks.length) return false;
+          } catch { return false; }
+          feedback.release('Файловые критерии выполнены · передано на проверку этапа');
+          return true;
+        },
+        onRecovery: feedback.recover,
+        onRepeatedAction: () => guard.requestRecovery() || feedback.recover('repeated'),
         onIncomplete(content) {
           try { verify(run, task, { progress, finding: content }, workspacePermissions); }
           catch (error) {
@@ -1681,6 +1773,11 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             // Keep the repair available across stream retries and context compaction.
             // Only a new consultation gets the existing guard allowance.
             const turn = feedback.deliver(messages,options,advice);
+            if (turn.reply) {
+              guard.request({advised:true,external:advice.event.provider,level:advice.event.level});
+              guard.response('tool-calls');
+              return turn.reply;
+            }
             messages = turn.messages;
             const advised = turn.advised;
             const measured = recordsState();
@@ -1752,7 +1849,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         next: task.discovery ? 'Обследуй проект только чтением и верни краткую сводку с точными путями и предложенными критериями.' : task.attempts > 1 ? 'Исправь только указанную ошибку и проверь конкретный артефакт.' : 'Выполни этап.' });
       let result;
       try { result = await agent.run({ prompt }); }
-      finally { try { guard.flush(); } finally { await registry.close().catch(() => {}); } }
+      finally { try { feedback.release('Завершение хода · проверка этапа'); guard.flush(); } finally { await registry.close().catch(() => {}); } }
       signal.throwIfAborted();
       if (!result.ok) throw errorWithUsage(result);
       return { progress, tokens, finding: scrub(redact(result.content || '')).slice(0, 6000) };

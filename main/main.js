@@ -450,7 +450,11 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     const intermediateReplies = [];
     let finalReply = {};
     async function callAgentModel(messages, opts) {
-      if (feedback) messages = await feedback.prepare(messages,opts);
+      if (feedback) {
+        const prepared = await feedback.prepare(messages,opts);
+        if (prepared.toolCalls) return prepared;
+        messages = prepared;
+      }
       return activity.modelCall(async (options) => {
         let timer;
         let draft = {};
@@ -538,7 +542,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       safety: cfg.safety || {},
       limits: { ...cfg.limits, maxAgentSteps: gen.steps, maxToolResultChars: gen.toolChars },
       generation: gen, checkBudgetInTransport: true,
-      onRepeatedAction: feedback?.recoverLoop,
+      onRepeatedAction: feedback?.recoverLoop, onRecovery: feedback?.recover,
       signal: controller.signal,
       // Автоматическое сжатие контекста внутри цикла (ARCHITECTURE.md §4).
       compression: gen.compress ? {
@@ -2549,7 +2553,7 @@ function initDb() {
       },
       tools: (convId, registry, signal, scope, unattended, observe) => workspace.turn(convId, observe).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects(), true, unattended, scope?.sandbox),
       model: {
-        advisor: (convId, signal, used, approve) => delegation?.turn(String(convId), signal, used, approve)
+        advisor: (convId, signal, used, approve, nativeTools) => delegation?.turn(String(convId), signal, used, approve, nativeTools)
           .tools.find(tool => tool.name === 'delegate.ask'),
         providerReady: (id) => delegation?.providers().find((provider) => provider.id === id)?.ready ?? false,
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),

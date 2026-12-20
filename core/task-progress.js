@@ -50,6 +50,7 @@ function progressSnapshot(run) {
   const metrics = run.telemetry || {};
   const ended = !['running', 'planning'].includes(run.status);
   return {
+    localExecutor: run.localExecutor || run.tasks.find(t=>t.status==='running')?.localExecutor,
     escalationDecisions: run.escalationDecisions?.slice(-10),
     consultations: run.consultations?.slice(-20),
     runtimeRevision: run.runtimeRevision, executor: run.executor, lane: run.lane,

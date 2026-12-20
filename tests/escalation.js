@@ -35,7 +35,7 @@ function setup(t, respond, options={}) {
   let store = createStore(path.join(home,'runs.sqlite'));
   const convId = store.createConversation();
   const workspaceId = permissions.add(root);
-  permissions.set(workspaceId,{...granted,terminal:!!options.terminal,share:options.share ?? true});
+  permissions.set(workspaceId,{...granted,takeover:options.takeover,repairCalls:options.repairCalls,terminal:!!options.terminal,share:options.share ?? true});
   permissions.bind(convId,workspaceId);
   if (options.terminal) {
     fs.writeFileSync(path.join(root,'probe.js'),'const ok = true;');
@@ -43,14 +43,16 @@ function setup(t, respond, options={}) {
     const registry = require('../core/tools').buildTools({}, {scope});
     scope.rememberCommand(registry.get('terminal.run').safeCommand(options.terminal).key, 'session');
   }
-  const cfg = validateSettings({...config,escalation:{...config.escalation,...options.policy}});
+  const cfg = validateSettings({...config,maxProviderRequests:options.max || 3,providers:[{...config.providers[0],tools:options.native}],escalation:{...config.escalation,...options.policy}});
   const requests = [];
   const local = [];
   let dialogs = 0;
   const service = createDelegation({file:path.join(home,'providers.sqlite'),settings:()=>cfg,
-    authorize:()=>{dialogs++;return false;},resolve:()=>({...cfg.providers[0],apiKey:'mock'}),
-    client:{async chatComplete(messages){
+    authorize:()=>{dialogs++;return false;},resolve:()=>({...cfg.providers[0],apiKey:'mock',...options.target}),
+    client:{async chatComplete(messages,opts){
       requests.push(messages.at(-1).content);
+      if (options.target) return require('../core/llm').chatComplete(messages,opts);
+      if (requests.length>1 && options.external) return options.external(requests.length,opts);
       if (options.offline) throw new Error('HTTP 503 HIDDEN');
       return {content:'Совет: проверь структуру входа',usage:{total_tokens:57},finishReason:'stop'};
     }}});
@@ -62,7 +64,7 @@ function setup(t, respond, options={}) {
     reasoningSupport:()=>true,templateInfo:()=>({thinking:true}),
     providers:()=>cfg,toolMode:workspace.mode,
     tools:(id,tools,signal,scope,unattended,observe)=>workspace.turn(id,observe).tools(tools,signal,scope,true,true,unattended),
-    model:{advisor:(id,signal,count,approval)=>service.turn(String(id),signal,count,approval).tools.find(t=>t.name==='delegate.ask'),
+    model:{advisor:(id,signal,count,approval,nativeTools)=>service.turn(String(id),signal,count,approval,nativeTools).tools.find(t=>t.name==='delegate.ask'),
       local(messages,opts) {
         const advice = messages.some(m=>m.content?.includes('проверь структуру входа'));
         local.push({advice,stage:!!opts.tools});
@@ -70,7 +72,13 @@ function setup(t, respond, options={}) {
         return respond({opts,messages,advice,stage:!!opts.tools,n:local.filter(x=>x.stage).length,permissions,workspaceId});
       }}});
   let engine = open();
-  return {requests,local,get store(){return store;},convId,workspaceId,root,engine,cfg,permissions,service,async run(){
+  return {requests,local,reopen(snapshot) {
+    store.saveOrchestration(snapshot);
+    store.close();
+    store=createStore(path.join(home,'runs.sqlite'));
+    engine=open();
+    return engine;
+  },get store(){return store;},convId,workspaceId,root,engine,cfg,permissions,service,async run(){
     const initial = await engine.start({level:options.level,signal:new AbortController().signal,convId,workspaceId,root,goal:options.goal || 'Подготовь материалы',config:settings({
       mode:'autonomous',attempts:2,noProgress:3,steps:9,...options.runtime}),providers:[]});
     if (options.restart) {
@@ -438,4 +446,200 @@ test('прямое действие использует журнал задач
   await assert.rejects(delegated.plan('deepseek','проверка'),/лимит/);
   feedback.finish();
   assert.equal(run.consultations[0].status,'Исправление не подтверждено');
+});
+
+const takeoverOptions={takeover:true,max:7,policy:{mode:'execute',budget:6,tokenLimit:90000}};
+const incorrect=n=>({toolCalls:[{id:'bad'+n,name:'fs.write',arguments:{path:'result.txt',unknown:n}}]});
+const response=obj=>({content:JSON.stringify(obj),finishReason:'stop',usage:{total_tokens:68}});
+const repair={name:'fs.write',arguments:{path:'result.txt',content:'verified'}};
+const localTurns=({stage,n})=>!stage ? plan : n<=3 ? incorrect(n) : {content:'Готово'};
+
+test('консультация → внешняя правка → штатная запись → локальная проверка',async t=>{
+  const f=setup(t,localTurns,{...takeoverOptions,repairCalls:true,takeover:false,
+    policy:{...takeoverOptions.policy,mode:'repair'},external:()=>response(repair)});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify([run.consultations,run.errors]));
+  assert.equal(f.requests.length,2);
+  assert.equal(run.providerTokens,125);
+  assert.equal(run.consultations[1].result.ok,true);
+  assert.match(run.consultations[1].closed,/проверка/);
+  assert.equal(fs.readFileSync(path.join(f.root,'result.txt'),'utf8'),'verified');
+});
+
+test('исполнитель получает результаты и меняет инструмент, контекст ограничен, журнал переживает открытие БД',async t=>{
+  const calls=[{name:'fs.write',arguments:{}},{name:'fs.read',arguments:{path:'source.txt'}},repair];
+  const f=setup(t,localTurns,{...takeoverOptions,external:()=>response(calls.shift()),restart:true});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify([run.consultations,run.errors]));
+  assert.deepEqual(run.consultations.map(e=>e.level),['advice','repair','execute','execute']);
+  assert.match(f.requests[3],/"fs.read",true/);
+  assert.doesNotMatch(f.requests.join(''),/HIDDEN|credentials.txt/);
+  assert.equal(run.tasks[0].actions.filter(a=>a.name==='fs.write'&&a.state==='completed').length,1);
+  assert.equal(f.store.getOrchestration(f.convId).consultations[3].result.ok,true);
+  assert.equal(f.local.filter(c=>c.stage).length,3);
+  assert.equal(run.consultations.at(-1).outcome,'Этап проверен');
+});
+
+for (const overrides of [{takeover:false},{policy:{...takeoverOptions.policy,budget:1}},
+  {max:1},{policy:{...takeoverOptions.policy,tokenLimit:20}},{offline:true},{policyMode:'deny'}]) {
+  test('нет передачи управления без допуска или бюджета '+JSON.stringify(overrides), async t=>{
+    const f=setup(t,({stage,n})=>!stage ? plan : n<=3 ? incorrect(n) : n===4 ? write('verified') : {content:'Готово'},
+      {...takeoverOptions,...overrides});
+    const run=await f.run();
+    assert.equal(run.status,'done',JSON.stringify(run.errors));
+    assert.ok(f.requests.length<=1);
+    assert.ok(run.escalationDecisions.length);
+    assert.equal(f.store.getOrchestration(f.convId).status,'done');
+  });
+}
+
+test('запрещённое предложение исполнителя не исполняется и не повышает права',async t=>{
+  const f=setup(t,({stage,n})=>!stage ? plan : n<=3 ? incorrect(n) : n===4 ? write('verified') : {content:'Готово'},
+    {...takeoverOptions,external:()=>response({name:'fs.delete',arguments:{path:'source.txt'}})});
+  const run=await f.run();
+  assert.equal(run.status,'done');
+  assert.equal(f.requests.length,3);
+  assert.ok(run.consultations[2].invalid);
+  assert.equal(fs.readFileSync(path.join(f.root,'source.txt'),'utf8'),'input = 42');
+  assert.ok(!run.tasks[0].actions.some(a=>a.name==='fs.delete'));
+});
+
+test('SSE llama → неверные аргументы → совет HTTPS → нативный tool_call → журнал → проверка',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'takeover-'));
+  const cert=path.join(dir,'cert.pem'), key=path.join(dir,'key.pem');
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  require('node:child_process').execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1',
+    '-subj','/CN=Test','-addext','subjectAltName=IP:127.0.0.1','-keyout',key,'-out',cert],{stdio:'ignore'});
+  const ca=fs.readFileSync(cert);
+  const external=[], requests=[];
+  const provider=require('node:https').createServer({cert:ca,key:fs.readFileSync(key)},async(req,res)=>{
+    const chunks=[];
+    for await(const chunk of req) chunks.push(chunk);
+    const body=JSON.parse(Buffer.concat(chunks));
+    external.push(body);
+    const message=body.tools?{content:null,tool_calls:[{id:'one',type:'function',function:{
+      name:body.tools[0].function.name,arguments:JSON.stringify(repair.arguments)}}]}:{content:'Проверь схему и исправь вызов'};
+    res.end(JSON.stringify({choices:[{message,finish_reason:body.tools?'tool_calls':'stop'}],usage:{total_tokens:90}}));
+  });
+  const server=require('node:http').createServer(async(req,res)=>{
+    const chunks=[];
+    for await(const chunk of req) chunks.push(chunk);
+    const n=requests.push(JSON.parse(Buffer.concat(chunks)));
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    const frame=(delta,finish_reason)=>res.write('data: '+JSON.stringify({choices:[{delta,finish_reason}]})+'\n\n');
+    if(n===4) frame({content:'Проверено'},'stop');
+    else {
+      frame({reasoning_content:'HIDDEN'});
+      frame({tool_calls:[{index:0,id:'call-'+n,function:{name:'fs.write',arguments:'{"path":'}}]});
+      frame({tool_calls:[{index:0,function:{arguments:'"result.txt"}'}}]},'tool_calls');
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  for (const s of [server,provider]) {
+    s.listen(0,'127.0.0.1');
+    await require('node:events').once(s,'listening');
+    t.after(()=>s.close());
+  }
+  const engine=require('../core/config').getConfig().engine, old={...engine};
+  t.after(()=>Object.assign(engine,old));
+  Object.assign(engine,{host:'127.0.0.1',port:server.address().port,backend:'llama'});
+  const f=setup(t,()=>plan,{...takeoverOptions,stream:true,native:true,
+    target:{url:'https://127.0.0.1:'+provider.address().port+'/v1',ca}});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify([run.errors,run.consultations]));
+  assert.equal(external.length,2);
+  assert.equal(external[1].tools.length,1);
+  assert.match(external[1].tools[0].function.name,/^tool_/);
+  assert.match(f.requests[0],/"unchanged":true/);
+  assert.match(f.requests[0],/SSE, фрагментов 2/);
+  assert.doesNotMatch(JSON.stringify(external),/HIDDEN/);
+  assert.equal(requests.length,4);
+  assert.equal(run.consultations.at(-1).result.ok,true);
+});
+
+test('прерванная передача после записи не повторяет действие и не расходует запрос повторно',async t=>{
+  let snapshot;
+  const f=setup(t,ctx=>{
+    if(ctx.stage && ctx.n===4) snapshot=f.store.getOrchestration(f.convId);
+    return localTurns(ctx);
+  },{...takeoverOptions,external:()=>response(repair)});
+  const first=await f.run();
+  assert.equal(first.status,'done');
+  assert.equal(snapshot.status,'running');
+  const before=fs.statSync(path.join(f.root,'result.txt')).mtimeMs;
+  const reopened=f.reopen(snapshot);
+  assert.equal(reopened.get(f.convId).status,'paused');
+  const run=await reopened.resume(f.convId);
+  assert.equal(run.status,'done',JSON.stringify(run.errors));
+  assert.equal(f.requests.length,2);
+  assert.equal(fs.statSync(path.join(f.root,'result.txt')).mtimeMs,before);
+  assert.equal(run.tasks[0].actions.filter(a=>a.name==='fs.write'&&a.state==='completed').length,1);
+});
+
+test('авария адаптера исключает внешнее исполнение, расходы ограничены до отправки',async t=>{
+  const f=setup(t,({stage,n})=>!stage?plan:n<=2?{finishReason:'incomplete-tool-call',
+    argumentFault:{origin:'adapter',reason:'missing-arguments'}}:write('verified'),takeoverOptions);
+  await f.run();
+  assert.equal(f.requests.length,0);
+  const g=setup(t,localTurns,{...takeoverOptions,policy:{...takeoverOptions.policy,price:50,costLimit:0.0001}});
+  await g.run();
+  assert.equal(g.requests.length,0);
+  assert.ok(g.store.getOrchestration(g.convId).escalationDecisions.some(e=>/денежный/.test(e.status)));
+});
+
+test('семантический цикл без вызова → совет → другая стратегия → подтверждённый результат',async t=>{
+  const f=setup(t,({stage,n})=>!stage?plan:{content:'Продолжаю анализ',
+    reasoning:n%2 ? 'Переменная window исчезла при смене вкладки, нужно заново собрать результаты.' :
+      'После навигации контекст страницы уничтожен, JavaScript variable missing, возможно повторить сбор.'},
+    {...takeoverOptions,external:()=>response(repair)});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify([run.consultations,run.errors]));
+  assert.equal(f.requests.length,2);
+  assert.equal(run.consultations.at(-1).level,'execute');
+  assert.ok(run.tasks[0].strategyRecovery);
+  assert.equal(fs.readFileSync(path.join(f.root,'result.txt'),'utf8'),'verified');
+});
+
+test('неполная партия → исчерпание локального исправления → совет и правка в той же попытке',async t=>{
+  const bad={finishReason:'incomplete-tool-call',argumentFault:{origin:'SSE',reason:'invalid-object'},
+    toolDiagnostic:{tool:'fs.write',finish:'tool_calls'}};
+  const f=setup(t,({stage,n})=>!stage?plan:n<=3?bad:{content:'Готово'},
+    {...takeoverOptions,external:()=>response(repair)});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify([run.consultations,run.errors]));
+  assert.equal(run.tasks[0].attempts,1);
+  assert.equal(f.requests.length,2);
+  assert.equal(run.consultations[1].level,'repair');
+});
+
+test('смена прав во время передачи блокирует предложение до вызова',async t=>{
+  const f=setup(t,({stage,n})=>!stage?plan:n<=3?incorrect(n):n===4?write('verified'):{content:'Готово'},
+    {...takeoverOptions,external:()=>{
+      f.permissions.set(f.workspaceId,granted);
+      return response({name:'fs.write',arguments:{path:'result.txt',content:'WRONG'}});
+    }});
+  const run=await f.run();
+  assert.equal(run.status,'done');
+  assert.equal(run.tasks[0].actions.filter(a=>a.name==='fs.write'&&a.state==='completed').length,1);
+  assert.equal(run.consultations.filter(e=>e.result).length,0);
+});
+
+test('после возврата локальный повтор уже выполненной записи не доходит до диспетчера',async t=>{
+  const f=setup(t,({stage,n})=>!stage?plan:n<=3?incorrect(n):n===4?write('verified'):{content:'Готово'},
+    {...takeoverOptions,external:()=>response(repair)});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify(run.errors));
+  const actions=run.tasks[0].actions.filter(a=>a.name==='fs.write'&&a.state==='completed');
+  assert.equal(actions.length,1);
+  assert.equal(actions[0].executor,'deepseek');
+});
+
+test('исполнитель недоступен после совета, локальная альтернатива сохраняет результаты',async t=>{
+  const f=setup(t,({stage,n})=>!stage?plan:n<=3?incorrect(n):n===4?write('verified'):{content:'Готово'},
+    {...takeoverOptions,external:()=>{throw new Error('HTTP 503');}});
+  const run=await f.run();
+  assert.equal(run.status,'done');
+  assert.equal(f.requests.length,2);
+  assert.match(run.consultations.at(-1).status,/503/);
+  assert.equal(run.providerRequests,2);
 });

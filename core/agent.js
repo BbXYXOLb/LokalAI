@@ -262,7 +262,7 @@ function createAgent(opts = {}) {
       receiveUpdates();
       const schemas = (await tools.openai()).filter(s => !runtimeFailures.has(s.function.name));
       if (strategies?.needsRecovery() && !pendingApproval) {
-        if (!recoverStrategy('tool-strategy', schemas)) {
+        if (!recoverStrategy('tool-strategy', schemas) && !opts.onRecovery?.('semantic')) {
           return finish(lastContent, 'semantic-loop', Object.assign(new Error('Безрезультатная стратегия повторилась после восстановления'), { code: 'SEMANTIC_LOOP' }));
         }
       }
@@ -347,6 +347,10 @@ function createAgent(opts = {}) {
               sendStep({ kind: 'retry', step: llmCalls, attempt: retries, error: 'Неполные или некорректные аргументы инструмента' });
               continue;
             }
+            if (generation?.repairJson && llmCalls < maxAgentSteps && opts.onRecovery?.('arguments',res)) {
+              repair = true;
+              continue;
+            }
             return finish(lastContent, 'llm-error', Object.assign(new Error('Некорректные или незавершённые аргументы инструмента'), {code:'LLM_TOOL_ARGUMENTS'}));
           }
           if (generation && res.finishReason !== 'length' && !res.content?.trim() && !res.toolCalls?.length) {
@@ -388,10 +392,10 @@ function createAgent(opts = {}) {
       const toolCalls = Array.isArray(res.toolCalls) ? res.toolCalls : null;
       const nextAction = !toolCalls?.length && res.finishReason !== 'length' && !pendingApproval && llmCalls < maxAgentSteps
         ? opts.onIncomplete?.(res.content || '') : null;
-      if (strategies && !pendingApproval && (!toolCalls?.length && (!opts.onIncomplete || nextAction) || strategies.needsRecovery()) &&
+      if (strategies && !res.externalTurn && !pendingApproval && (!toolCalls?.length && (!opts.onIncomplete || nextAction) || strategies.needsRecovery()) &&
           (strategies.needsRecovery() || strategies.reasoning(res.reasoning || res.content))) {
         const origin = strategies.needsRecovery() ? 'tool-strategy' : 'model-reasoning';
-        if (recoverStrategy(origin, schemas)) continue agentLoop;
+        if (recoverStrategy(origin, schemas) || opts.onRecovery?.('semantic')) continue agentLoop;
         const error = Object.assign(new Error('Стратегия повторяется без новых данных. Проверьте сохранённые результаты и ограничения инструментов.'), { code: 'SEMANTIC_LOOP' });
         return finish(lastContent, 'semantic-loop', error);
       }
@@ -457,7 +461,7 @@ function createAgent(opts = {}) {
         }
         const started = Date.now();
         let call;
-        const action = journal?.begin(name,args);
+        const action = journal?.begin(name,args,res.externalTurn);
         try {
           if (action?.refusal) call = action.refusal;
           else if (runtimeFailures.has(name)) {
@@ -584,6 +588,7 @@ function createAgent(opts = {}) {
           }
         }
       }
+      if (!pendingApproval && !uncertain && !signal?.aborted && opts.verifiedAfterBatch?.()) return finish('', 'done');
     }
     } catch (e) {
       // Неожидаленная ошибка ВНУТРИ цикла (сжатие, оценка токенов,

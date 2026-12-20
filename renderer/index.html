@@ -225,10 +225,18 @@
             <input type="number" id="model-request-limit" min="1" max="20" required>
             <fieldset>
               <legend>Помощь внешней модели в автономном проекте</legend>
-              <label><input id="escalate-enabled" type="checkbox"> Разрешаю автоматические консультации без отдельных подтверждений</label>
+              <label>Автоматическая помощь внешней модели без отдельных подтверждений
+                <select id="escalate-mode"><option value="off">Выключено</option><option value="advice">Только консультации</option>
+                  <option value="repair">Консультации и исправление вызовов инструментов</option><option value="execute">Полная адаптивная передача управления</option></select>
+              </label>
+              <p class="muted">Для исправлений и исполнения дайте отдельное право в разделе «Проекты». Для полного перехода оставьте не менее трёх запросов в обоих бюджетах. Обмен ограничен выбранными данными. Для исполнения разрешите передачу цели или фрагментов. Ответ проверяет LokalAI.</p>
+              <label>Лимит расходов на помощь в токенах за задачу <input type="number" min="1" max="1000000" id="escalate-tokens" required></label>
+              <label>Предельная цена за миллион токенов, включая вывод <input type="number" step="any" min="0" id="escalate-price"></label>
+              <label>Лимит расходов в валюте указанной цены <input type="number" step="any" min="0" id="escalate-cost"></label>
+              <p class="muted">Для денежного ограничения заполните оба поля. Оценка по вашей ставке включает резерв до ответа. Для профиля с поддержкой tool_calls можно указать "tools": true в JSON провайдера.</p>
               <p class="muted">Требуются разрешения на фоновое выполнение и консультации, роль координатора, включённое делегирование, право передачи для всех папок чата и разрешение delegate.ask. Уровень мышления не меняет права проекта. Каждая консультация входит в общий лимит внешних запросов. Совет проверяет локальный исполнитель.</p>
               <label for="escalate-provider">Профиль консультанта</label><select id="escalate-provider"></select>
-              <label for="escalate-budget">Консультаций на проект</label><input id="escalate-budget" type="number" min="1" max="20" required>
+              <label for="escalate-budget">Внешних запросов помощи на задачу</label><input id="escalate-budget" type="number" min="1" max="20" required>
               <label for="escalate-threshold">Чувствительность</label><select id="escalate-threshold">
                 <option value="1">Высокая · после первой ошибки</option><option value="2">Обычная · после двух</option><option value="3">Низкая · после трёх</option>
               </select>

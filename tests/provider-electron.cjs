@@ -213,7 +213,7 @@ async function main() {
     assert.ok(history.diagnostics.some(({ phase, httpStatus }) => phase === 'external-planner' && httpStatus === 503));
     assert.doesNotMatch(JSON.stringify(history.diagnostics), /DO_NOT_EXPORT_THIS_PROVIDER_BODY/);
     await page.getByRole('button', {name:'Модели',exact:true}).click();
-    await page.locator('#escalate-enabled').check();
+    await page.locator('#escalate-mode').selectOption('advice');
     await page.locator('#escalate-provider').selectOption('deepseek');
     await page.locator('#escalate-budget').fill('1');
     await page.locator('#model-settings button[type=submit]').click();

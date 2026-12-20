@@ -107,13 +107,25 @@ window.TaskProgress = (() => {
       }
       base.append(item);
     }
+    if (progress.consultations?.length) {
+      const active = progress.consultations.filter(e=>e.sent && e.level && e.level !== 'advice' &&
+        !e.failed && !e.closed && progress.status === 'running' &&
+        !progress.consultations.some(newer=>newer.task === e.task && newer.sent && newer.at > e.at));
+      base.append(node('p','Исполнитель · ' + (active.map(e=>e.provider+' / '+e.model).join(', ') || progress.localExecutor || 'локальная модель')));
+    }
     for (const entry of (progress.consultations || []).slice(-5).reverse()) {
       const item = node('details');
       item.dataset.stage = 'consult-' + entry.at;
       item.open = opened.has(item.dataset.stage);
-      item.append(node('summary', 'Консультация · ' + entry.reason + ' · ' + entry.status));
+      const role = {repair:'Исправление вызова',execute:'Внешнее исполнение'}[entry.level] || 'Консультация';
+      item.append(node('summary', role + ' · ' + entry.reason + ' · ' + entry.status));
+      if (entry.tool) item.append(node('p', entry.tool + ' · ' + (entry.result?.code || entry.status)));
+      if (entry.outcome) item.append(node('p',entry.outcome));
+      if (entry.closed) item.append(node('p','Возврат управления · ' + entry.closed));
       item.append(node('p', (entry.task || 'План') + ' · ' + entry.provider + ' · ' + (entry.model || '—') +
         ' · токенов ' + (entry.tokens ?? 'нет данных')));
+      if (entry.price) item.append(node('p','Оценка расходов · ' +
+        ((entry.tokens ?? entry.reserve) * entry.price / 1e6).toFixed(6)));
       if (entry.repair) item.append(node('p', entry.repair.name + ' · ' +
         (entry.repair.executed ? 'Вызов выполнен' : 'Исполнение не подтверждено') + ' · ' + entry.repair.code));
       if (entry.recommendation) item.append(node('p', entry.recommendation));
