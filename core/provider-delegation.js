@@ -266,6 +266,8 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
           instruction: 'Верни только JSON указанной в запросе формы. При адресном исправлении верни только объект field и value.' });
       },
       count: () => count,
+      // Automatic consultations and explicit delegate calls share one ceiling.
+      syncCount(used) { if (Number.isSafeInteger(used)) count = Math.max(count,used); },
       takeUpdates: () => db.prepare(`SELECT id AS task_id, provider, status FROM provider_tasks
         WHERE scope = ? AND notified = 0 AND finished IS NOT NULL ORDER BY finished LIMIT 20`).all(scope),
       ackUpdates(ids) {

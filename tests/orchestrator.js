@@ -22,7 +22,7 @@ const advice = (id) => step(id, [], { model: 'deepseek', files: [], artifacts: [
 
 test('маршрутизация, проверка схемы плана, лимиты и зависимости', () => {
   const limits = settings({ mode: 'auto', maxTasks: 3 });
-  assert.equal(shouldPlan('agent', 'Заверши разработку приложения'), false);
+  assert.equal(shouldPlan('agent', 'Заверши разработку приложения'), true);
   assert.equal(shouldPlan('auto', 'Заверши разработку приложения для создания конспектов лекций'), true);
   assert.equal(shouldPlan('auto', 'Что такое OCR?'), false);
   assert.equal(shouldPlan('project', 'Привет'), false);

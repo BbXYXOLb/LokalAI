@@ -39,9 +39,9 @@ async function main() {
       }));
       let current = 1;
       let resolveTurn;
-      let settings = { profile: 'normal', custom: generation.defaults };
+      let settings = { level: 'standard', custom: generation.defaults };
       const generationResponse = () => ({ ok: true, settings, fields: generation.fields,
-        presets: generation.presets, actual: 131072, effective: { threshold: 104448, input: 122880, output: 8192 } });
+        levels: generation.levels, actual: 131072, effective: { threshold: 104448, input: 122880, output: 8192 } });
       const items = [{ id: 1, title: 'Длинный диалог' }, { id: 2, title: 'Новый диалог' }];
       const empty = ['tasks:list', 'memory:list', 'workspace:logs'];
       const emit = window.emitIPC = (channel, data) => listeners[channel]?.forEach((listener) => listener(data));
@@ -50,8 +50,8 @@ async function main() {
         async invoke(channel, payload) {
           calls.push([channel, payload]);
           if (channel === 'generation:get') return generationResponse();
-          if (channel === 'generation:profile') {
-            settings = { ...settings, profile: payload };
+          if (channel === 'generation:level') {
+            settings = { ...settings, level: payload };
             return generationResponse();
           }
           if (channel === 'generation:save') {
@@ -70,7 +70,6 @@ async function main() {
           if (channel === 'workspace:projects') return ['demo'];
           if (channel === 'workspace:automation') return { ok: true, enabled: false };
           if (channel === 'workspace:tools') return [{ name: 'fs.read', description: 'Чтение файла', mode: 'confirm' }];
-          if (channel === 'agent:limits') return { maxAgentSteps: 100 };
           if (channel === 'chat:send' || channel === 'agent:continue') return new Promise((resolve) => { resolveTurn = resolve; });
           return { ok: true };
         },
@@ -80,7 +79,7 @@ async function main() {
         },
         send(channel) { calls.push([channel]); },
       };
-    }, { defaults: generation.defaults, fields: generation.fields, presets: generation.presets });
+    }, { defaults: generation.defaults, fields: generation.fields, levels: generation.levels });
     await page.goto('http://127.0.0.1:' + server.address().port + '/renderer/index.html');
     await page.getByRole('heading', { name: 'Длинный диалог' }).waitFor();
     await page.getByText('Сообщение 1799', { exact: false }).waitFor();
@@ -106,14 +105,14 @@ async function main() {
     await page.locator('#generation-fields [name="output"]').press('Tab');
     await page.locator('#generation-form').getByRole('button', { name: 'Сохранить', exact: true }).click();
     await page.getByText('Настройки сохранены', { exact: true }).waitFor();
-    assert.equal(await page.locator('#generation-profile').inputValue(), 'custom');
+    assert.equal(await page.locator('#generation-profile').count(),0);
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
-    await page.locator('#generation-chat-profile').selectOption('coding');
+    await page.locator('#thinking-level').selectOption('deep');
     await page.locator('#input').fill('Составь ответ');
     await page.locator('#btn-send').click();
     const payload = await page.evaluate(() => window.ipcCalls.find(([name]) => name === 'chat:send')[1]);
     assert.match(payload.messages.at(-1).content, /Данные файла/);
-    assert.equal(payload.profile, 'coding');
+    assert.equal(payload.level, 'deep');
     assert.equal(payload.attachments[0].name, 'образец.png');
     await page.getByRole('img', { name: 'образец.png' }).waitFor();
     await page.evaluate(() => {

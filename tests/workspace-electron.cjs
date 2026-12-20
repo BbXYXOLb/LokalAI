@@ -159,7 +159,7 @@ async function main() {
       name: 'fixture.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4\nfixture'),
     });
     await page.getByRole('button', { name: 'Убрать fixture.pdf' }).waitFor();
-    await page.locator('#generation-chat-profile').selectOption('custom');
+    await page.locator('#thinking-level').selectOption('standard');
     await page.locator('#input').fill('Покажи список файлов');
     await page.locator('#btn-send').click();
     await page.getByRole('heading', { name: 'Готово', exact: true }).waitFor();
@@ -202,7 +202,7 @@ async function main() {
     const browserSettings = await page.evaluate(() => window.api.invoke('browser:settings'));
     assert.deepEqual(browserSettings.settings, { mode: 'user', channel: 'port', port: 9322 });
     const restoredGeneration = await page.evaluate(() => window.api.invoke('generation:get'));
-    assert.equal(restoredGeneration.settings.profile, 'custom');
+    assert.equal(restoredGeneration.settings.level, 'standard');
     assert.equal(restoredGeneration.settings.custom.output, 768);
     const restoredSettings = await page.evaluate(() => window.api.invoke('models:settings'));
     assert.deepEqual(restoredSettings.settings.workers, [{ id: 'summarizer', provider: 'deepseek', kinds: ['summarize'] }]);

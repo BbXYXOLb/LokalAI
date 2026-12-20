@@ -45,7 +45,6 @@
         <button data-page="memory" data-icon="memory">Память</button>
         <button data-page="tools" data-icon="tools">Инструменты</button>
         <button data-page="telegram" data-icon="send">Telegram</button>
-        <button data-page="agents" data-icon="agent">Агенты</button>
         <button data-page="providers" data-icon="cloud">Модели</button>
         <button data-page="logs" data-icon="logs">Журналы</button>
         <button data-page="settings" data-icon="settings">Настройки</button>
@@ -107,7 +106,7 @@
             <div class="composer-actions">
               <input id="file-input" type="file" accept=".txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.ini,.py,.js,.css,.html,.png,.jpg,.jpeg,.docx,.doc,.odt,.rtf,.pptx,.ppt,.odp,.pdf,.pages,.xlsx,.xls,.ods,.odg" multiple hidden>
               <button id="attach" class="text-button" type="button" data-icon="clip">Прикрепить</button>
-              <span class="composer-spacer"></span><select id="generation-chat-profile" aria-label="Профиль генерации" hidden></select>
+              <span class="composer-spacer"></span><label class="thinking-control" hidden>Мышление <select id="thinking-level" aria-label="Уровень мышления"></select></label>
               <button id="btn-continue" hidden data-icon="play">Продолжить</button>
               <button id="btn-clarify" type="button" hidden>Уточнить задачу</button>
               <button id="btn-abort" hidden data-icon="stop">Стоп</button>
@@ -157,7 +156,8 @@
         <div class="page-content">
           <form id="orchestration-settings" class="card settings-card">
             <h2>Планирование и оркестрация</h2>
-            <label for="orchestration-mode">Режим выполнения проекта</label><select id="orchestration-mode" name="mode"><option value="agent">Обычный агент</option><option value="auto">Автоматический</option><option value="project">Проектный</option><option value="autonomous">Полностью автономный</option></select>
+            <label><input id="background-execution" type="checkbox"> Разрешить фоновое выполнение без диалогов подтверждения</label>
+            <small>Агент автоматически планирует сложные задачи. В фоне действуют только выданные разрешения. Если их недостаточно, агент сохранит прогресс.</small>
             <p id="orchestration-workspace" hidden></p>
             <label for="orchestration-planner">Планировщик</label><select id="orchestration-planner" name="planner"></select>
             <label>Ограничения проекта <textarea name="constraints" rows="2" maxlength="4000"></textarea></label>
@@ -211,10 +211,6 @@
           </article>
         </div>
       </section>
-      <section id="page-agents" class="page collection-page" hidden>
-        <div class="section-heading"><h1>Агенты</h1></div>
-        <div class="page-content"><article class="card settings-card"><h2>Локальный агент</h2><label>Лимит запросов к модели за один ход <select id="agent-limits" aria-label="Лимит шагов агента"><option>25</option><option>50</option><option>100</option><option>150</option><option>200</option></select></label></article></div>
-      </section>
       <section id="page-providers" class="page collection-page" hidden>
         <div class="section-heading"><h1>Модели и делегирование</h1></div>
         <div class="page-content">
@@ -230,7 +226,7 @@
             <fieldset>
               <legend>Помощь внешней модели в автономном проекте</legend>
               <label><input id="escalate-enabled" type="checkbox"> Разрешаю автоматические консультации без отдельных подтверждений</label>
-              <p class="muted">Требуется полностью автономный режим проекта, роль координатора, включённое делегирование, право передачи для всех папок чата и разрешение delegate.ask. Профиль генерации не меняет режим проекта. Каждая консультация входит в общий лимит внешних запросов. Совет проверяет локальный исполнитель.</p>
+              <p class="muted">Требуются разрешения на фоновое выполнение и консультации, роль координатора, включённое делегирование, право передачи для всех папок чата и разрешение delegate.ask. Уровень мышления не меняет права проекта. Каждая консультация входит в общий лимит внешних запросов. Совет проверяет локальный исполнитель.</p>
               <label for="escalate-provider">Профиль консультанта</label><select id="escalate-provider"></select>
               <label for="escalate-budget">Консультаций на проект</label><input id="escalate-budget" type="number" min="1" max="20" required>
               <label for="escalate-threshold">Чувствительность</label><select id="escalate-threshold">
@@ -279,9 +275,7 @@
           <p id="generation-capacity"></p>
           <p class="muted">Размер слота задаётся при запуске llama-server. Для его изменения требуется перезапуск двигателя вне LokalAI. Остальные настройки применяются к следующему запросу.</p>
           <form id="generation-form">
-            <label for="generation-profile">Активный профиль</label>
-            <select id="generation-profile"></select>
-            <p class="muted">Изменения полей сохраняются в пользовательский профиль.</p>
+            <p class="muted">Общие лимиты для всех уровней мышления. Уровень выбирается в чате.</p>
             <div id="generation-fields"></div>
             <div class="button-row"><button type="submit">Сохранить</button><button type="button" id="generation-reset">Сбросить настройки</button></div>
             <p id="generation-status" role="status"></p>
@@ -321,12 +315,12 @@
           </form>
           <form id="intent-settings" class="card settings-card">
             <h2>Интерпретация задачи</h2>
-            <label>Глобальный режим <select name="global">
-              <option value="direct">Прямой</option><option value="auto">Автоматический</option>
+            <label>Подготовка ТЗ для сложных задач <select name="global">
+              <option value="direct">План без черновика ТЗ</option><option value="auto">Автоматический</option>
               <option value="review">Согласование задания</option><option value="collaborate">Совместное планирование</option>
             </select></label>
-            <label id="intent-project-label">Режим активного проекта <select name="project">
-              <option value="">Использовать глобальный</option><option value="direct">Прямой</option>
+            <label id="intent-project-label">ТЗ для активного проекта <select name="project">
+              <option value="">Использовать глобальный</option><option value="direct">План без черновика ТЗ</option>
               <option value="auto">Автоматический</option><option value="review">Согласование задания</option>
               <option value="collaborate">Совместное планирование</option>
             </select></label>

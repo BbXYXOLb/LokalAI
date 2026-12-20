@@ -118,6 +118,7 @@ async function main() {
     await fs.symlink(path.join(root, 'node_modules'), path.join(dir, 'node_modules'), 'junction');
     const configFile = path.join(dir, 'config', 'config.json');
     const config = JSON.parse(await fs.readFile(configFile));
+    config.intent = {mode:'direct'}; // Test the planner independently of brief compilation.
     Object.assign(config.engine, { autoStart: false, mode: 'llama', modelId: 'local-mock', port: local });
     await fs.writeFile(configFile, JSON.stringify(config));
     await fs.mkdir(path.join(dir, 'data'));
@@ -162,7 +163,7 @@ async function main() {
     await page.getByText(/Запросов 3 · Токенов 36/).waitFor();
     assert.equal(providerRequests[2].messages.at(-1).content, 'Текст из панели');
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
-    await page.locator('#generation-chat-profile').selectOption('coding');
+    await page.locator('#thinking-level').selectOption('deep');
     const delegationStart = localRequests.length;
     await send('@local Запусти задачи');
     await page.getByText('Локальная модель продолжила работу').waitFor();
@@ -171,7 +172,7 @@ async function main() {
     await active.nth(1).waitFor();
     const delegationRequests = localRequests.slice(delegationStart);
     assert.equal(delegationRequests.length, 2);
-    assert.ok(delegationRequests.every(({ temperature, max_tokens }) => temperature === 0.25 && max_tokens === 8192));
+    assert.ok(delegationRequests.every(({ temperature, max_tokens }) => temperature === config.generation.custom.temperature && max_tokens === 8192));
     const tools = delegationRequests.at(-1).messages.filter(({ role }) => role === 'tool');
     const first = JSON.parse(tools[0].content).result.task_id;
     const second = JSON.parse(tools[1].content).result.task_id;

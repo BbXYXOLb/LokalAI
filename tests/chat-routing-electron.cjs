@@ -122,7 +122,7 @@ async function main() {
     });
     await page.locator('#btn-conv-new').click();
     await page.getByText('Чем помочь?').waitFor();
-    await page.locator('#generation-chat-profile').selectOption('normal');
+    await page.locator('#thinking-level').selectOption('standard');
     const first = await send(simple, false);
     assert.deepEqual(first.map(call => call.kind), ['chat','chat']);
     assert.ok(first[0].msg.tools.some(tool => tool.function.name === 'fs.write'));
@@ -140,7 +140,10 @@ async function main() {
     const restored = await page.evaluate(() => window.api.invoke('app:ready'));
     assert.ok(restored.diagnostics.some(item => item.id === report.id && item.response === malformed));
 
-    for (const mode of ['agent', 'auto', 'project', 'autonomous']) {
+    const levels = ['fast','standard','deep','maximum'];
+    assert.deepEqual(await page.locator('#thinking-level option').evaluateAll(nodes=>nodes.map(n=>n.value)),levels);
+    for (const [i,mode] of ['agent', 'auto', 'project', 'autonomous'].entries()) {
+      await page.locator('#thinking-level').selectOption(levels[i]);
       for (const intent of ['direct', 'auto', 'review', 'collaborate']) {
         for (const [location, id] of [['sandbox', ''], ['external', registered[0]], ['missing', registered[1]]]) {
           const prefs = await page.evaluate(async ({ mode, intent }) => {
@@ -175,15 +178,16 @@ async function main() {
               assert.match(calls.at(-1).msg.messages.at(-1).content, /"ok":true/);
             }
           }
-          const error = location === 'missing' && mode !== 'agent' ? 'Рабочая директория проекта отсутствует' : undefined;
+          const error = location === 'missing' ? 'Рабочая директория проекта отсутствует' : undefined;
           const calls = await send('Разработай приложение', review, error);
-          const expected = mode === 'agent' ? ['chat'] : error ? [] : ['plan', 'stage', 'stage'];
+          const expected = error ? [] : ['plan', 'stage', 'stage'];
           assert.deepEqual(calls.map(({ kind }) => kind), [...(intent === 'direct' ? [] : ['intent']), ...expected], tag);
           if (error) {
             const state = await page.evaluate(() => window.api.invoke('app:ready'));
             assert.ok(state.diagnostics.some(({ code }) => code === 'WORKSPACE_MISSING'), tag);
-          } else if (mode !== 'agent') {
+          } else {
             const { run } = await page.evaluate(() => window.api.invoke('project:plan'));
+            assert.equal(run.level,levels[i]);
             assert.ok(run.workspaceId);
             if (location === 'sandbox') assert.equal(path.dirname(run.root), sandbox);
             else assert.equal(run.root, external);

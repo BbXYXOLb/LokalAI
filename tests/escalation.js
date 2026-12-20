@@ -32,7 +32,7 @@ function setup(t, respond, options={}) {
     fs.writeFileSync(path.join(root,file),content);
   }
   const permissions = createWorkspacePermissions(path.join(home,'policy.json'));
-  const store = createStore(path.join(home,'runs.sqlite'));
+  let store = createStore(path.join(home,'runs.sqlite'));
   const convId = store.createConversation();
   const workspaceId = permissions.add(root);
   permissions.set(workspaceId,{...granted,terminal:!!options.terminal,share:options.share ?? true});
@@ -56,9 +56,10 @@ function setup(t, respond, options={}) {
     }}});
   t.after(async()=>{assert.equal(dialogs,0);await service.stop();store.close();fs.rmSync(home,{recursive:true,force:true});});
   const policyPath = path.join(home,'tools.json');
-  fs.writeFileSync(policyPath,JSON.stringify({'terminal.run':'allow','fs.read':options.readMode || 'allow','fs.write':'allow','delegate.ask':options.policyMode || 'allow'}));
+  fs.writeFileSync(policyPath,JSON.stringify({'fs.edit':'allow','terminal.run':'allow','fs.read':options.readMode || 'allow','fs.write':'allow','delegate.ask':options.policyMode || 'allow'}));
   const workspace = createWorkspace({policyPath,emit(){},getWindow:()=>{dialogs++;}});
-  const engine = createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,
+  const open = ()=>createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,
+    reasoningSupport:()=>true,templateInfo:()=>({thinking:true}),
     providers:()=>cfg,toolMode:workspace.mode,
     tools:(id,tools,signal,scope,unattended,observe)=>workspace.turn(id,observe).tools(tools,signal,scope,true,true,unattended),
     model:{advisor:(id,signal,count,approval)=>service.turn(String(id),signal,count,approval).tools.find(t=>t.name==='delegate.ask'),
@@ -66,11 +67,19 @@ function setup(t, respond, options={}) {
         const advice = messages.some(m=>m.content?.includes('проверь структуру входа'));
         local.push({advice,stage:!!opts.tools});
         if (opts.tools && options.stream) return require('../core/llm').chatStream(messages,opts);
-        return respond({messages,advice,stage:!!opts.tools,n:local.filter(x=>x.stage).length,permissions,workspaceId});
+        return respond({opts,messages,advice,stage:!!opts.tools,n:local.filter(x=>x.stage).length,permissions,workspaceId});
       }}});
-  return {requests,local,store,convId,workspaceId,root,engine,cfg,async run(){
-    const initial = await engine.start({signal:new AbortController().signal,convId,workspaceId,root,goal:options.goal || 'Подготовь материалы',config:settings({
+  let engine = open();
+  return {requests,local,get store(){return store;},convId,workspaceId,root,engine,cfg,permissions,service,async run(){
+    const initial = await engine.start({level:options.level,signal:new AbortController().signal,convId,workspaceId,root,goal:options.goal || 'Подготовь материалы',config:settings({
       mode:'autonomous',attempts:2,noProgress:3,steps:9,...options.runtime}),providers:[]});
+    if (options.restart) {
+      store.close();
+      store=createStore(path.join(home,'runs.sqlite'));
+      engine=open();
+      assert.equal(engine.get(convId).level,options.level);
+      assert.equal(engine.get(convId).id,initial.id);
+    }
     return initial.tasks.length ? engine.resume(convId) : initial;
   }};
 }
@@ -357,4 +366,76 @@ test('совет после повреждённой партии остаётс
   assert.equal(run.consultations[0].repair.executed,true);
   assert.equal(fs.readFileSync(path.join(f.root,'source.txt'),'utf8'),'input = 42');
   assert.equal(fs.readFileSync(path.join(f.root,'result.txt'),'utf8'),'verified');
+});
+
+test('четыре уровня — перезапуск, консультация, редактирование, проверка Node и HTTP-приложение',async t=>{
+  let catalog;
+  const budgets=[];
+  for(const level of Object.keys(require('../core/generation').levels)) {
+    const terminal={cmd:'node --check probe.js',cwd:'.'};
+    const backend="module.exports=require('node:http').createServer((req,res)=>res.end('verified'));";
+    const files=['probe.js','backend.js'];
+    const f=setup(t,({stage,n,advice,opts,messages})=>{
+      if(!stage) return {content:JSON.stringify({tasks:[{...task,files,artifacts:files,
+        criteria:files.flatMap(path=>[{type:'changed',path},{type:'javascript',path}])}]})};
+      catalog??=opts.tools;
+      assert.deepEqual(opts.tools,catalog);
+      if(n===1) budgets.push(opts.reasoningBudgetTokens);
+      const call=(name,args)=>({toolCalls:[{id:'a'+n,name,arguments:args}]});
+      if(n<=2) return call('fs.edit',{path:'probe.js',unknown:n});
+      if(n===3) {
+        assert.ok(advice);
+        return call('fs.edit',{path:'probe.js',before:'const ok = true;',after:'const ok = 42;'});
+      }
+      if(n===4) return call('terminal.run',terminal);
+      if(n===5) {
+        assert.equal(JSON.parse(messages.at(-1).content).result.exit,0);
+        return call('fs.write',{path:'backend.js',content:backend});
+      }
+      return {content:'Готово'};
+    },{level,terminal,restart:true});
+    const rights=f.permissions.get(f.workspaceId).permissions;
+    const run=await f.run();
+    assert.equal(run.status,'done',JSON.stringify(run.errors));
+    assert.deepEqual(f.permissions.get(f.workspaceId).permissions,rights);
+    assert.equal(run.level,level);
+    assert.equal(f.requests.length,1);
+    assert.ok(run.consultations[0].repair.executed);
+    assert.equal(fs.readFileSync(path.join(f.root,'probe.js'),'utf8'),'const ok = 42;');
+    const file=path.join(f.root,'backend.js');
+    assert.equal(fs.readFileSync(file,'utf8'),backend);
+    const server=require(file);
+    try {
+      server.listen(0,'127.0.0.1');
+      await require('node:events').once(server,'listening');
+      assert.equal(await (await fetch('http://127.0.0.1:'+server.address().port)).text(),'verified');
+    } finally { server.close(); }
+  }
+  assert.equal(budgets[0],0);
+  assert.ok(budgets.slice(1).every((n,i)=>n>budgets[i]),JSON.stringify(budgets));
+});
+
+test('прямое действие использует журнал задачи и общий лимит delegate.ask',async t=>{
+  const f=setup(t,()=>{throw new Error('План не нужен');});
+  const run={id:'direct',lane:'chat',convId:f.convId,tasks:[]};
+  const signal=new AbortController().signal;
+  const delegated=f.service.turn(String(f.convId),signal,2);
+  const scope=f.permissions.scope(f.workspaceId);
+  const registry=require('../core/tools').buildTools({}, {scope});
+  const schemas=registry.openai();
+  const feedback=f.engine.directRecovery({run,scope,schemas,names:registry.names(),prompt:'Проверь данные',
+    policy:settings({mode:'autonomous'}),signal,delegated,save(){},steps:9});
+  for(let i=0;i<2;i++) {
+    await feedback.prepare([],{tools:schemas});
+    feedback.response({toolCalls:[{name:'fs.read',arguments:{}}]});
+    feedback.observe({kind:'tool',name:'fs.read',args:{},ok:false,phase:'validation',code:'INVALID_TOOL_ARGUMENTS'});
+  }
+  const messages=await feedback.prepare([],{tools:schemas});
+  assert.match(messages.at(-1).content,/проверь структуру входа/);
+  assert.equal(f.requests.length,1);
+  assert.equal(delegated.count(),3);
+  assert.ok(run.actions.some(a=>a.name==='delegate.ask'));
+  await assert.rejects(delegated.plan('deepseek','проверка'),/лимит/);
+  feedback.finish();
+  assert.equal(run.consultations[0].status,'Исправление не подтверждено');
 });

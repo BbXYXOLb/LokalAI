@@ -397,7 +397,7 @@ async function compileIntent(command) {
   status('Уточняю намерение…');
   try {
     const reply = !!intentDraft;
-    const result = await invoke('intent:compile', { action: reply ? 'reply' : 'compile', command, profile: $('#generation-chat-profile').value });
+    const result = await invoke('intent:compile', { action: reply ? 'reply' : 'compile', command, level: $('#thinking-level').value });
     if (chatId !== conversation || field.value !== command) return false;
     if (!result.ok) {
       if (result.diagnostic) showDiagnostic(result.diagnostic);
@@ -566,7 +566,7 @@ async function send(continuation = false, retry, approvedIntent = false) {
   }
   showDiagnostic(null);
   const request = retry?.request || { convId: conversation, draft, files, payload: {
-    messages: messages.slice(), profile: $('#generation-chat-profile').value, attachments: previews,
+    messages: messages.slice(), level: $('#thinking-level').value, attachments: previews,
     requestId: intentId || globalThis.crypto.randomUUID(), intentKind,
   } };
   failedSubmission = null;
@@ -776,20 +776,18 @@ function options(values, selected, label) {
 let generationState;
 const generationGroups = [
   ['Контекст', { budget:'Рабочий бюджет', threshold:'Порог сжатия', reserve:'Резерв генерации', output:'Максимум выходных токенов', keep:'Последних сообщений', summary:'Лимит сводки', compress:'Автоматическое сжатие', cache:'Prompt caching' }],
-  ['Семплирование', { temperature:'Temperature', topP:'Top P', topK:'Top K', minP:'Min P', repeatPenalty:'Repeat penalty', frequencyPenalty:'Frequency penalty', presencePenalty:'Presence penalty', seed:'Seed', thinking:'Thinking' }],
+  ['Семплирование', { temperature:'Temperature', topP:'Top P', topK:'Top K', minP:'Min P', repeatPenalty:'Repeat penalty', frequencyPenalty:'Frequency penalty', presencePenalty:'Presence penalty', seed:'Seed' }],
   ['Агентный цикл', { steps:'Агентные шаги', toolChars:'Размер результата инструмента', retries:'Повторные попытки', repeatedActions:'Защита от повторных действий', repeatedText:'Защита от повторов генерации', repairJson:'Исправлять JSON вызовов', checkpoints:'Сохранять контрольные точки' }],
 ];
 
 function showGeneration(result, renderForm = true) {
-  if (!result?.ok || !result.presets) return;
+  if (!result?.ok || !result.levels) return;
   generationState = result;
-  const entries = Object.entries(result.presets).map(([id, preset]) => [id, preset.title]);
-  for (const id of ['#generation-chat-profile', '#generation-profile']) {
-    const select = $(id);
-    select.replaceChildren(...entries.map(([key, title]) => new Option(title, key)));
-    select.value = result.settings.profile;
-    select.hidden = false;
-  }
+  const select = $('#thinking-level');
+  select.replaceChildren(...Object.entries(result.levels).map(([key, item]) => new Option(item.title, key)));
+  select.value = result.settings.level;
+  select.title = result.levels[select.value].instruction;
+  select.parentElement.hidden = false;
   if (!renderForm) return;
   const { actual, configured, effective, backend } = result;
   $('#generation-capacity').textContent = 'Измеренный слот: ' + (actual ?? 'нет данных') +
@@ -805,11 +803,9 @@ function showGeneration(result, renderForm = true) {
     for (const [name, titleText] of Object.entries(fields)) {
       const info = result.fields[name];
       const label = element('label', '', titleText);
-      const input = document.createElement(name === 'thinking' ? 'select' : 'input');
+      const input = document.createElement('input');
       input.name = name;
-      if (name === 'thinking') {
-        input.replaceChildren(...[['auto','Авто'],['on','Включить'],['off','Выключить']].map(([key, text]) => new Option(text, key)));
-      } else if (typeof info[0] === 'boolean') {
+      if (typeof info[0] === 'boolean') {
         input.type = 'checkbox';
       } else {
         input.type = 'number';
@@ -830,30 +826,31 @@ function showGeneration(result, renderForm = true) {
   }
 }
 
-async function saveGeneration(profile, custom) {
-  const result = await invoke('generation:save', { profile, custom });
+async function saveGeneration(level, custom) {
+  const result = await invoke('generation:save', { level, custom });
   if (result.ok) showGeneration(result);
   $('#generation-status').textContent = result.ok ? 'Настройки сохранены' : result.error || 'Не удалось сохранить настройки';
 }
 
-$('#generation-form').addEventListener('change', (event) => {
-  if (event.target.name) $('#generation-profile').value = 'custom';
-});
 $('#generation-form').onsubmit = (event) => {
   event.preventDefault();
   const custom = Object.fromEntries([...$('#generation-fields').querySelectorAll('[name]')].map((input) =>
     [input.name, input.type === 'checkbox' ? input.checked : input.type === 'number' ? input.valueAsNumber : input.value]));
-  run(() => saveGeneration($('#generation-profile').value, custom));
+  run(() => saveGeneration($('#thinking-level').value, { ...generationState.settings.custom, ...custom }));
 };
 $('#generation-reset').onclick = () => run(() => {
   if (!generationState) return;
   const values = Object.fromEntries(Object.entries(generationState.fields).map(([name, info]) => [name, info.length === 2 ? info[0] : info[2]]));
-  return saveGeneration('normal', values);
+  return saveGeneration('standard', values);
 });
-$('#generation-chat-profile').onchange = (event) => run(async () => {
-  const result = await invoke('generation:profile', event.target.value);
-  if (result.ok) showGeneration(result, false);
-  else if (generationState) showGeneration(generationState, false);
+$('#thinking-level').onchange = (event) => run(async () => {
+  const select = event.target;
+  select.disabled = true;
+  try {
+    const result = await invoke('generation:level', select.value);
+    if (!result.ok) notify('Не удалось сохранить уровень мышления');
+    showGeneration(result.ok ? result : generationState, false);
+  } finally { select.disabled = false; }
 });
 run(async () => showGeneration(await invoke('generation:get'), false));
 
@@ -968,6 +965,7 @@ let planRefreshPending = false;
 let planDirty = false;
 function showProjectSettings(result) {
   const form = $('#orchestration-settings');
+  $('#background-execution').checked = result.settings.mode === 'autonomous';
   const bound = $('#orchestration-workspace');
   bound.hidden = !result.workspace;
   bound.textContent = result.workspace ? 'Рабочая директория чата · ' + result.workspace : '';
@@ -1281,6 +1279,7 @@ $('#orchestration-settings').onsubmit = (event) => {
   const values = Object.fromEntries([...event.currentTarget.elements].filter(({ name }) => name).map((field) => [
     field.name, field.type === 'number' ? field.valueAsNumber : field.type === 'checkbox' ? field.checked : field.value,
   ]));
+  values.mode = $('#background-execution').checked ? 'autonomous' : 'auto';
   run(async () => {
     const result = await invoke('project:settings', values);
     $('#orchestration-settings-status').textContent = result.ok ? 'Настройки сохранены' : result.error || 'Ошибка сохранения';
@@ -1569,10 +1568,6 @@ const loaders = {
     if (!result.ok) throw new Error();
     showModelSettings(result);
     $('#model-settings-status').textContent = result.status;
-  },
-  async agents() {
-    const result = await invoke('agent:limits');
-    $('#agent-limits').value = result.maxAgentSteps;
   },
 };
 
@@ -1955,10 +1950,6 @@ $('#model-example').onclick = () => {
   }
 };
 
-$('#agent-limits').onchange = () => run(async () => {
-  const result = await invoke('agent:limits', { maxAgentSteps: Number($('#agent-limits').value) });
-  if (!result.ok) await loaders.agents();
-});
 async function loadLocalGguf() {
   const state = await invoke('engine:gguf-state');
   $('#gguf-select').hidden = state?.selected === true;

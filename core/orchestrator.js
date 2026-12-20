@@ -8,7 +8,7 @@ const { randomUUID } = require('node:crypto');
 const { textError } = require('./input-budget');
 
 const defaults = Object.freeze({
-  mode: 'agent', project: '', planner: 'local', maxTasks: 12, context: 12000,
+  mode: 'auto', project: '', planner: 'local', maxTasks: 12, context: 12000,
   tokenBudget: 1000000, output: 2048, steps: 12, noProgress: 3, progressRetries: 1, attempts: 2, parallel: 2, wallMinutes: 480, autoContinue: true, constraints: '', testCommand: '',
 });
 const settingsRanges = {
@@ -278,7 +278,7 @@ function requestRoute(goal, compiledKind) {
   if (sequence || /^(?:построй|составь|подготовь) (?:резервный |проектный )?план(?:\s|[.!?]|$)/iu.test(text)) return 'project';
   if (kind === 'action' || /^(?:исправь|переделай|улучши|fix)\s+[^\n]*\.[a-z0-9]{1,10}(?:\s|$)/iu.test(text)) return 'action';
   if (/(?:реализуй|создай|разработ|заверши|перепиши|мигрируй|собери|подготовь|исправь|build|create|implement|develop|migrate)/iu.test(text) &&
-      /(?:проект|приложени|систем|сервис|модул|apk|application|project|service|pipeline)/iu.test(text)) return 'project';
+      /(?:проект|приложени|систем|сервис|модул|сайт|бэкенд|backend|website|apk|application|project|service|pipeline)/iu.test(text)) return 'project';
   // Keep the existing question/answer flow for ambiguous repairs and briefs.
   if (/^(?:почини|исправь|переделай|улучши|fix|improve)\s/iu.test(text) ||
       /(?:^|\n)(?:цель|этапы|требования|критерии|техническое задание)\s*:?\s*\n/iu.test(text)) return 'clarify';
@@ -297,7 +297,7 @@ function projectIntent(run, text) {
 }
 
 function shouldPlan(mode, goal, compiledKind) {
-  return ['auto', 'project', 'autonomous'].includes(mode) && requestRoute(goal, compiledKind) === 'project';
+  return requestRoute(goal, compiledKind) === 'project';
 }
 
 // Parse the approved (possibly edited) text produced by describeSpec. Keep run.goal verbatim.
@@ -542,7 +542,7 @@ function createOrchestrator({ store, plan, execute, recover, verify, baseline, r
       ['done','answered','cancelled','error'].includes(project.status)) ? chat : project;
   }
 
-  async function start({ convId, taskId, workspaceId, submissionId, goal, intentKind, constraints = '', config, providers, signal, root, workspaceKind, thinking, plannerUnavailable, plannerRequested }) {
+  async function start({ convId, taskId, workspaceId, submissionId, goal, intentKind, constraints = '', config, providers, signal, root, workspaceKind, thinking, level, plannerUnavailable, plannerRequested }) {
     if (active.has(convId)) throw new Error('Проект уже выполняется');
     const previous = get(convId);
     if (previous?.tasks.length && !['done', 'cancelled'].includes(previous.status)) {
@@ -556,6 +556,7 @@ function createOrchestrator({ store, plan, execute, recover, verify, baseline, r
       intent?.submitted && intent.workspaceId===workspaceId && intent.recovery?.id===submissionId ? intent.recovery : {};
     const run = { id: taskId || randomUUID(), convId, workspaceId, workspaceKind, root, goal, specification: specification(goal, intentKind),
       constraints: typeof constraints === 'string' ? constraints.slice(0, 4000) : '', project: config.project,
+      ...(level ? {level:require('./generation').levelOf(level)} : {}),
       thinking: ['on', 'off'].includes(thinking) ? thinking : 'auto',
       config, providers, plannerRequested: plannerRequested || config.planner, ...(plannerUnavailable ? { plannerUnavailable } : {}), startedAt: Date.now(), activeSince: Date.now(), status: 'planning', tasks: [], decisions: [], errors: [], submissionId,
       ...(ledger && ledger===previous && previous.workspaceId===workspaceId && previous.root===root &&

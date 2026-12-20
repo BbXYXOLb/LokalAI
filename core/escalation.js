@@ -144,7 +144,7 @@ function createEscalation({ providers, scopeFor, canShare, toolMode, tools, mode
       argumentFault:fault && {origin:label(fault.origin),reason:label(fault.reason),
         fragments:Number.isSafeInteger(fault.fragments) ? fault.fragments : undefined},
       verification:task?.verifiedChecks?.length, validation:label(issue?.kind),
-      checks:task?.criteria.map(c=>c.type), field:fieldName(issue?.field), violations:issue?.issues?.slice(0,12).map(e=>fieldName(e.field)),
+      checks:task?.criteria?.map(c=>c.type), field:fieldName(issue?.field), violations:issue?.issues?.slice(0,12).map(e=>fieldName(e.field)),
       errors:recent.map(r=>[label(r.cause),...r.tools.slice(-3).map(t=>[toolName(t.name),label(t.code),label(t.outcome)])]),
       hypotheses:task?.strategyState?.entries?.slice(-4).map(e=>[toolName(e.tool),label(e.reason)]),
       actions:(task || run).actions?.slice(-6).map(e=>[toolName(e.name),label(e.state),label(e.code)]),

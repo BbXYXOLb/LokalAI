@@ -6,7 +6,7 @@ window.SettingsCenter = (() => {
     ['voice', 'Голосовой ассистент', '#voice-settings', []],
     ['models', 'Модели и движки', '#settings-content article:has(#btn-load)', [['providers', 'Управление моделями', 'llama.cpp ollama gguf контекст движок запуск соединение']]],
     ['generation', 'Параметры генерации', '', [['generation', 'Контекст и генерация', 'temperature top p top k min p repeat penalty reasoning thinking seed cache профили компрессия токены']]],
-    ['autonomy', 'Автономность', '#intent-settings', [['project-plan', 'Планирование и оркестрация', 'бюджет шаги повтор параллельность контрольные точки прогресс восстановление'], ['agents', 'Лимиты агента', 'шаги запросы']]],
+    ['autonomy', 'Автономность', '#intent-settings', [['project-plan', 'Планирование и оркестрация', 'бюджет шаги повтор параллельность контрольные точки прогресс восстановление']]],
     ['tools', 'Инструменты и интеграции', '#browser-settings,#remote-settings,#document-setup-card', [['tools', 'Инструменты и политики', 'терминал файлы git веб поиск mcp'], ['telegram', 'Telegram', 'бот токен помощник']]],
     ['projects', 'Проекты и разрешения', '', [['project-permissions', 'Рабочие директории', 'права чат чтение редактирование команды sandbox проекты']]],
     ['android', 'Android', '', [['project-permissions', 'Проектные разрешения Android', 'sdk jdk gradle adb docker apk эмулятор']]],

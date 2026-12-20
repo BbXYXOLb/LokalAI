@@ -107,7 +107,7 @@ function completionRequest(messages, opts, stream) {
     for (const [option, wire] of Object.entries({ topK: 'top_k', minP: 'min_p', repeatPenalty: 'repeat_penalty', cachePrompt: 'cache_prompt' })) {
       if (opts[option] != null) body[wire] = opts[option];
     }
-    if (['on', 'off'].includes(opts.thinking)) body.chat_template_kwargs = { enable_thinking: opts.thinking === 'on' };
+    if (opts.templateThinking !== false && ['on', 'off'].includes(opts.thinking)) body.chat_template_kwargs = { enable_thinking: opts.thinking === 'on' };
     if (Number.isSafeInteger(opts.reasoningBudgetTokens) && opts.reasoningBudgetTokens >= 0) {
       body.reasoning_budget_tokens = opts.reasoningBudgetTokens;
     }
@@ -620,7 +620,7 @@ async function checkInput(messages, opts = {}) {
     const options = { headers: engineHttp.headers(engine), timeoutMs: 3000, signal: opts.signal, maxBytes: 16 * 1024 * 1024 };
     try {
       const template = await net.httpJson('POST', engineHttp.endpoint(engine) + '/apply-template', {
-        ...options, body: { messages, tools: opts.tools, chat_template_kwargs: ['on', 'off'].includes(opts.thinking) ?
+        ...options, body: { messages, tools: opts.tools, chat_template_kwargs: opts.templateThinking !== false && ['on', 'off'].includes(opts.thinking) ?
           { enable_thinking: opts.thinking === 'on' } : undefined },
       });
       if (template.status === 200 && typeof template.data?.prompt === 'string') {

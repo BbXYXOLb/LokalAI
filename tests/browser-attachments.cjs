@@ -318,3 +318,62 @@ test('CDP переподключение восстанавливает ID вк�
   await assert.rejects(run('close', { tabId: personalId }), /Вкладка агента/);
   assert.equal(personal.isClosed(), false);
 });
+
+test('один каталог на четырёх уровнях — браузер, SQLite, CSV и XLSX через агента',async t=>{
+  const {createBrowserTools,createPlaywrightAdapter}=require('../core/tools/browser');
+  const {createTaskData}=require('../core/tools/task-data');
+  const {createStore}=require('../core/db');
+  const {createAgent}=require('../core/agent');
+  const {createRegistry}=require('../core/tools/registry');
+  const {createDocumentTools}=require('../core/tools/documents');
+  const generation=require('../core/generation');
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'levels-'));
+  const check=file=>path.join(dir,path.basename(file));
+  const database=check('records.sqlite');
+  let store=createStore(database);
+  const server=http.createServer((req,res)=>{
+    const prefix=req.url.slice(1);
+    const rows=Array.from({length:prefix==='a'?200:100},(_,i)=>({id:prefix+i,name:'Компания '+i}));
+    res.setHeader('content-type','text/html');
+    res.end('<script>window.rows='+JSON.stringify(rows)+'</script>');
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const url='http://127.0.0.1:'+server.address().port;
+  let data;
+  const browser=createBrowserTools({taskData:()=>data,profileDir:check('profile'),
+    createAdapter:options=>createPlaywrightAdapter({...options,executablePath:process.env.LOKALAI_TEST_CHROMIUM || undefined})});
+  t.after(async()=>{await browser.close();server.close();store.close();await fs.rm(dir,{recursive:true,force:true});});
+  const office=require('node:child_process').spawnSync(process.env.LOKALAI_SOFFICE || 'soffice',['--version'],{timeout:5000}).status===0;
+  if (!office) t.diagnostic('Нет LibreOffice, пропущена только часть XLSX');
+  let catalog;
+  for(const level of Object.keys(generation.levels)){
+    const convId=store.createConversation();
+    const dataset='companies',columns=['id','name'];
+    const scope={convId,owner:'fixture',check};
+    data=createTaskData({...scope,store});
+    const registry=createRegistry().addMany([...browser.tools,...data.tools]);
+    const calls=['a','b'].flatMap(site=>[['browser.goto',{url:url+'/'+site}],
+      ['browser.persist',{source:'rows',dataset,key:'id',columns}]]);
+    for (const ext of office?['csv','xlsx']:['csv']) calls.push(['data.export',{dataset,columns,output:level+'.'+ext}]);
+    const agent=createAgent({tools:registry,generation:generation.resolve({},level,65536),llm:{async chatComplete(_,opts){
+      catalog??=opts.tools;
+      assert.deepEqual(opts.tools,catalog);
+      const next=calls.shift();
+      return next?{toolCalls:[{id:'step'+calls.length,name:next[0],arguments:next[1]}]}:{content:'Итог'};
+    }}});
+    const result=await agent.run({prompt:'Собери данные и экспортируй'});
+    const failed=result.steps.filter(s=>s.kind==='tool'&&!s.ok);
+    assert.deepEqual(failed,[]);
+    assert.ok(result.ok);
+    store.close();
+    store=createStore(database);
+    assert.equal(createTaskData({...scope,store}).tools.find(t=>t.name==='data.read').run({dataset}).total,300);
+    assert.equal((await fs.readFile(check(level+'.csv'),'utf8')).trim().split('\n').length,301);
+    if(office){
+      const read=createDocumentTools({sandboxRoot:dir,check}).find(t=>t.name==='document.read');
+      const report=await read.run({input:level+'.xlsx',limit:20000});
+      assert.equal(report.content.split('\n').filter(line=>/^[ab]\d+\t/.test(line)).length,300);
+    }
+  }
+});

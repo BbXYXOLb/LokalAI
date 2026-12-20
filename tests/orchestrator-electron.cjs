@@ -118,6 +118,7 @@ async function main() {
     const configFile = path.join(copy, 'config', 'config.json');
     const cfg = JSON.parse(await fs.readFile(configFile));
     cfg.app.version = '0.2.0'; // Old installations preserve their saved config.
+    cfg.intent = {mode:'direct'}; // Test the planner independently of brief compilation.
     Object.assign(cfg.engine, { autoStart: false, mode: 'llama', port: server.address().port, modelId: 'mock-model' });
     await fs.writeFile(configFile, JSON.stringify(cfg));
     await fs.mkdir(workspaceRoot, { recursive: true });
@@ -138,7 +139,7 @@ async function main() {
       action: 'save', id, permissions: { read: true, list: true, create: true, edit: true },
     }), workspaceId);
     await page.getByRole('button', { name: 'План проекта', exact: true }).click();
-    await page.getByLabel('Режим выполнения проекта', { exact: true }).selectOption('project');
+    await page.locator('#background-execution').uncheck();
     await page.getByLabel('Ограничения проекта', { exact: true }).fill('Сохраняй данные локально.');
     await page.getByText('Бюджеты и запуск', { exact: true }).click();
     const budget = page.getByLabel('Общий бюджет локальных токенов проекта');
@@ -147,7 +148,7 @@ async function main() {
     await page.getByRole('button', { name: 'Сохранить настройки проекта' }).click();
     await page.getByText('Настройки сохранены').waitFor();
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
-    await page.locator('#generation-chat-profile').selectOption('fast');
+    await page.locator('#thinking-level').selectOption('fast');
     await page.locator('#input').fill(goal);
     await page.locator('#btn-send').click();
     await page.getByRole('button', { name: 'План проекта', exact: true }).click();
@@ -219,7 +220,7 @@ async function main() {
     assert.deepEqual(input.dependencies.map(({ id }) => id), ['ocr']);
     assert.equal(input.updates[0].text, clarification);
     assert.equal(exportRequest.messages.some(({ role }) => role === 'tool'), false);
-    assert.deepEqual(exportRequest.chat_template_kwargs, { enable_thinking: false });
+    assert.equal(exportRequest.chat_template_kwargs, undefined, 'unknown template must not get unsupported flags');
     assert.equal(planning.length, 2);
     assert.match(planning[1], /tasks\[0\]\.criteria\[0\]\.path/);
     await page.getByText('Ответы планировщика и ошибки проверки', { exact: true }).click();
@@ -265,9 +266,9 @@ async function main() {
     await page.getByRole('button', { name: 'План проекта', exact: true }).click();
     await page.getByText(/Этапы не запускались/).waitFor();
     assert.doesNotMatch(await page.locator('#orchestration-progress').innerText(), /0 из 0/);
-    await page.getByLabel('Режим выполнения проекта', { exact: true }).selectOption('agent');
+    await page.locator('#background-execution').uncheck();
     await page.getByRole('button', { name: 'Сохранить настройки проекта' }).click();
-    await page.waitForFunction(async () => (await window.api.invoke('project:settings')).settings.mode === 'agent');
+    await page.waitForFunction(async () => (await window.api.invoke('project:settings')).settings.mode === 'auto');
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
     const planned = sent.filter(({ messages }) => messages[0].content.includes('Разбей исходную цель')).length;
     await page.locator('#input').fill('Что такое OCR?');

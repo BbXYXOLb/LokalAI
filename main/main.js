@@ -60,6 +60,13 @@ function publish(channel, payload) {
 }
 let currentSlotContext = null;
 let nativeReasoningBudget = false;
+let templateInfo;
+function inference(effort, provider, off = false) {
+  return generation.inference(effort, {
+    budget:!provider && nativeReasoningBudget, template:!provider && templateInfo?.thinking,
+    ollama:!provider && ollama.enabled(config.getConfig().engine),
+  }, off);
+}
 const workspace = createWorkspace({
   emit: publish, getRegistry: () => toolRegistry, getWindow: () => win,
   getContext: () => currentSlotContext, dialog, shell, redactSecrets: (text) => delegation?.redact(text) ?? text,
@@ -315,8 +322,6 @@ function makeSummarizer(signal, activity, provider, settings) {
 }
 
 // ---------- агент: лимиты, состояние задачи, запуск хода ----------
-// Разрешённые лимиты шагов в UI (config.limits.maxAgentSteps).
-const AGENT_STEP_LIMITS = [25, 50, 100, 150, 200];
 const RESUME_DIR = path.join(config.ROOT, 'data', 'agent-resume');
 
 // Состояние задачи при остановке по лимиту/loop-guard (для «Продолжить
@@ -431,15 +436,21 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     const cfg = config.getConfig();
     let compression = { did: false, before: 0, after: 0 };
     const gen = generation.resolve(cfg, profile, provider ? providerContext(provider) : currentSlotContext, remoteSafe);
+    const effort = generation.effort(gen, projectFallback ? 'project' : 'action', prompt);
+    profile = gen.level;
     if (projectFallback && !projectFallback.id) gen.checkpoints = false;
     activity.setLimit(gen.steps);
     const { registry, delegated, scope } = chatRegistry({ convId, remoteSafe, provider, projectFallback, controller, delegationCount });
     const view = await toolCatalog(registry, workspace.mode, scope);
     const api = activity.tools(registry, controller.signal, scope, projectPermissions.hasProjects());
     activity.event('catalog', { hash: view.hash, names: view.names, decisions: view.decisions });
+    const feedback = !provider && !remoteSafe && !projectFallback && activity.actions && delegated.syncCount &&
+      projectOrchestration?.directRecovery({run:activity.actions.owner,save:activity.actions.save,scope,prompt,
+        policy:readProjectSettings(),schemas:view.schemas,names:view.names,signal:controller.signal,delegated,steps:gen.steps});
     const intermediateReplies = [];
     let finalReply = {};
-    function callAgentModel(messages, opts) {
+    async function callAgentModel(messages, opts) {
+      if (feedback) messages = await feedback.prepare(messages,opts);
       return activity.modelCall(async (options) => {
         let timer;
         let draft = {};
@@ -459,11 +470,12 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
           if (provider && !projectPermissions.canShare(convId)) throw new Error('Передача данных проекта запрещена');
           const reply = await llm.chatStream(messages, {
             ...options,
-            reasoningBudgetTokens: !provider && nativeReasoningBudget ? (options.thinking === 'off' ? 0 : 1024) : undefined,
+            ...inference(effort, provider, options.thinking === 'off'),
             provider, contextBudget: gen.budget,
             onDelta: (delta, full) => collect('content', delta, full),
             onReasoningDelta: (delta, full) => collect('reasoning', delta, full),
           });
+          if (feedback) feedback.response(reply);
           if (!reply.aborted && (['repetition', 'reasoning-limit'].includes(reply.finishReason) || badToolBatch(reply))) {
             draft = {};
             finalReply = {};
@@ -504,7 +516,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       } },
       onCatalog: wire => activity.event('catalog-wire', wire),
       system: agentMod.agentSystemPrompt({ names: view.names, isolated: !!view.schemas.find(s=>s.function.name==='terminal.run')?.function.parameters.properties?.executable }) +
-        (scope ? '\nРабочая директория: ' + JSON.stringify(scope.root) +
+        '\n' + effort.instruction + (scope ? '\nРабочая директория: ' + JSON.stringify(scope.root) +
         '\nРазрешения проекта: ' + (scope.permissions?.().join(', ') || 'локальные файловые инструменты с подтверждением записи') +
         '. Используй относительные пути. При отказе выбери разрешённую альтернативу или сообщи о блокировке.' : ''),
       takeUpdates: delegated.takeUpdates,
@@ -526,6 +538,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       safety: cfg.safety || {},
       limits: { ...cfg.limits, maxAgentSteps: gen.steps, maxToolResultChars: gen.toolChars },
       generation: gen, checkBudgetInTransport: true,
+      onRepeatedAction: feedback?.recoverLoop,
       signal: controller.signal,
       // Автоматическое сжатие контекста внутри цикла (ARCHITECTURE.md §4).
       compression: gen.compress ? {
@@ -545,6 +558,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         }
       },
       onStep: (s) => {
+        if (feedback) feedback.observe(s);
         activity.legacyStep(s);
         if (s.kind === 'strategy-recovery') diagnosticLog.write('INFO', { component: 'Agent', phase: 'strategy-recovery', convId, origin: s.origin, step: s.step });
         publish('chat:step', {
@@ -556,7 +570,9 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
         });
       },
     });
-    const r = await ag.run({ prompt, history: history || [] });
+    let r;
+    try { r = await ag.run({ prompt, history: history || [] }); }
+    finally { if (feedback) feedback.finish(); }
     if (r.reason !== 'done') diagnosticLog.write('INFO', { component: 'Agent', phase: 'generation', convId, reason: r.reason });
     // On a tool-step limit the agent may return the last intermediate text as a fallback.
     const { content: finalContent = '', reasoning: finalReasoning = null } = finalReply;
@@ -879,9 +895,9 @@ function registerIpc() {
   function generationState() {
     const cfg = config.getConfig();
     const settings = generation.read(cfg);
-    return { ok: true, settings, fields: generation.fields, presets: generation.presets,
+    return { ok: true, settings, fields: generation.fields, levels: generation.levels,
       actual: currentSlotContext, configured: cfg.engine.contextSize, backend: cfg.engine.backend || 'llama.cpp',
-      effective: generation.resolve(cfg, settings.profile, currentSlotContext) };
+      effective: generation.resolve(cfg, settings.level, currentSlotContext) };
   }
   handle('settings:catalog', (evt) => fromMainFrame(evt) ? catalog() : []);
   handle('settings:window', (evt, input) => {
@@ -901,7 +917,7 @@ function registerIpc() {
     const cfg = config.getConfig();
     const workspaceId = projectPermissions.chat(currentConvId).active;
     const previous = cfg.intent;
-    const settings = { mode: previous?.mode || 'direct', projects: { ...previous?.projects } };
+    const settings = { mode: previous?.mode || 'auto', projects: { ...previous?.projects } };
     if (input?.global !== undefined) settings.mode = intent.mode(input.global);
     if (input?.project !== undefined && workspaceId) {
       if (input.project === '') delete settings.projects[workspaceId];
@@ -919,7 +935,7 @@ function registerIpc() {
     if (!fromMainFrame(evt) || !convId || !store || useRemoteChat(false) || remoteConversation(convId)) return { ok: false };
     const workspaceId = projectPermissions.chat(convId).active;
     const cfg = config.getConfig();
-    const mode = cfg.intent?.projects?.[workspaceId] || cfg.intent?.mode || 'direct';
+    const mode = cfg.intent?.projects?.[workspaceId] || cfg.intent?.mode || 'auto';
     const saved = store.getIntent(convId);
     if (input.action === 'restore') return { ok: true, mode, draft: saved?.spec && saved.workspaceId === workspaceId ? saved : null };
     if (input.action === 'readiness' && saved?.workspaceId === workspaceId && saved?.spec) {
@@ -961,7 +977,7 @@ function registerIpc() {
         cfg.engine.structuredTools || (await ollama.capabilities(cfg.engine))?.tools === true));
       const chat = supportsTools && cfg.agent?.enabled !== false && toolRegistry && chatRegistry({ convId, provider, controller });
       const chatView = chat ? await toolCatalog(chat.registry, workspace.mode, chat.scope) : null;
-      const projectView = workspaceId && supportsTools && policy.mode !== 'agent' ?
+      const projectView = workspaceId && supportsTools ?
         await projectCatalog({ id: run?.id || 'preview', convId, workspaceId, config: policy },
           projectPermissions, store, controller.signal, workspace.mode, true) : null;
       const view = projectView || chatView;
@@ -979,10 +995,13 @@ function registerIpc() {
           error: run.errors?.at(-1)?.error },
       };
       phase = 'transport';
+      const gen = generation.resolve(cfg,input.level ?? input.profile,currentSlotContext);
+      const maxTokens = Math.min(1800, gen.output);
+      const effort = generation.effort(gen,'intent',original,maxTokens);
       const {spec,recovery} = await projectOrchestration.compileIntent({convId,workspaceId,policy,original,answers,context,mode,previous,
         signal:controller.signal,generate:messages=>telegramGate.gate(()=>llm.chatStream(messages,{
-          signal:controller.signal,provider:null,contextBudget:generation.resolve(cfg,input.profile,currentSlotContext).budget,
-          maxTokens:1800,thinking:'off',temperature:0.15,timeoutMs:90000,
+          signal:controller.signal,provider:null,contextBudget:gen.budget,
+          maxTokens,...inference(effort,null),temperature:0.15,timeoutMs:90000,
         }),{signal:controller.signal})});
       controller.signal.throwIfAborted();
       const draft = { workspaceId, answers, spec, blocker:null, catalogHash:view?.hash, recovery };
@@ -1005,17 +1024,18 @@ function registerIpc() {
   });
   handle('generation:get', (evt) => fromMainFrame(evt) ? generationState() : { ok: false });
   handle('generation:save', (evt, input) => {
-    if (!fromMainFrame(evt) || !Object.hasOwn(generation.presets, input?.profile)) return { ok: false };
+    const level = input?.level ?? generation.levelOf(input?.profile,null);
+    if (!fromMainFrame(evt) || !Object.hasOwn(generation.levels, level)) return { ok: false };
     const cfg = config.getConfig();
     const previous = cfg.generation;
     try {
       const custom = generation.validate(input.custom);
       const capacity = currentSlotContext || cfg.engine.contextSize;
-      if (capacity && (custom.budget > capacity || (input.profile === 'custom' &&
-          (custom.reserve >= capacity || custom.threshold > (custom.budget || capacity) - custom.reserve)))) {
+      if (capacity && (custom.budget > capacity || custom.reserve >= capacity ||
+          custom.threshold > (custom.budget || capacity) - custom.reserve)) {
         throw new Error('Рабочий бюджет, порог или резерв превышают доступный контекст');
       }
-      cfg.generation = { profile: input.profile, custom };
+      cfg.generation = { ...previous, level, custom: { ...previous?.custom, ...custom } };
       config.saveConfig();
       return generationState();
     } catch (error) {
@@ -1023,12 +1043,12 @@ function registerIpc() {
       return { ok: false, error: error.message };
     }
   });
-  handle('generation:profile', (evt, profile) => {
-    if (!fromMainFrame(evt) || !Object.hasOwn(generation.presets, profile)) return { ok: false };
+  handle('generation:level', (evt, level) => {
+    if (!fromMainFrame(evt) || !Object.hasOwn(generation.levels, level)) return { ok: false };
     const cfg = config.getConfig();
     const previous = cfg.generation;
     try {
-      cfg.generation = { ...generation.read(cfg), profile };
+      cfg.generation = { ...previous, level, custom: { ...previous?.custom, ...generation.read(cfg).custom } };
       config.saveConfig();
       return generationState();
     } catch {
@@ -1548,7 +1568,7 @@ function registerIpc() {
       }
       const conversationOnly = payload.projectQuestion || !payload.attachments?.length && requestRoute(userText, payload.intentKind) === 'chat';
       const cfg = config.getConfig();
-      const profile = payload.profile;
+      const profile = payload.level ?? payload.profile;
       const gen = generation.resolve(cfg, profile, provider ? providerContext(provider) : currentSlotContext, remoteSafe);
       const localOllama = !provider && ollama.enabled(cfg.engine);
       const caps = localOllama ? await ollama.capabilities(cfg.engine) : null;
@@ -1648,13 +1668,14 @@ function registerIpc() {
       let retries = 0;
       let loopStops = 0;
       let withoutThinking = false;
+      const effort = generation.effort(gen, 'chat', userText);
       const sampling = lan ? { temperature: payload.temperature, maxTokens: payload.maxTokens } : generation.sampling(gen);
       try {
         for (;;) {
           result = await activity.modelCall((opts) => llm.chatStream(msgs, { ...opts, provider, contextBudget: gen.budget }), {
             ...retrySampling(sampling, retries),
             ...(withoutThinking ? { thinking: 'off' } : {}),
-            reasoningBudgetTokens: !provider && nativeReasoningBudget ? (withoutThinking || sampling.thinking === 'off' ? 0 : 1024) : undefined,
+            ...(!lan && inference(effort, provider, withoutThinking)),
             timeoutMs: lan ? 190000 : undefined,
             signal: controller.signal,
             onDelta: (delta, content) => batch('chat:delta', delta, content),
@@ -2076,26 +2097,6 @@ function registerIpc() {
       if (currentAbort === controller) currentAbort = null;
     }
   });
-  // Лимит шагов агента: без payload — читать; { maxAgentSteps } — установить.
-  handle('agent:limits', (evt, p) => {
-    const cfg = config.getConfig();
-    const cur = (cfg.limits && cfg.limits.maxAgentSteps) || 100;
-    if (p && p.maxAgentSteps != null) {
-      const v = Number(p.maxAgentSteps);
-      if (AGENT_STEP_LIMITS.indexOf(v) < 0) {
-        return { ok: false, error: 'недопустимый лимит шагов: ' + v, maxAgentSteps: cur };
-      }
-      cfg.limits = cfg.limits || {};
-      cfg.limits.maxAgentSteps = v;
-      try {
-        config.saveConfig();
-      } catch (e) {
-        console.error('[lokalai] saveConfig:', e);
-      }
-      return { ok: true, maxAgentSteps: v };
-    }
-    return { ok: true, maxAgentSteps: AGENT_STEP_LIMITS.indexOf(cur) >= 0 ? cur : 100 };
-  });
   handle('compression:status', () => lastCompression);
 
   handle('emergency:stop', emergencyStop);
@@ -2203,7 +2204,6 @@ function quit() {
 // ---------- мониторинг: пушим снапшот раз в секунду ----------
 function startMonitorLoop() {
   const sampleHost = createHostSampler();
-  let templateInfo;
   const slotContext = createContextProbe((supported, info) => { nativeReasoningBudget = supported; templateInfo = info; });
   let busy = false;
   setInterval(async () => {
@@ -2357,7 +2357,12 @@ function savedDiagnostics(convId) {
 }
 
 function readProjectSettings() {
-  try { return orchestrationSettings(config.getConfig().orchestration); }
+  try {
+    const policy = orchestrationSettings(config.getConfig().orchestration);
+    // The old chat-only selector no longer suppresses planning.
+    if (policy.mode === 'agent') policy.mode = 'auto';
+    return policy;
+  }
   catch { return orchestrationSettings(); }
 }
 
@@ -2396,7 +2401,7 @@ async function fallbackAgent(run, controller, payload, last) {
   const prompt = last.content + (run.constraints ? '\nОграничения проекта: ' + run.constraints : '');
   const result = await trackedTurn(convId, run.id, activity => runAgentTurn({ convId, prompt,
     history: payload.messages.slice(0, payload.messages.lastIndexOf(last)), activity, projectId: run.id,
-    provider: null, controller, profile: payload.profile, projectFallback: scope }));
+    provider: null, controller, profile: payload.level ?? payload.profile, projectFallback: scope }));
   return { ...result, projectPlan: true, projectFallback: true };
 }
 
@@ -2519,7 +2524,7 @@ async function projectFromChat(convId, last, controller, preferences, payload, t
   return projectRun(convId, controller, async () => {
     const run = await projectOrchestration.start({ convId, taskId, submissionId: payload.requestId, goal: last.content, intentKind: payload.intentKind, constraints: preferences.constraints,
       config: options, plannerUnavailable, plannerRequested: preferences.planner, providers: external.map(({ id }) => id), signal: controller.signal, workspaceId, workspaceKind, root: scope.root,
-      thinking: generation.resolve(config.getConfig(), payload.profile, currentSlotContext).thinking });
+      level: generation.levelOf(payload.level ?? payload.profile, generation.read(config.getConfig()).level) });
     return run.tasks.length && (options.autoContinue || options.mode === 'autonomous') && !controller.signal.aborted
       ? projectOrchestration.resume(convId, controller.signal).catch((error) => { throw Object.assign(error, { phase: error.phase || 'started' }); }) : run;
   }, preferences.mode === 'auto' ? run => fallbackAgent(run, controller, payload, last) : undefined);

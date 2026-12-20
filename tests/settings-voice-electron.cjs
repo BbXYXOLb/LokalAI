@@ -184,7 +184,7 @@ async function main() {
     await page.getByRole('button', { name: 'Настройки', exact: true }).click();
     await page.evaluate(() => window.SettingsCenter.choose('autonomy'));
     const intentForm = page.locator('#intent-settings');
-    await intentForm.getByLabel('Глобальный режим').selectOption('direct');
+    await intentForm.getByLabel('Подготовка ТЗ для сложных задач').selectOption('direct');
     await intentForm.getByRole('button', { name: 'Сохранить', exact: true }).click();
     await page.locator('#intent-spec').waitFor({ state: 'hidden' });
     await page.getByRole('button', { name: 'Чаты', exact: true }).click();
