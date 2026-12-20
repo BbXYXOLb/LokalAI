@@ -547,7 +547,12 @@ function createContextProbe(onCapabilities = () => {}) {
       if (key === identity) {
         const generation = result.data?.default_generation_settings;
         context = asNumber(generation?.n_ctx);
-        onCapabilities(generation != null && Object.hasOwn(generation, 'reasoning_budget_tokens'));
+        const template = result.data?.chat_template_tool_use || result.data?.chat_template;
+        const info = typeof template === 'string' && template ? {
+          hash:require('node:crypto').createHash('sha256').update(template).digest('hex').slice(0,12),
+          tools:/\btools\b/.test(template), calls:/\btool_calls\b/.test(template),
+        } : undefined;
+        onCapabilities(generation != null && Object.hasOwn(generation, 'reasoning_budget_tokens'), info);
       }
     }).catch(() => {
       if (key === identity) { context = null; onCapabilities(false); }

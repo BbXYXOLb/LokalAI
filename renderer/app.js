@@ -1135,6 +1135,9 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
       details.append(element('pre', '', task.progressDiagnostics.map((round) =>
         'Запрос ' + round.query + ' · ' + round.response + ' · без прогресса ' + round.stagnant + '/' + round.limit +
         ' · смен стратегии ' + round.recovery + ' · ' + (reasons[round.cause] || '') + '\n' +
+        (round.request?.advised ? 'Исполнителю передан совет консультанта\n' : '') +
+        (round.request?.argumentFault ? 'Вызов отклонён · ' + round.request.argumentFault.origin + ' · ' +
+          round.request.argumentFault.reason + ' · ' + JSON.stringify(round.request.toolDiagnostic || {}) + '\n' : '') +
         (round.request?.wire ? 'Адаптер ' + round.request.wire.adapter + ' · ' + round.request.wire.names.length +
           ' инструментов · ' + (round.request.wire.hash === round.request.catalogHash ? 'схемы совпадают' : 'состав или схема изменены') +
           ' · ' + round.request.wire.hash.slice(0, 12) + '\n' : '') +

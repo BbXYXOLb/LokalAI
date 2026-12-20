@@ -38,14 +38,25 @@ function completeEnvelope(input) {
 
 // Only complete JSON is eligible for execution, including a complete fenced value.
 // Never extract a command from a sentence or a damaged batch.
-function objectResponse(value) {
+function objectResponse(value, diagnostic) {
   for (let depth=0; depth<2 && typeof value==='string'; depth++) {
     const text = value.trim();
     const fence = /^```(?:json)?[ \t]*\r?\n([\s\S]*)\r?\n[ \t]*```$/i.exec(text);
     try { value = JSON.parse(fence ? fence[1] : text); }
-    catch { return null; }
+    catch (error) {
+      // JSON.parse messages can include user input. Keep only the offset and error class.
+      if (diagnostic) {
+        const offset = /at position (\d+)/.exec(error.message);
+        if (offset) diagnostic.position = Number(offset[1]);
+        diagnostic.json = /unexpected end|unterminated/i.test(error.message) || diagnostic.position === text.length
+          ? 'unexpected-end' : 'syntax';
+      }
+      return null;
+    }
   }
-  return value && typeof value==='object' && !Array.isArray(value) ? value : null;
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  if (diagnostic) diagnostic.json = 'not-object';
+  return null;
 }
 
 function unwrap(value,key) {

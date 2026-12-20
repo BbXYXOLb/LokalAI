@@ -65,6 +65,7 @@ function setup(t, respond, options={}) {
       local(messages,opts) {
         const advice = messages.some(m=>m.content?.includes('проверь структуру входа'));
         local.push({advice,stage:!!opts.tools});
+        if (opts.tools && options.stream) return require('../core/llm').chatStream(messages,opts);
         return respond({messages,advice,stage:!!opts.tools,n:local.filter(x=>x.stage).length,permissions,workspaceId});
       }}});
   return {requests,local,store,convId,workspaceId,root,engine,cfg,async run(){
@@ -311,4 +312,49 @@ test('корректный формат после совета не доказ�
     settle({consultations:[event]},task,'Этап не прошёл проверку');
     assert.equal(event.status,'Этап не прошёл проверку');
   }
+});
+
+test('совет после повреждённой партии остаётся на локальную правку без повторной отправки',async t=>{
+  const requests=[];
+  const server=require('node:http').createServer(async(req,res)=>{
+    const chunks=[];
+    for await(const chunk of req) chunks.push(chunk);
+    const {messages}=JSON.parse(Buffer.concat(chunks));
+    const n=requests.push(messages);
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    const frame=(delta,finish_reason)=>res.write('data: '+JSON.stringify({choices:[{delta,finish_reason}]})+'\n\n');
+    if (n===5) frame({content:'Готово'},'stop');
+    else {
+      const fixed=n===4 && messages.some(m=>m.content?.includes('проверь структуру входа'));
+      const call=(index,args)=>({index,id:'private-'+n+'-'+index,function:{name:'fs.write',arguments:args}});
+      frame({reasoning_content:'ЛИЧНОЕ'});
+      if (fixed) frame({tool_calls:[call(0,JSON.stringify({path:'result.txt',content:'verified'}))]},'tool_calls');
+      else {
+        frame({tool_calls:[call(0,JSON.stringify({path:'source.txt',content:'WRONG'})),call(1,'{"path":')]});
+        frame({tool_calls:[{index:1,function:{arguments:'"ЛИЧНОЕ'}}]},'length');
+      }
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1');
+  await require('node:events').once(server,'listening');
+  const cfg=require('../core/config').getConfig().engine, before={...cfg};
+  t.after(()=>{server.close();Object.assign(cfg,before);});
+  Object.assign(cfg,{host:'127.0.0.1',port:server.address().port,backend:'llama'});
+  const f=setup(t,()=>plan,{stream:true,policy:{data:'diagnostics'}});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify(run.errors));
+  assert.equal(f.requests.length,1);
+  assert.equal(requests.length,5);
+  for (const i of [2,3]) assert.ok(requests[i].some(m=>m.content?.includes('проверь структуру входа')));
+  assert.match(JSON.stringify(requests[3]),/обрезан по лимиту.*один вызов/);
+  const trace=f.store.getOrchestration(f.convId).tasks[0].progressDiagnostics[0].request;
+  assert.equal(trace.toolDiagnostic.finish,'length');
+  assert.equal(trace.toolDiagnostic.slot,1);
+  assert.equal(trace.toolDiagnostic.json,'unexpected-end');
+  assert.doesNotMatch(JSON.stringify(trace)+f.requests[0],/private-1|ЛИЧНОЕ|WRONG/);
+  assert.doesNotMatch(f.requests[0],/reasoningBytes|completionTokens|toolDiagnostic/);
+  assert.equal(run.consultations[0].repair.executed,true);
+  assert.equal(fs.readFileSync(path.join(f.root,'source.txt'),'utf8'),'input = 42');
+  assert.equal(fs.readFileSync(path.join(f.root,'result.txt'),'utf8'),'verified');
 });

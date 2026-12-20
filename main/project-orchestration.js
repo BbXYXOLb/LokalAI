@@ -806,7 +806,7 @@ function activity(run, target, save) {
 
 const { actionJournal, policyKey } = require('../core/action-journal');
 const { requestAccess } = require('./project-permissions');
-function createProjectOrchestration({ confirmProject, store, model, tools, providers, changed, context, toolMode = async () => 'allow', reasoningSupport = () => false, workspacePermissions, failure, redact = (value) => value }) {
+function createProjectOrchestration({ confirmProject, store, model, tools, providers, changed, context, toolMode = async () => 'allow', reasoningSupport = () => false, templateInfo = () => undefined, workspacePermissions, failure, redact = (value) => value }) {
   const consult = createEscalation({ providers, toolMode, tools, model, redact,
     canShare: id => workspacePermissions?.canShare(id),
     scopeFor: run => access(run, workspacePermissions),
@@ -1533,7 +1533,9 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           try {
             if (revision !== (run.updates?.length || 0)) throw changedInput();
             guard.flush();
-            if (task.progressDiagnostics?.at(-1)?.cause === 'progress') {
+            const previous = task.progressDiagnostics?.at(-1);
+            const broken = previous?.request?.argumentFault;
+            if (previous?.cause === 'progress') {
               invalidCall = null;
               if (activeAdvice?.repair) activeAdvice.repair.retry = false;
             }
@@ -1550,7 +1552,11 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
               failedChecks = 0;
               settle(run, task, 'Требуется другая стратегия');
               activeAdvice = advice;
-              if (invalidCall) advice.repair = invalidCall;
+              const damagedTool = previous?.request?.toolDiagnostic?.tool;
+              if (['invalid-object','missing-arguments','interrupted'].includes(broken?.reason) &&
+                  options.tools.some(t=>t.function.name === damagedTool)) {
+                advice.repair = {name:damagedTool,code:'LLM_TOOL_ARGUMENTS',retry:true,revision};
+              } else if (!broken && invalidCall) advice.repair = invalidCall;
               lastCheck = invalidCall = null;
             }
             const recovery = guard.next(!!advice);
@@ -1576,7 +1582,11 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             }
             // Keep the repair available across stream retries and context compaction.
             // Only a new consultation gets the existing guard allowance.
-            if (advice || activeAdvice?.repair?.retry && options.tools.some(t=>t.function.name === activeAdvice.repair.name)) {
+            const repeatHint = broken && activeAdvice?.status === 'Передано исполнителю' &&
+              activeAdvice.repair == null && previous.request.advised;
+            const advised = !!(advice || repeatHint || activeAdvice?.repair?.retry &&
+              options.tools.some(t=>t.function.name === activeAdvice.repair.name));
+            if (advised) {
               messages = [...messages, {role:'user', content:guidance(activeAdvice, options.tools)}];
               if (advice) save();
             }
@@ -1597,7 +1607,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             const maxReasoningBytes = Math.max(1024, Math.min(liveInput, (reasoningBudgetTokens || Math.floor(maxTokens / 3)) * 6));
             options = { ...options, maxTokens, reserveTokens: maxTokens };
             const requestCatalog = manifest(options.tools);
-            const trace = { catalogHash: requestCatalog.hash, skipped, attempt: task.attempts,
+            const trace = { advised, catalogHash: requestCatalog.hash, skipped, attempt: task.attempts,
               thinking: options.thinking, reasoningBudgetTokens, maxReasoningBytes, input: liveInput,
               estimated, capacity: cfg.budget, toolChars, output: options.maxTokens };
             guard.request(trace);
@@ -1608,6 +1618,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
               maxReasoningBytes,
             }, save);
             if (revision !== (run.updates?.length || 0)) throw changedInput();
+            if (response.toolDiagnostic) trace.toolDiagnostic = {...response.toolDiagnostic, template:templateInfo()};
             if (response.argumentFault) trace.argumentFault = response.argumentFault;
             else if (response.toolCalls?.some(call=>call && call.arguments === undefined)) {
               trace.argumentFault = {origin:'adapter',reason:'missing-arguments'};
@@ -1624,6 +1635,9 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             if (supportsReasoningBudget && run.nativeReasoningBudget !== false && /HTTP (400|422)\b/.test(error.message) && /reasoning_budget_tokens/i.test(error.message)) {
               run.nativeReasoningBudget = false;
               save();
+            }
+            if (/failed to parse tool call arguments as json/i.test(error.message)) {
+              trace.argumentFault = {origin:trace.wire?.adapter === 'ollama-json' ? 'adapter' : 'server',reason:'parse-rejected'};
             }
             terminalError = error;
             guard.response(signal.aborted ? 'aborted' : 'model-error');

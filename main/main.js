@@ -2203,7 +2203,8 @@ function quit() {
 // ---------- мониторинг: пушим снапшот раз в секунду ----------
 function startMonitorLoop() {
   const sampleHost = createHostSampler();
-  const slotContext = createContextProbe((supported) => { nativeReasoningBudget = supported; });
+  let templateInfo;
+  const slotContext = createContextProbe((supported, info) => { nativeReasoningBudget = supported; templateInfo = info; });
   let busy = false;
   setInterval(async () => {
     if (busy) return; // предыдущий снапшот ещё в пути (nvidia-smi может тормозить)
@@ -2530,7 +2531,7 @@ function initDb() {
     const file = config.resolvePath(cfg.paths && cfg.paths.sqlite);
     store = db.createStore(file);
     projectOrchestration = createProjectOrchestration({
-      store, confirmProject: workspace.confirm, workspacePermissions: projectPermissions, toolMode: workspace.mode, providers: () => modelSettings, context: () => currentSlotContext, reasoningSupport: () => nativeReasoningBudget,
+      store, confirmProject: workspace.confirm, workspacePermissions: projectPermissions, toolMode: workspace.mode, providers: () => modelSettings, context: () => currentSlotContext, reasoningSupport: () => nativeReasoningBudget, templateInfo: () => templateInfo,
       changed: (convId) => publish('project:changed', { convId }),
       failure: (error, phase, run) => diagnose(error, phase, { convId: run.convId, taskId: run.id }),
       redact(value) {

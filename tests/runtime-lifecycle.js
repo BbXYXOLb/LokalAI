@@ -602,3 +602,81 @@ test('после открытия SQLite тот же запрос продолж
   assert.equal(corrected.tasks[0].goal,task.goal);
   assert.equal(corrected.repairDraft,undefined);
 });
+
+test('llama HTTP и SSE — границы UTF-8, многострочный data, параллельные фрагменты и причины отказов',async t=>{
+  let send;
+  const server=createServer((req,res)=>{req.resume();send(res);});
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const cfg=require('../core/config').getConfig().engine, before={...cfg};
+  t.after(()=>{server.close();Object.assign(cfg,before);});
+  Object.assign(cfg,{host:'127.0.0.1',port:server.address().port,backend:'llama'});
+  const request=(stream=true)=>llm[stream?'chatStream':'chatComplete']([{role:'user',content:'Тест'}],{
+    tools:[{type:'function',function:{name:'fs.write',parameters:{type:'object'}}}],maxTokens:512,thinking:'off'});
+  const call=(index,id,args,name)=>({index,id,function:{name,arguments:args}});
+  const args=JSON.stringify({content:'Я ЛИЧНОЕ'});
+  const frame=(calls,finish_reason)=>JSON.stringify({choices:[{delta:{tool_calls:calls},finish_reason}]});
+  const sse=(...frames)=>{send=res=>{
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    for(const value of frames) res.write('data: '+value+'\r\n\r\n');
+    res.end('data: [DONE]\r\n\r\n');
+  };};
+  const calls=[call(0,'private-id',args,'fs.write')];
+  sse(frame(calls,'tool_calls').replace(':[',':\r\ndata: ['));
+  assert.deepEqual((await request()).toolCalls?.[0].arguments,JSON.parse(args));
+  send=res=>{
+    const buf=Buffer.from(JSON.stringify({choices:[{message:{tool_calls:calls},finish_reason:'tool_calls'}]}));
+    const offset=buf.indexOf('Я')+1;
+    res.write(buf.subarray(0,offset));
+    setTimeout(()=>res.end(buf.subarray(offset)),20);
+  };
+  assert.deepEqual((await request(false)).toolCalls[0].arguments,JSON.parse(args));
+  sse(JSON.stringify({choices:[{delta:{reasoning_content:'ЛИЧНОЕ'}}]}),
+    frame([call(1,'private-id','{"content":"ЛИЧНОЕ','fs.write')]),
+    frame([call(0,'other','{}','fs.list')]),frame([call(1,'private-id','!')],'length'));
+  const damaged=await request();
+  assert.equal(damaged.toolCalls,null);
+  assert.equal(damaged.toolDiagnostic.slot,1);
+  assert.equal(damaged.toolDiagnostic.json,'unexpected-end');
+  assert.equal(damaged.toolDiagnostic.fragments,2);
+  assert.equal(damaged.toolDiagnostic.finish,'length');
+  assert.equal(damaged.toolDiagnostic.tool,'fs.write');
+  assert.equal(damaged.toolDiagnostic.maxTokens,512);
+  assert.ok(damaged.toolDiagnostic.reasoningBytes>0);
+  assert.doesNotMatch(JSON.stringify([damaged.toolDiagnostic,damaged.argumentFault]),/ЛИЧНОЕ|private-id/);
+  for(const [second,reason] of [
+    [call(1,'private-id','{}','fs.write'),'id-index-conflict'],
+    [call(0,'other','{}','fs.write'),'index-id-conflict'],
+    [call(0,'private-id','x'),'invalid-object'],
+  ]) {
+    sse(frame(calls),frame([second],'tool_calls'));
+    const reply=await request();
+    assert.equal(reply.toolCalls,null);
+    assert.equal(reply.argumentFault.reason,reason);
+  }
+  sse(frame([call(0,'x','{"a":','fs.write'),call(1,'y','{}','fs.list')]),frame([call(undefined,undefined,'1}')],'tool_calls'));
+  assert.equal((await request()).argumentFault.reason,'ambiguous-index');
+  send=res=>res.end(JSON.stringify({choices:[{message:{tool_calls:[call(0,'private-id','{"content":"ЛИЧНОЕ','fs.write')]},finish_reason:'stop'}]}));
+  const nonstream=await request(false);
+  assert.equal(nonstream.toolCalls,null);
+  assert.equal(nonstream.toolDiagnostic.json,'unexpected-end');
+  assert.equal(nonstream.argumentFault.origin,'HTTP');
+  assert.doesNotMatch(JSON.stringify(nonstream.toolDiagnostic),/ЛИЧНОЕ|private-id/);
+  sse(frame([call(0,'x','{"a":','fs.write'),call(1,'y','{}','fs.list')]),frame([call(undefined,'x','1}')],'tool_calls'));
+  assert.deepEqual((await request()).toolCalls.map(c=>c.arguments),[{a:1},{}]);
+});
+
+test('диагностика шаблона использует только признаки из /props и сбрасывается при отключении',async t=>{
+  const api=require('../core/engine-http');
+  const current=require('../core/engine').apiEngine();
+  const values=[];
+  t.mock.method(api,'get',async()=>({data:{chat_template:'ЛИЧНОЕ {{tools}} {{message.tool_calls}}'}}));
+  const probe=require('../main/workspace').createContextProbe((enabled,info)=>values.push(info));
+  probe({...current,model:'fixture',running:true,modelLoaded:true});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(values.at(-1).tools,true);
+  assert.equal(values.at(-1).calls,true);
+  assert.doesNotMatch(JSON.stringify(values),/ЛИЧНОЕ/);
+  probe({...current,running:false});
+  assert.equal(values.at(-1),undefined);
+});

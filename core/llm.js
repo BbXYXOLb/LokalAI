@@ -35,24 +35,42 @@ function computeTiming(usage, ms) {
   return tokPerSec;
 }
 
+// Local-only metadata. Do not retain wire IDs, model text, arguments or parser messages.
+function toolDiagnostic(body, raw, originalName, slot, finish, reasoningBytes, usage, done) {
+  const call = raw?.[slot];
+  const fn = call?.function;
+  const args = fn?.arguments;
+  const name = typeof fn?.name === 'string' && originalName(fn.name);
+  return {
+    finish:finish == null ? null : ['length','stop','tool_calls','content_filter','function_call'].includes(finish) ? finish : 'other',
+    done, maxTokens:body.max_tokens, completionTokens:Number.isSafeInteger(usage?.completion_tokens) ? usage.completion_tokens : undefined,
+    thinking:body.chat_template_kwargs?.enable_thinking, reasoningBytes, slots:Array.isArray(raw) ? raw.length : 0,
+    slot, fragments:call?.fragments, idPresent:!!call?.id, indexed:call?.indexed,
+    tool:body.tools?.some(t=>t.function?.name === name) ? name : undefined,
+    format:args == null ? 'missing' : Array.isArray(args) ? 'array' : typeof args,
+    bytes:args == null ? 0 : Buffer.byteLength(typeof args === 'string' ? args : JSON.stringify(args)),
+  };
+}
+
 // Decode once for both transports. A broken sibling invalidates the batch.
 function normalizeToolCalls(raw, originalName, streamed = false, fault) {
   if (raw == null || Array.isArray(raw) && !raw.length) return null;
-  if (!Array.isArray(raw) || raw.length > 256) return false;
+  const reject = reason => { fault.origin = streamed ? 'SSE' : 'HTTP'; fault.reason = reason; return false; };
+  if (!Array.isArray(raw) || raw.length > 256) return reject('invalid-batch');
   const ids = new Set();
   const out = [];
-  for (const tc of raw) {
-    const fn = tc?.function;
-    if (typeof fn?.name !== 'string' || !fn.name.trim() || tc.type && tc.type !== 'function') return false;
-    if (tc.id && (typeof tc.id !== 'string' || ids.has(tc.id))) return false;
+  for (const [slot,tc] of raw.entries()) {
+    fault.slot = slot;
+    if (!tc) return reject('missing-slot');
+    const fn = tc.function;
+    if (typeof fn?.name !== 'string' || !fn.name.trim() || tc.type && tc.type !== 'function') return reject('invalid-function');
+    if (tc.id && (typeof tc.id !== 'string' || ids.has(tc.id))) return reject('invalid-id');
     if (tc.id) ids.add(tc.id);
-    const args = require('./structured-response').objectResponse(fn.arguments);
+    const args = require('./structured-response').objectResponse(fn.arguments, fault);
     if (!args) {
       // A transport failure never becomes an empty tool invocation.
-      fault.origin = streamed ? 'SSE' : 'HTTP';
-      fault.reason = fn.arguments == null || fn.arguments === '' ? 'missing-arguments' : 'invalid-object';
       if (streamed) fault.fragments = tc.fragments || 0;
-      return false;
+      return reject(fn.arguments == null || fn.arguments === '' ? 'missing-arguments' : 'invalid-object');
     }
     const name = originalName(fn.name);
     require('./tools/contracts').traceArguments(name, args, streamed ? tc.fragments : null);
@@ -161,7 +179,13 @@ async function rawChatComplete(messages, opts = {}) {
       const fault = {};
       const parsedCalls = normalizeToolCalls(msg.tool_calls, originalName, false, fault);
       const calls = parsedCalls && ['length','content_filter'].includes(choice?.finish_reason) ? false : parsedCalls;
-      resolve({ content, reasoning, usage, ...(fault.reason && {argumentFault:fault}), finishReason: calls === false || choice?.finish_reason === 'tool_calls' && !calls ? 'incomplete-tool-call' : opts.detectRepetition && (repeated(content) || repeated(reasoning) || (Array.isArray(msg.tool_calls) && msg.tool_calls.some((call) => repeated(call?.function?.arguments)))) ? 'repetition' : choice?.finish_reason, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: calls || null, raw: data });
+      const invalid = calls === false || choice?.finish_reason === 'tool_calls' && !calls;
+      const {slot,json,position,...issue} = fault;
+      resolve({ content, reasoning, usage, ...(invalid && {
+        argumentFault:issue.reason ? issue : {origin:'HTTP', reason:calls === false ? 'interrupted' : 'invalid-batch'},
+        toolDiagnostic:{...toolDiagnostic(body,msg.tool_calls,originalName,slot,choice?.finish_reason,
+          Buffer.byteLength(typeof reasoning === 'string' ? reasoning : ''),usage), json, position},
+      }), finishReason: invalid ? 'incomplete-tool-call' : opts.detectRepetition && (repeated(content) || repeated(reasoning) || (Array.isArray(msg.tool_calls) && msg.tool_calls.some((call) => repeated(call?.function?.arguments)))) ? 'repetition' : choice?.finish_reason, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: calls || null, raw: data });
     };
     const req = transport.request(
       url,
@@ -176,10 +200,12 @@ async function rawChatComplete(messages, opts = {}) {
       },
       (res) => {
         engineHttp.trace('/v1/chat/completions', route, headers, res.statusCode);
-        let data = '';
+        let data = '', received = 0;
+        res.setEncoding('utf8');
         res.on('data', (c) => {
           data += c;
-          if (opts.provider && data.length > 1024 * 1024) req.destroy(new Error('Ответ провайдера слишком большой'));
+          received += Buffer.byteLength(c);
+          if (opts.provider && received > 1024 * 1024) req.destroy(new Error('Ответ провайдера слишком большой'));
         });
         res.on('end', () => {
           if (res.statusCode !== 200) {
@@ -288,7 +314,10 @@ function rawChatStream(messages, opts = {}) {
       loopChannel = channel;
       requestController.abort();
     }
-    let corrupt = false;
+    let corrupt;
+    function rejectFrame(reason,slot) {
+      corrupt ??= {reason, slot:Number.isInteger(slot) && slot >= 0 && slot <= 255 ? slot : undefined};
+    }
     let decoded = null;
     const finish = (err, extra) => {
       if (settled) return;
@@ -344,6 +373,7 @@ function rawChatStream(messages, opts = {}) {
           return;
         }
         let buffer = '';
+        const dataLines = [];
         let received = 0;
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
@@ -359,13 +389,19 @@ function rawChatStream(messages, opts = {}) {
             let line = buffer.slice(0, idx);
             buffer = buffer.slice(idx + 1);
             line = line.replace(/\r$/, '');
-            if (!line.startsWith('data:')) continue;
-            const dataStr = line.slice(5).trim();
+            // SSE dispatches one event per blank line, not per TCP chunk or data field.
+            if (line) {
+              if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+              continue;
+            }
+            if (!dataLines.length) continue;
+            const dataStr = dataLines.join('\n').trim();
+            dataLines.length = 0;
             if (doneMarker) continue;
             if (!dataStr) continue;
             if (dataStr === '[DONE]') { terminalFrame = doneMarker = true; continue; }
             let evt;
-            try { evt = JSON.parse(dataStr); } catch { corrupt = true; continue; }
+            try { evt = JSON.parse(dataStr); } catch { rejectFrame('invalid-event'); continue; }
             try {
               if (evt.error) {
                 const status = evt.error.status ?? evt.error.code;
@@ -379,7 +415,7 @@ function rawChatStream(messages, opts = {}) {
               const ch = evt.choices && evt.choices[0];
               if (ch?.finish_reason) { finishReason = ch.finish_reason; terminalFrame = true; }
               const d = ch?.delta ?? ch?.message ?? {};
-              if (d.tool_calls?.length && ch?.message && toolCallsAcc && !ch.delta) { corrupt = true; continue; }
+              if (d.tool_calls?.length && ch?.message && toolCallsAcc && !ch.delta) { rejectFrame('mixed-message-delta'); continue; }
               const rDelta = d.reasoning_content || d.reasoning || '';
               const delta = d.content || '';
               if (delta.trim() || d.tool_calls?.length) {
@@ -403,7 +439,7 @@ function rawChatStream(messages, opts = {}) {
                 content += delta;
                 if (opts.onDelta) opts.onDelta(delta, content);
               }
-              if (d.tool_calls != null && !Array.isArray(d.tool_calls)) corrupt = true;
+              if (d.tool_calls != null && !Array.isArray(d.tool_calls)) rejectFrame('invalid-batch');
               if (Array.isArray(d.tool_calls)) {
                 if (d.tool_calls.length && firstTokenAt == null) firstTokenAt = Date.now();
                 for (const [position,t] of d.tool_calls.entries()) {
@@ -411,30 +447,32 @@ function rawChatStream(messages, opts = {}) {
                   // Some endpoints identify parallel calls only by id and send
                   // each delta in its own event. Never append a new id to slot 0.
                   const idx = t?.index ?? (known >= 0 ? known : t?.id && toolCallsAcc?.[position]?.id ? toolCallsAcc.length : position);
-                  if (known >= 0 && known !== idx) { corrupt = true; continue; }
+                  if (known >= 0 && known !== idx) { rejectFrame('id-index-conflict',idx); continue; }
                   if (t?.index == null && !t?.id && toolCallsAcc?.length > 1 && d.tool_calls.length !== toolCallsAcc.length) {
-                    corrupt = true; continue;
+                    rejectFrame('ambiguous-index',idx); continue;
                   }
-                  if (!t || !Number.isInteger(idx) || idx < 0 || idx > 255 || t.type && t.type !== 'function') {
-                    corrupt = true; continue;
+                  if (t?.type && t.type !== 'function') { rejectFrame('invalid-function',idx); continue; }
+                  if (!t || !Number.isInteger(idx) || idx < 0 || idx > 255) {
+                    rejectFrame('invalid-index',idx); continue;
                   }
                   toolCallsAcc ??= [];
                   const slot = toolCallsAcc[idx] ??= { id: null, function: { name: '', arguments: '' } };
-                  if (t.id && slot.id && t.id !== slot.id) corrupt = true;
+                  slot.indexed ||= t.index != null;
+                  if (t.id && slot.id && t.id !== slot.id) rejectFrame('index-id-conflict',idx);
                   if (t.id) slot.id = t.id;
                   const fn = t.function;
                   if (!fn) continue;
-                  if (fn.name != null && typeof fn.name !== 'string') corrupt = true;
+                  if (fn.name != null && typeof fn.name !== 'string') rejectFrame('invalid-name',idx);
                   else if (fn.name && fn.name !== slot.function.name) slot.function.name += fn.name;
                   if (fn.arguments === undefined || fn.arguments === '') continue;
                   slot.fragments = (slot.fragments || 0) + 1;
-                  if (typeof slot.function.arguments !== 'string') { corrupt = true; continue; }
+                  if (typeof slot.function.arguments !== 'string') { rejectFrame('mixed-argument-format',idx); continue; }
                   if (typeof fn.arguments === 'string') {
                     if (feed('tool:' + idx, fn.arguments)) return;
                     slot.function.arguments += fn.arguments;
                   } else if (fn.arguments && typeof fn.arguments === 'object' && !Array.isArray(fn.arguments) && !slot.function.arguments) {
                     slot.function.arguments = fn.arguments;
-                  } else corrupt = true;
+                  } else rejectFrame('invalid-argument-format',idx);
                 }
               }
               if (evt.usage) usage = evt.usage;
@@ -455,14 +493,20 @@ function rawChatStream(messages, opts = {}) {
           for (const [channel, detector] of detectors) {
             if (detector.finish()) { stopLoop(channel); return; }
           }
+          if (dataLines.length === 1 && dataLines[0].trim() === '[DONE]' && !buffer.trim()) {
+            terminalFrame = doneMarker = true;
+          } else if (dataLines.length || buffer.trim().startsWith('data:') && buffer.trim() !== 'data: [DONE]') {
+            rejectFrame('incomplete-event');
+          }
           const fault = {};
           decoded = normalizeToolCalls(toolCallsAcc, originalName, true, fault);
-          if (corrupt || decoded && ['length','content_filter'].includes(finishReason) || decoded === false || toolCallsAcc && !terminalFrame || finishReason === 'tool_calls' && !decoded ||
-              buffer.trim().startsWith('data:') && buffer.trim() !== 'data: [DONE]') {
+          if (corrupt || decoded && ['length','content_filter'].includes(finishReason) || decoded === false || toolCallsAcc && !terminalFrame || finishReason === 'tool_calls' && !decoded) {
+            const {slot,json,position,...issue} = fault;
             finish(null, { toolCalls: null, finishReason: 'incomplete-tool-call',
-              argumentFault: corrupt ? {origin:'SSE',reason:'invalid-stream'} :
-                !terminalFrame || finishReason === 'length' ? {origin:'SSE',reason:'interrupted'} :
-                fault.reason ? fault : {origin:'SSE',reason:'invalid-batch'} });
+              toolDiagnostic:{...toolDiagnostic(body,toolCallsAcc,originalName,corrupt ? corrupt.slot : slot,finishReason,reasoningBytes,usage,doneMarker),
+                ...(!corrupt && {json,position})},
+              argumentFault: corrupt ? {origin:'SSE',reason:corrupt.reason} :
+                issue.reason ? issue : {origin:'SSE',reason:!terminalFrame || decoded ? 'interrupted' : 'invalid-batch'} });
           } else if (!terminalFrame) {
             finish(transportError('LLM_STREAM_CLOSED', 'Поток модели завершился без финального события'));
           } else finish(null);

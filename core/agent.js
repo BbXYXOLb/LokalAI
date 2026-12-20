@@ -294,6 +294,7 @@ function createAgent(opts = {}) {
       if (llmCalls === 0) checkpoint();
       let res;
       let repair = false;
+      let repairCall = '';
       let loopAttempt = 0;
       let withoutThinking = false;
       for (let attempt = 0; ; attempt++) {
@@ -301,7 +302,7 @@ function createAgent(opts = {}) {
         if (llmCalls >= maxAgentSteps) return finish(lastContent, 'max-steps');
         llmCalls++;
         try {
-          const request = repair ? [...messages, { role: 'user', content: 'Предыдущая генерация прервалась. Продолжи исходную задачу без повторов. Если нужен инструмент, отправь один полный JSON-объект аргументов.' }] : messages;
+          const request = repair ? [...messages, { role: 'user', content: repairCall || 'Предыдущая генерация прервалась. Продолжи исходную задачу без повторов. Если нужен инструмент, отправь один полный JSON-объект аргументов.' }] : messages;
           res = await llm.chatComplete(request, {
             ...retrySampling(generation ? sampling(generation) : { temperature: opts.temperature ?? 0.2 }, loopAttempt),
             ...(withoutThinking ? { thinking: 'off' } : {}),
@@ -336,6 +337,10 @@ function createAgent(opts = {}) {
             return finish(lastContent, 'generation-loop', new Error('Генерация остановлена: модель повторяет текст'));
           }
           if (badToolBatch(res)) {
+            const cut = res.toolDiagnostic?.finish === 'length' || res.finishReason === 'length';
+            repairCall = 'Партия не исполнена. ' +
+              (cut ? 'Ответ обрезан по лимиту. Раздели работу на меньшие действия без потери данных. ' : '') +
+              'Верни один вызов через tool_calls с полным JSON-объектом arguments по схеме. Не повторяй ранее успешные операции.';
             if (attempt < maxRetries && llmCalls < maxAgentSteps && generation?.repairJson) {
               repair = true;
               retries++;
