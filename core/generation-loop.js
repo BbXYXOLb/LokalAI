@@ -60,6 +60,11 @@ function retrySampling(options, attempt) {
     repeatPenalty: Math.min(1.6, (options.repeatPenalty ?? 1.1) + .1 * attempt), seed: -1 };
 }
 
+function outputCut(reply) {
+  return (reply.toolDiagnostic?.finish === 'length' || reply.finishReason === 'length') &&
+    !!(reply.toolCalls?.length || reply.toolDiagnostic || reply.structuredOutput);
+}
+
 function badToolBatch(reply) {
   if (reply.finishReason === 'incomplete-tool-call' || reply.finishReason === 'tool_calls' && !reply.toolCalls?.length) return true;
   if (!Array.isArray(reply.toolCalls) || !reply.toolCalls.length) return false;
@@ -68,4 +73,4 @@ function badToolBatch(reply) {
       !t.arguments || Array.isArray(t.arguments) || typeof t.arguments !== 'object'));
 }
 
-module.exports = { createLoopDetector, repeated, retrySampling, badToolBatch };
+module.exports = { createLoopDetector, repeated, retrySampling, badToolBatch, outputCut };

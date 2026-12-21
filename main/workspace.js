@@ -223,7 +223,9 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
       const capacity = getContext();
       function withContext(result) {
         const metrics = modelMetrics(result, reserve);
-        return { ...metrics, context: metrics.context ?? capacity, outputLimit: asNumber(opts.maxTokens) };
+        return { ...metrics, context: metrics.context ?? capacity, outputLimit: asNumber(result.allocatedOutput ?? result.toolDiagnostic?.maxTokens ?? opts.maxTokens),
+          ...(opts.budgetRetry && {budgetRetry:opts.budgetRetry}),
+          ...(result.toolDiagnostic?.finish === 'length' && {cut:'length'}) };
       }
       event('model', { id, state: 'running', summary, step: calls, limit, metrics: { reserve } });
       try {
@@ -552,7 +554,13 @@ function createContextProbe(onCapabilities = () => {}) {
           hash:require('node:crypto').createHash('sha256').update(template).digest('hex').slice(0,12),
           thinking:/\benable_thinking\b/.test(template), tools:/\btools\b/.test(template), calls:/\btool_calls\b/.test(template),
         } : undefined;
-        onCapabilities(generation != null && Object.hasOwn(generation, 'reasoning_budget_tokens'), info);
+        // Some llama-server builds nest sampling fields under params. A
+        // positive advertised prediction count is a conservative upper bound.
+        const params = generation?.params;
+        const limits = [generation?.max_output_tokens,generation?.n_predict,params?.n_predict]
+          .filter(n=>Number.isSafeInteger(n) && n>0);
+        const supports = [generation,params].some(g=>g && Object.hasOwn(g,'reasoning_budget_tokens'));
+        onCapabilities(supports,limits.length ? {...info,outputLimit:Math.min(...limits)} : info);
       }
     }).catch(() => {
       if (key === identity) { context = null; onCapabilities(false); }

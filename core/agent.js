@@ -35,7 +35,7 @@
 const { outcome, toolFailure } = require('./tools/contracts');
 const loopguard = require('./loop-guard');
 const { sampling } = require('./generation');
-const { retrySampling, badToolBatch } = require('./generation-loop');
+const { retrySampling, badToolBatch, outputCut } = require('./generation-loop');
 const compress = require('./compress');
 const errorlog = require('./error-log');
 
@@ -97,9 +97,7 @@ function createAgent(opts = {}) {
   // инструменты с parallel: true в метаданных (см. ARCHITECTURE.md §8).
   // 1 — последовательно (легенда), по умолчанию 4.
   const maxConcurrentTools = Math.min(Math.max(parseInt(limits.maxConcurrentTools, 10) || 1, 1), 8);
-  // Потолок генерации на один LLM-вызов (limits.maxAgentTokens, по
-  // умолчанию 4096): защита от «убежавшей» генерации. finish_reason=length
-  // НЕ завершает ход — агент-цикл продолжает с тем же планом.
+  // Первоначальный бюджет. Расширение возможно только в пределах adaptiveCeiling.
   const maxAgentTokens = opts.generation?.output ?? Math.min(Math.max(parseInt(limits.maxAgentTokens, 10) || 4096, 256), 32768);
   // Сжатие контекста внутри цикла (необязательно):
   // { budgetTokens, summarizer } — см. opts.compression.
@@ -189,6 +187,8 @@ function createAgent(opts = {}) {
       else opts.onCheckpoint(messages);
     };
     const runtimeFailures = new Set();
+    const completed = new Set((opts.actions?.owner?.actions || []).filter(a=>a.state === 'completed').map(a=>a.key));
+    let learnedOutput = maxAgentTokens;
     const strategies = opts.strategies && require('./agent-strategies').createStrategies(opts.strategies);
     const recoverStrategy = (origin, schemas) => {
       if (!strategies.consumeRecovery()) return false;
@@ -297,21 +297,59 @@ function createAgent(opts = {}) {
       let repairCall = '';
       let loopAttempt = 0;
       let withoutThinking = false;
+      let budgetRetry, allocation;
+      const ceiling = generation?.adaptiveCeiling ?? maxAgentTokens;
+      // A substantial recent result can require a proportionately larger
+      // transformation, while old history and catalog size are not demand.
+      const last = messages.at(-1);
+      const volume = last?.role === 'tool' ? compress.estimateTokens([last]) : 0;
+      let requested = Math.min(ceiling,Math.max(learnedOutput,volume));
+      let split = false;
+      let cuts = 0;
       for (let attempt = 0; ; attempt++) {
         if (signal?.aborted) return finish(lastContent, 'aborted');
         if (llmCalls >= maxAgentSteps) return finish(lastContent, 'max-steps');
         llmCalls++;
         try {
           const request = repair ? [...messages, { role: 'user', content: repairCall || 'Предыдущая генерация прервалась. Продолжи исходную задачу без повторов. Если нужен инструмент, отправь один полный JSON-объект аргументов.' }] : messages;
+          const room = generation?.adaptiveCeiling ? generation.budget - compress.estimateTokens([...request,
+            {role:'system',content:JSON.stringify(schemas)}]) : ceiling;
+          // The transport can refine the estimate using the engine tokenizer.
+          allocation = Math.min(requested, room >= 256 ? room : ceiling);
           res = await llm.chatComplete(request, {
             ...retrySampling(generation ? sampling(generation) : { temperature: opts.temperature ?? 0.2 }, loopAttempt),
             ...(withoutThinking ? { thinking: 'off' } : {}),
             tools: schemas, signal,
             ...(opts.onCatalog ? { onCatalog: opts.onCatalog } : {}),
-            maxTokens: maxAgentTokens,
+            maxTokens: allocation,
+            ...(generation?.adaptiveCeiling && {reserveTokens:allocation,adaptive:true}),
+            ...(budgetRetry && {budgetRetry}),
           });
           accumulateUsage(usage, res.usage);
           if (res.aborted) break;
+          if (outputCut(res)) {
+            // The whole batch is discarded. Never concatenate a prefix with a
+            // fresh answer or classify the truncation as a model strategy.
+            const from = res.toolDiagnostic?.maxTokens || res.allocatedOutput || allocation;
+            const available = Math.min(ceiling, res.outputRoom ?? (from < allocation || room < 256 ? from : room));
+            const next = Math.min(available, from * 2);
+            const canGrow = next >= from + 128 && !split && cuts === 0;
+            if (generation?.repairJson && cuts < Math.min(2,generation.budgetRetries ?? maxRetries) &&
+                llmCalls < maxAgentSteps && (canGrow || !split)) {
+              split = !canGrow;
+              requested = canGrow ? next : Math.min(from,available);
+              withoutThinking = true;
+              repair = true;
+              budgetRetry = {from,mode:split?'split':'grow',attempt:++cuts};
+              repairCall = 'Партия не исполнена. Ответ обрезан по лимиту. ' +
+                (split ? 'Раздели результат на меньшие самостоятельные части. Используй только доступные операции, сохраняй ранее записанные части, проверяй их перед изменением. Если безопасное разбиение невозможно, сообщи о препятствии. ' :
+                  'Бюджет ответа увеличен. Сформируй вызов заново. ') +
+                'Верни один завершённый вызов с полным JSON-объектом arguments. Не повторяй ранее успешные операции.';
+              sendStep({kind:'retry',step:llmCalls,attempt:++retries,channel:'generation-budget',from,to:requested,mode:budgetRetry.mode,error:'Исчерпан бюджет генерации'});
+              continue;
+            }
+            return finish(lastContent,'output-limit',Object.assign(new Error('Лимит генерации исчерпан внутри вызова инструмента'),{code:'LLM_GENERATION_BUDGET'}));
+          }
           if (res.finishReason === 'reasoning-limit') {
             if (!withoutThinking && generation?.thinking !== 'off' && maxRetries > 0 && llmCalls < maxAgentSteps) {
               withoutThinking = true;
@@ -337,9 +375,7 @@ function createAgent(opts = {}) {
             return finish(lastContent, 'generation-loop', new Error('Генерация остановлена: модель повторяет текст'));
           }
           if (badToolBatch(res)) {
-            const cut = res.toolDiagnostic?.finish === 'length' || res.finishReason === 'length';
             repairCall = 'Партия не исполнена. ' +
-              (cut ? 'Ответ обрезан по лимиту. Раздели работу на меньшие действия без потери данных. ' : '') +
               'Верни один вызов через tool_calls с полным JSON-объектом arguments по схеме. Не повторяй ранее успешные операции.';
             if (attempt < maxRetries && llmCalls < maxAgentSteps && generation?.repairJson) {
               repair = true;
@@ -361,6 +397,9 @@ function createAgent(opts = {}) {
               continue;
             }
             return finish(lastContent, 'llm-error', new Error('Модель вернула пустой ответ без вызовов инструментов'));
+          }
+          if (generation?.adaptiveCeiling && res.toolCalls?.length && res.usage?.completion_tokens > allocation * .8) {
+            learnedOutput = Math.min(ceiling, Math.max(learnedOutput, Math.ceil(res.usage.completion_tokens * 1.25)));
           }
           break;
         } catch (e) {
@@ -461,9 +500,12 @@ function createAgent(opts = {}) {
         }
         const started = Date.now();
         let call;
-        const action = journal?.begin(name,args,res.externalTurn);
+        const hash = loopguard.actionHash(name,args);
+        const duplicate = budgetRetry && completed.has(hash);
+        const action = duplicate ? null : journal?.begin(name,args,res.externalTurn);
         try {
-          if (action?.refusal) call = action.refusal;
+          if (duplicate) call = {ok:false,repeated:true,code:'ALREADY_EXECUTED',error:'Действие уже выполнено до обрыва. Проверь сохранённый результат.'};
+          else if (action?.refusal) call = action.refusal;
           else if (runtimeFailures.has(name)) {
             call = { ok: false, code: 'TOOL_UNAVAILABLE', error: 'После внутреннего сбоя этот инструмент отключён до возобновления. Проверь результат другим способом.' };
           } else {
@@ -485,7 +527,8 @@ function createAgent(opts = {}) {
           call = { ...call, ok: false, code: blocker.code, error: blocker.reason, blocker };
         }
         call = outcome(call);
-        journal?.finish(action, call);
+        if (call.ok) completed.add(hash);
+        if (action) journal.finish(action, call);
         if (call.code === 'EFFECT_UNKNOWN') uncertain = Object.assign(new Error(call.error), {
           code:call.code, blocker:{ code:call.code, reason:call.error, tool:name, settings:'project-plan',
             action:'Сверьте фактический результат и уточните оставшуюся задачу.' }

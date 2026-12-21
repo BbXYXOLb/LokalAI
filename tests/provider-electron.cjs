@@ -172,7 +172,7 @@ async function main() {
     await active.nth(1).waitFor();
     const delegationRequests = localRequests.slice(delegationStart);
     assert.equal(delegationRequests.length, 2);
-    assert.ok(delegationRequests.every(({ temperature, max_tokens }) => temperature === config.generation.custom.temperature && max_tokens === 8192));
+    assert.ok(delegationRequests.every(({ temperature, max_tokens }) => temperature === config.generation.custom.temperature && max_tokens === 4096));
     const tools = delegationRequests.at(-1).messages.filter(({ role }) => role === 'tool');
     const first = JSON.parse(tools[0].content).result.task_id;
     const second = JSON.parse(tools[1].content).result.task_id;

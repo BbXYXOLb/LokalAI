@@ -125,3 +125,31 @@ test('пустой content с reasoning не завершает агентную
   assert.match(result.error, /пустой ответ/);
   assert.equal(calls, 2);
 });
+
+test('budget split discards siblings and does not replay a successful operation', async () => {
+  const effects = [];
+  let turn = 0;
+  const call = id => ({id, name:'document.section', arguments:{section:id}});
+  const agent = createAgent({
+    generation:{...gen.defaults,input:32000,output:4096,adaptiveCeiling:4096},
+    tools:{openai:()=>[], async call(name,args) {
+      effects.push(args.section);
+      return {ok:true,result:args};
+    }},
+    llm:{async chatComplete(messages,options) {
+      switch (++turn) {
+        case 1:return {toolCalls:[call('first')]};
+        case 2:return {finishReason:'length',toolCalls:[call('discard'),{...call('cut'),arguments:'{"section":'}]};
+        case 3:
+          assert.equal(options.budgetRetry.mode,'split');
+          assert.match(messages.at(-1).content,/меньшие/);
+          return {toolCalls:[{...call('first'),id:'replay'},call('second')]};
+        case 4:return {toolCalls:[call('third')]};
+        default:return {content:'done'};
+      }
+    }},
+  });
+  const result = await agent.run({prompt:'Prepare document sections'});
+  assert.equal(result.ok,true);
+  assert.deepEqual(effects,['first','second','third']);
+});

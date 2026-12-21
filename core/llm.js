@@ -340,6 +340,7 @@ function rawChatStream(messages, opts = {}) {
             {
               content,
               reasoning,
+              reasoningBytes,
               usage,
               serverTimings,
               toolCalls: decoded || null,
@@ -591,7 +592,7 @@ async function withOllama(send, messages, options) {
         structuredOllama: structured,
         structuredCatalog: prepared?.available.map(fn => ({ type: 'function', function: fn })), ...(structured ? { onDelta: undefined } : {}) });
       if (!structured) return result;
-      if (result.aborted || ['length', 'repetition', 'reasoning-limit'].includes(result.finishReason)) return { ...result, content: '', toolCalls: null };
+      if (result.aborted || ['length', 'repetition', 'reasoning-limit'].includes(result.finishReason)) return { ...result, structuredOutput:true, content: '', toolCalls: null };
       const parsed = structuredTools.parse(result.content, prepared.available);
       if (parsed.content) options.onDelta?.(parsed.content, parsed.content);
       return { ...result, ...parsed, finishReason: parsed.toolCalls ? 'tool_calls' : result.finishReason };
@@ -632,17 +633,27 @@ async function checkInput(messages, opts = {}) {
     } catch { /* Optional tokenizer; generation still uses the normal authenticated API. */ }
   }
   (opts.signal?.signal || opts.signal)?.throwIfAborted?.();
-  if (used > limit) throw budgetError(used, limit);
+  if (used > limit && opts.adaptive && budget - used >= 256) {
+    opts.maxTokens = opts.reserveTokens = Math.min(opts.maxTokens,budget-used);
+    if (opts.reasoningBudgetTokens) opts.reasoningBudgetTokens = Math.min(opts.reasoningBudgetTokens,Math.floor(opts.maxTokens/3));
+    opts.onAllocation?.(opts.maxTokens,opts.reasoningBudgetTokens);
+  } else if (used > limit) throw budgetError(used, limit);
 }
 
 async function chatComplete(messages, opts = {}) {
+  if (opts.adaptive) opts = {...opts};
   await checkInput(messages, opts);
-  return withOllama(rawChatComplete, messages, opts);
+  const result = await withOllama(rawChatComplete, messages, opts);
+  if (opts.adaptive) result.allocatedOutput = opts.maxTokens;
+  return result;
 }
 
 async function chatStream(messages, opts = {}) {
+  if (opts.adaptive) opts = {...opts};
   await checkInput(messages, opts);
-  return withOllama(rawChatStream, messages, opts);
+  const result = await withOllama(rawChatStream, messages, opts);
+  if (opts.adaptive) result.allocatedOutput = opts.maxTokens;
+  return result;
 }
 
 module.exports = { health, listModels, chatComplete, chatStream };

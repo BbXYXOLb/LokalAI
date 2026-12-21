@@ -111,6 +111,14 @@ function inference(effort, capabilities, off = false) {
   };
 }
 
+// The stage estimate is a starting point. Only settings and measured capacity
+// are ceilings. Never infer output size from tool names or prompt keywords.
+function initialOutput(values, {goal='',artifacts=[],criteria=[],output=values.output}={}) {
+  const size = Math.ceil(goal.length / 3) + artifacts.length * 256 + criteria.length * 128;
+  const base = size > 1800 ? 8192 : size > 640 || ['deep','maximum'].includes(values.level) ? 4096 : 2048;
+  return Math.min(values.output,output,base);
+}
+
 function sampling(values) {
   return { temperature: values.temperature, maxTokens: values.output, topP: values.topP, topK: values.topK,
     minP: values.minP, repeatPenalty: values.repeatPenalty, frequencyPenalty: values.frequencyPenalty,
@@ -118,4 +126,4 @@ function sampling(values) {
     detectRepetition: values.repeatedText, reserveTokens: values.reserve };
 }
 
-module.exports = { fields, defaults, levels, levelOf, effort, inference, validate, read, resolve, sampling, repeated: require('./generation-loop').repeated };
+module.exports = { fields, defaults, levels, levelOf, initialOutput, effort, inference, validate, read, resolve, sampling, repeated: require('./generation-loop').repeated };

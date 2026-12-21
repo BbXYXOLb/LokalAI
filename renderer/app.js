@@ -1125,7 +1125,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
         'docker-create': 'Docker не создал контейнер', timeout: 'истекло время выполнения инструмента',
         'tool-error': 'ошибка инструмента', 'no-action': 'нет действия', 'no-new-data': 'нет новых данных',
         'reasoning-limit': 'исчерпан бюджет рассуждений', repetition: 'повтор внутри генерации', length: 'исчерпан лимит ответа',
-        'model-error': 'ошибка запроса', 'invalid-call': 'повреждённый вызов', aborted: 'отмена', empty: 'пустой ответ' };
+        'model-error': 'ошибка запроса', 'generation-budget':'обрыв вызова по лимиту ответа', 'invalid-call': 'повреждённый вызов', aborted: 'отмена', empty: 'пустой ответ' };
       details.append(element('summary', '', 'Диагностика прогресса'));
       if (caps) details.append(element('pre', '', [
         ...(plan.plannerCatalog ? ['Планировщик — ' + plan.plannerCatalog.tools.join(', ')] : []),
@@ -1137,6 +1137,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
         'Запрос ' + round.query + ' · ' + round.response + ' · без прогресса ' + round.stagnant + '/' + round.limit +
         ' · смен стратегии ' + round.recovery + ' · ' + (reasons[round.cause] || '') + '\n' +
         (round.request?.advised ? 'Исполнителю передан совет консультанта\n' : '') +
+        (round.request?.cut ? 'Партия не исполнялась · finish_reason=length · ' + JSON.stringify(round.request.toolDiagnostic || {}) + '\n' : '') +
         (round.request?.argumentFault ? 'Вызов отклонён · ' + round.request.argumentFault.origin + ' · ' +
           round.request.argumentFault.reason + ' · ' + JSON.stringify(round.request.toolDiagnostic || {}) + '\n' : '') +
         (round.request?.wire ? 'Адаптер ' + round.request.wire.adapter + ' · ' + round.request.wire.names.length +
@@ -1145,8 +1146,13 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
         (round.request?.estimated ? 'Оценка входа ' + round.request.estimated + ' · окно ' + round.request.capacity + ' · символов инструмента ' + round.request.toolChars + '\n' : '') +
         (round.request ? 'Бюджет входа/ответа ' + round.request.input + '/' + round.request.output + ' · рассуждения ' +
           (round.request.thinking || 'auto') + ' · токены ' + (round.request.reasoningBudgetTokens ?? 'не переданы') +
-          ' · байты ' + round.request.maxReasoningBytes +
-          (round.request.skipped.length ? ' · пропущены при смене стратегии ' + round.request.skipped.join(', ') : '') + '\n' : '') +
+          ' · байты ' + (round.request.reasoningBytes ?? '—') + '/' + round.request.maxReasoningBytes +
+          (round.request.ceiling ? '\nПредел ' + round.request.ceiling + ' · после резерва рассуждений ' + round.request.useful +
+            ' · сгенерировано ' + (round.request.completion ?? 'нет данных') + ' · из них рассуждения ' + (round.request.reasoningUsed ?? 'нет данных') +
+            ' · завершение ' + (round.request.finish || '—') : '') +
+          (round.request.budgetRetry ? '\nПовтор №' + round.request.budgetRetry.attempt + ' · ' + round.request.budgetRetry.from +
+            ' → ' + round.request.output + (round.request.budgetRetry.mode === 'split' ? ' · по частям' : ' · расширение') : '') +
+          (round.request.skipped?.length ? ' · пропущены при смене стратегии ' + round.request.skipped.join(', ') : '') + '\n' : '') +
         [...round.fresh.map((type) => '+ ' + type), ...round.repeated.map((type) => '= ' + type),
           ...round.tools.map(({ name, outcome, code, detail }) => name + ' — ' + outcome + (code ? ' ' + code : '') + (detail ? ' · ' + detail : ''))].join(' · ')).join('\n')));
       card.append(details);

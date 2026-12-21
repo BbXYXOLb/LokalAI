@@ -436,7 +436,10 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     const cfg = config.getConfig();
     let compression = { did: false, before: 0, after: 0 };
     const gen = generation.resolve(cfg, profile, provider ? providerContext(provider) : currentSlotContext, remoteSafe);
-    const effort = generation.effort(gen, projectFallback ? 'project' : 'action', prompt);
+    const route = projectFallback ? 'project' : 'action';
+    const adaptiveCeiling = provider ? gen.output : Math.min(gen.output,templateInfo?.outputLimit ?? Infinity);
+    const initial = Math.min(adaptiveCeiling,generation.initialOutput(gen,{goal:prompt}));
+    const effort = generation.effort(gen,route,prompt,initial);
     profile = gen.level;
     if (projectFallback && !projectFallback.id) gen.checkpoints = false;
     activity.setLimit(gen.steps);
@@ -474,7 +477,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
           if (provider && !projectPermissions.canShare(convId)) throw new Error('Передача данных проекта запрещена');
           const reply = await llm.chatStream(messages, {
             ...options,
-            ...inference(effort, provider, options.thinking === 'off'),
+            ...inference(generation.effort(gen,route,prompt,options.maxTokens), provider, options.thinking === 'off'),
             provider, contextBudget: gen.budget,
             onDelta: (delta, full) => collect('content', delta, full),
             onReasoningDelta: (delta, full) => collect('reasoning', delta, full),
@@ -541,7 +544,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       } : undefined,
       safety: cfg.safety || {},
       limits: { ...cfg.limits, maxAgentSteps: gen.steps, maxToolResultChars: gen.toolChars },
-      generation: gen, checkBudgetInTransport: true,
+      generation: {...gen,output:initial,adaptiveCeiling}, checkBudgetInTransport: true,
       onRepeatedAction: feedback?.recoverLoop, onRecovery: feedback?.recover,
       signal: controller.signal,
       // Автоматическое сжатие контекста внутри цикла (ARCHITECTURE.md §4).

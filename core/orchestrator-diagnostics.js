@@ -32,7 +32,7 @@ const workspaceMessages = {
 };
 const codes = new Set([...Object.keys(workspaceMessages), 'EACCES', 'EPERM', 'ENOENT', 'ACCESS_DENIED', 'ENOSPC', 'ERR_SQLITE_ERROR',
   'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'STALE_RUNTIME', 'INVALID_PLAN', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'INPUT_BUDGET', 'PROJECT_PLAN_EXISTS', 'PROJECT_FILE_INVALID', 'GRADLE_DEPENDENCIES', 'PROCESS_CANCELLED', 'PROJECT_NO_PROGRESS', 'SEMANTIC_LOOP', 'LLM_HTTP_ERROR',
-  'LLM_TOOL_ARGUMENTS', 'LLM_CONNECT_TIMEOUT', 'LLM_IDLE_TIMEOUT', 'LLM_TOTAL_TIMEOUT', 'LLM_STREAM_CLOSED', 'LLM_SERVER_ERROR', 'LLM_REASONING_LIMIT']);
+  'LLM_GENERATION_BUDGET', 'LLM_TOOL_ARGUMENTS', 'LLM_CONNECT_TIMEOUT', 'LLM_IDLE_TIMEOUT', 'LLM_TOTAL_TIMEOUT', 'LLM_STREAM_CLOSED', 'LLM_SERVER_ERROR', 'LLM_REASONING_LIMIT']);
 
 function report(error, phase, { convId, taskId } = {}) {
   const err = error instanceof Error ? error : new Error('Rejected operation');
@@ -80,6 +80,7 @@ function report(error, phase, { convId, taskId } = {}) {
     SEMANTIC_LOOP: 'После перепланирования агент повторил исчерпанную стратегию. Сохранённые данные доступны через data.read.',
     PROJECT_NO_PROGRESS: (stalled.get(err.progressCause) || 'Нет подтверждённого прогресса.') +
       ' Контрольные точки сохранены. Откройте «Диагностика прогресса» в этапе.',
+    LLM_GENERATION_BUDGET: 'Лимит ответа исчерпан внутри вызова. Незавершённая партия не исполнялась. Проверьте максимум ответа проекта, резерв генерации и остаток бюджета.',
     LLM_TOOL_ARGUMENTS: 'Не удалось разобрать вызов. Партия не исполнялась. Причина указана в диагностике запросов этапа.',
     LLM_CONNECT_TIMEOUT: 'Истекло время подключения к модели.',
     LLM_IDLE_TIMEOUT: 'Модель перестала передавать данные.',

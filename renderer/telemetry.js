@@ -179,7 +179,10 @@ window.WorkspaceTelemetry = (() => {
       if (item.kind === 'compression') body.append(element('p', '', fmt(item.before) + ' → ' + fmt(item.after) + ' токенов (оценка)'));
       if (item.kind === 'limit') body.append(element('p', '', fmt(item.from) + ' → ' + fmt(item.limit)));
       if (item.kind === 'model' && item.metrics) {
-        body.append(element('p', 'muted', 'Вход · ' + fmt(item.metrics.prompt) + ' · Выход · ' + fmt(item.metrics.completion)));
+        body.append(element('p', 'muted', 'Вход · ' + fmt(item.metrics.prompt) + ' · Выход · ' + fmt(item.metrics.completion) +
+          ' / ' + fmt(item.metrics.outputLimit) + (item.metrics.cut ? ' · обрыв по лимиту ответа' : '') +
+          (item.metrics.budgetRetry ? ' · повтор после ' + item.metrics.budgetRetry.from +
+            (item.metrics.budgetRetry.mode === 'split' ? ' · по частям' : ' · увеличен бюджет') : '')));
       }
       for (const [label, text] of [['Параметры', item.args], ['Результат', item.result], ['Промежуточный результат', item.intermediate], ['Ошибка', item.error], ['План', item.plan]]) {
         if (text) body.append(element('span', 'detail-title', label), element('pre', '', text));

@@ -60,7 +60,7 @@ function setup(t, respond, options={}) {
   const policyPath = path.join(home,'tools.json');
   fs.writeFileSync(policyPath,JSON.stringify({'fs.edit':'allow','terminal.run':'allow','fs.read':options.readMode || 'allow','fs.write':'allow','delegate.ask':options.policyMode || 'allow'}));
   const workspace = createWorkspace({policyPath,emit(){},getWindow:()=>{dialogs++;}});
-  const open = ()=>createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,
+  const open = ()=>createProjectOrchestration({store,workspacePermissions:permissions,context:()=>options.context || 65536,
     reasoningSupport:()=>true,templateInfo:()=>({thinking:true}),
     providers:()=>cfg,toolMode:workspace.mode,
     tools:(id,tools,signal,scope,unattended,observe)=>workspace.turn(id,observe).tools(tools,signal,scope,true,true,unattended),
@@ -348,7 +348,7 @@ test('совет после повреждённой партии остаётс
       if (fixed) frame({tool_calls:[call(0,JSON.stringify({path:'result.txt',content:'verified'}))]},'tool_calls');
       else {
         frame({tool_calls:[call(0,JSON.stringify({path:'source.txt',content:'WRONG'})),call(1,'{"path":')]});
-        frame({tool_calls:[{index:1,function:{arguments:'"ЛИЧНОЕ'}}]},'length');
+        frame({tool_calls:[{index:1,function:{arguments:'"ЛИЧНОЕ'}}]},'tool_calls');
       }
     }
     res.end('data: [DONE]\n\n');
@@ -364,9 +364,9 @@ test('совет после повреждённой партии остаётс
   assert.equal(f.requests.length,1);
   assert.equal(requests.length,5);
   for (const i of [2,3]) assert.ok(requests[i].some(m=>m.content?.includes('проверь структуру входа')));
-  assert.match(JSON.stringify(requests[3]),/обрезан по лимиту.*один вызов/);
+  assert.match(JSON.stringify(requests[3]),/один вызов.*полным JSON/);
   const trace=f.store.getOrchestration(f.convId).tasks[0].progressDiagnostics[0].request;
-  assert.equal(trace.toolDiagnostic.finish,'length');
+  assert.equal(trace.toolDiagnostic.finish,'tool_calls');
   assert.equal(trace.toolDiagnostic.slot,1);
   assert.equal(trace.toolDiagnostic.json,'unexpected-end');
   assert.doesNotMatch(JSON.stringify(trace)+f.requests[0],/private-1|ЛИЧНОЕ|WRONG/);
@@ -642,4 +642,76 @@ test('исполнитель недоступен после совета, ло�
   assert.equal(f.requests.length,2);
   assert.match(run.consultations.at(-1).status,/503/);
   assert.equal(run.providerRequests,2);
+});
+
+test('nightly.160 — reasoning-limit, length на 4096/4096, полная партия на 8192 без внешних запросов',async t=>{
+  const bodies=[];
+  const content='verified\n'+require('node:crypto').randomBytes(13200).toString('base64');
+  const raw=JSON.stringify({path:'result.txt',content});
+  const server=require('node:http').createServer(async(req,res)=>{
+    const chunks=[];
+    for await(const chunk of req) chunks.push(chunk);
+    const body=JSON.parse(Buffer.concat(chunks));
+    const n=bodies.push(body);
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    const frame=(delta,finish_reason,usage)=>res.write('data: '+JSON.stringify({choices:[{delta,finish_reason}],usage})+'\n\n');
+    const call=(i,args)=>({index:i,id:'call-'+n+'-'+i,function:{name:'fs.write',arguments:args}});
+    if(n===1) frame({reasoning_content:'a'.repeat(8000)});
+    else if(n===2) {
+      frame({tool_calls:[call(0,JSON.stringify({path:'source.txt',content:'WRONG'})),call(1,raw.slice(0,6000))]});
+      frame({tool_calls:[{index:1,function:{arguments:raw.slice(6000,14772)}}]},'length',
+        {completion_tokens:4096,prompt_tokens:1234,total_tokens:5330});
+    } else if(n===3) {
+      frame({tool_calls:[call(0,raw.slice(0,9000))]});
+      frame({tool_calls:[{index:0,function:{arguments:raw.slice(9000)}}]},'tool_calls',
+        {completion_tokens:5300,total_tokens:6800});
+    } else frame({content:'Готово'},'stop');
+    res.end('data: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1');
+  await require('node:events').once(server,'listening');
+  const engine=require('../core/config').getConfig().engine, old={...engine};
+  t.after(()=>{server.close();Object.assign(engine,old);});
+  Object.assign(engine,{host:'127.0.0.1',port:server.address().port,backend:'llama'});
+  const f=setup(t,()=>plan,{...takeoverOptions,level:'deep',context:131072,stream:true,
+    runtime:{context:32000,output:8192,noProgress:1,progressRetries:0}});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify(run.errors));
+  assert.deepEqual(bodies.slice(0,3).map(b=>b.max_tokens),[4096,4096,8192]);
+  assert.ok(bodies[0].reasoning_budget_tokens>0);
+  assert.equal(bodies[1].reasoning_budget_tokens,0);
+  assert.equal(bodies[2].reasoning_budget_tokens,0);
+  assert.equal(bodies[2].chat_template_kwargs.enable_thinking,false);
+  const rounds=f.store.getOrchestration(f.convId).tasks[0].progressDiagnostics;
+  assert.deepEqual(rounds.slice(0,3).map(r=>r.cause),['reasoning-limit','generation-budget','progress']);
+  const trace=rounds[1].request;
+  assert.equal(trace.capacity,131072);
+  assert.equal(trace.input,32000);
+  assert.equal(trace.completion,4096);
+  assert.equal(trace.toolDiagnostic.bytes,14772);
+  assert.equal(trace.toolDiagnostic.finish,'length');
+  assert.equal(trace.toolDiagnostic.json,'unexpected-end');
+  assert.equal(trace.toolDiagnostic.reasoningBytes,0);
+  assert.equal(rounds[1].stagnant,0);
+  assert.equal(rounds[2].request.budgetRetry.mode,'grow');
+  assert.equal(f.requests.length,0);
+  assert.equal(run.tasks[0].attempts,1);
+  assert.equal(fs.readFileSync(path.join(f.root,'source.txt'),'utf8'),'input = 42');
+  assert.equal(fs.readFileSync(path.join(f.root,'result.txt'),'utf8'),content);
+});
+
+test('проектный потолок не превышается, лимит ответа не является ошибкой аргументов',async t=>{
+  const f=setup(t,({stage,opts})=>{
+    if(!stage) return plan;
+    assert.ok(opts.maxTokens<=4096);
+    return {finishReason:'incomplete-tool-call',toolDiagnostic:{finish:'length',maxTokens:opts.maxTokens,json:'unexpected-end'},
+      argumentFault:{origin:'SSE',reason:'invalid-object'}};
+  },{...takeoverOptions,level:'deep',runtime:{output:4096}});
+  const run=await f.run();
+  assert.equal(run.status,'blocked');
+  assert.equal(f.requests.length,0);
+  assert.equal(run.tasks[0].diagnostic.code,'LLM_GENERATION_BUDGET');
+  assert.deepEqual(run.tasks[0].progressDiagnostics.map(r=>r.cause),['generation-budget','generation-budget']);
+  assert.equal(run.tasks[0].progressDiagnostics.at(-1).request.budgetRetry.mode,'split');
+  assert.ok(!fs.existsSync(path.join(f.root,'result.txt')));
 });

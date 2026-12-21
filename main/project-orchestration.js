@@ -19,7 +19,7 @@ const { writeAtomic } = require('../core/settings-center');
 const takeover = require('../core/takeover');
 const { decision, createEscalation, difficulty, guidance, settle, observeRepair } = require('../core/escalation');
 const { createProgressGuard } = require('../core/project-progress-guard');
-const { badToolBatch } = require('../core/generation-loop');
+const { badToolBatch, outputCut } = require('../core/generation-loop');
 const { createAgent, agentSystemPrompt } = require('../core/agent');
 const generation = require('../core/generation');
 const { estimateTokens } = require('../core/compress');
@@ -1011,11 +1011,12 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         return turn.messages;
       },
       response(reply) {
-        if (trace && reply.argumentFault) {
+        if (trace && outputCut(reply)) trace.cut = 'length';
+        else if (trace && reply.argumentFault) {
           trace.argumentFault = reply.argumentFault;
           trace.toolDiagnostic = reply.toolDiagnostic;
         }
-        guard.response(badToolBatch(reply) ? 'invalid-call' : reply.toolCalls?.length ? 'tool-calls' : reply.finishReason || 'text');
+        guard.response(outputCut(reply) ? 'generation-budget' : badToolBatch(reply) ? 'invalid-call' : reply.toolCalls?.length ? 'tool-calls' : reply.finishReason || 'text');
       },
       finish() {
         feedback.release('Завершение хода · локальная проверка');
@@ -1061,7 +1062,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
     const response = await model.local(messages, { ...options, contextBudget: Math.min(options.contextBudget || budget, budget) });
     const actual = response.usage?.total_tokens;
     if (Number.isSafeInteger(actual) && actual > 0) {
-      run.localTokens = used + actual;
+      run.localTokens += actual - reserve;
       save();
     }
     return response;
@@ -1596,9 +1597,10 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       const base = estimateTokens([{ content: JSON.stringify(input) }, { content: JSON.stringify(schemas) }]);
       const demand = base + Math.ceil(toolChars / 3) + 2048;
       const inputLimit = Math.min(cfg.input, Math.max(task.context, demand));
-      const output = Math.min(task.output, cfg.output, Math.max(256, cfg.budget - demand));
+      const adaptiveCeiling = Math.min(run.config.output,cfg.output,templateInfo()?.outputLimit ?? Infinity);
+      const output = Math.min(adaptiveCeiling,generation.initialOutput(cfg,task));
       const effort = generation.effort(cfg,'project',task.goal,output);
-      const profile = { ...cfg, input: inputLimit, output, reserve: output,
+      const profile = { ...cfg, input: inputLimit, output, reserve: output, adaptiveCeiling, budgetRetries:cfg.repairJson ? cfg.retries : 0,
         steps: task.steps, thinking: task.attempts > 1 ? 'off' : run.level ? effort.thinking : (run.thinking || 'auto'), retries: 1, repeatedText: true,
         repeatedActions: true, repairJson: true };
       const supportsReasoningBudget = reasoningSupport() && run.nativeReasoningBudget !== false;
@@ -1788,40 +1790,54 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             tracker.step();
             let reasoningBudgetTokens = supportsReasoningBudget && run.nativeReasoningBudget !== false
               ? (options.thinking === 'off' ? 0 : reasoningBudget) : undefined;
-            const estimated = estimateTokens([...messages, { content: JSON.stringify(options.tools) }]);
+            const estimated = estimateTokens([...messages, { role:'system', content: JSON.stringify(options.tools) }]);
             const { used, limit } = projectBudget(run);
             const available = Math.min(cfg.budget, limit - used) - estimated;
-            const maxTokens = available >= 256 ? Math.min(options.maxTokens, available) : options.maxTokens;
+            const minimum = Math.min(256,options.maxTokens);
+            if (limit-used-estimated < minimum)
+              throw Object.assign(new Error('Недостаточно токенов проекта для следующего вызова'),{code:'PROJECT_BUDGET'});
+            const maxTokens = Math.min(options.maxTokens, Math.max(minimum, available));
             const liveInput = Math.min(cfg.budget - maxTokens, Math.max(profile.input, estimated));
             if (reasoningBudgetTokens) reasoningBudgetTokens = Math.min(reasoningBudgetTokens, Math.floor(maxTokens / 3));
             const maxReasoningBytes = Math.min(liveInput, supportsReasoningBudget || templateInfo()?.thinking
-              ? effort.maxReasoningBytes : Math.max(1024, Math.floor(maxTokens / 3) * 6));
+              ? Math.min(effort.maxReasoningBytes,Math.max(1024,Math.floor(maxTokens/3)*6)) : Math.max(1024, Math.floor(maxTokens / 3) * 6));
             options = { ...options, maxTokens, reserveTokens: maxTokens };
             const requestCatalog = manifest(options.tools);
             const trace = { advised, catalogHash: requestCatalog.hash, skipped, attempt: task.attempts,
               thinking: options.thinking, reasoningBudgetTokens, maxReasoningBytes, input: liveInput,
-              estimated, capacity: cfg.budget, toolChars, output: options.maxTokens };
+              estimated, capacity: cfg.budget, toolChars, output: options.maxTokens, ceiling:adaptiveCeiling,
+              useful:maxTokens-(reasoningBudgetTokens || 0), budgetRetry:options.budgetRetry };
             guard.request(trace);
             options.onCatalog = wire => { trace.wire = wire; };
             const response = await local(run, messages, { ...options, requireTools: true, contextBudget: liveInput + maxTokens,
+              onAllocation(actual, reasoning) {
+                trace.output = actual;
+                trace.reasoningBudgetTokens = reasoning;
+                trace.useful = actual - (reasoning || 0);
+              },
               reasoningBudgetTokens, templateThinking:!!templateInfo()?.thinking,
               onDelta: () => tracker.heartbeat(), onReasoningDelta: () => tracker.heartbeat(),
               maxReasoningBytes,
             }, save);
             if (revision !== (run.updates?.length || 0)) throw changedInput();
+            trace.completion = response.usage?.completion_tokens ?? response.toolDiagnostic?.completionTokens;
+            trace.reasoningBytes = response.reasoningBytes ?? response.toolDiagnostic?.reasoningBytes;
+            trace.reasoningUsed = response.usage?.completion_tokens_details?.reasoning_tokens;
+            trace.finish = response.toolDiagnostic?.finish || (['length','stop','tool_calls','reasoning-limit','repetition','incomplete-tool-call'].includes(response.finishReason) ? response.finishReason : undefined);
             if (response.toolDiagnostic) trace.toolDiagnostic = {...response.toolDiagnostic, template:templateInfo()};
-            if (response.argumentFault) trace.argumentFault = response.argumentFault;
+            if (outputCut(response)) trace.cut = 'length';
+            else if (response.argumentFault) trace.argumentFault = response.argumentFault;
             else if (response.toolCalls?.some(call=>call && call.arguments === undefined)) {
               trace.argumentFault = {origin:'adapter',reason:'missing-arguments'};
             }
-            guard.response(response.aborted ? 'aborted' :
+            guard.response(response.aborted ? 'aborted' : outputCut(response) ? 'generation-budget' :
               ['reasoning-limit', 'repetition', 'length'].includes(response.finishReason) ? response.finishReason :
               badToolBatch(response) ? 'invalid-call' :
               response.toolCalls?.length ? 'tool-calls' :
               response.content?.trim() ? 'text' : 'empty');
             tracker.update('analysis');
             tokens += response.usage?.total_tokens || 0;
-            return response;
+            return {...response,allocatedOutput:trace.output,outputRoom:trace.output < maxTokens ? trace.output : Math.min(adaptiveCeiling, Math.max(trace.output,available))};
           } catch (error) {
             if (supportsReasoningBudget && run.nativeReasoningBudget !== false && /HTTP (400|422)\b/.test(error.message) && /reasoning_budget_tokens/i.test(error.message)) {
               run.nativeReasoningBudget = false;

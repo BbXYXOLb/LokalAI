@@ -43,7 +43,7 @@ test('nightly.141 — все восемь этапов, исходная цел�
   const raw = fenced(fixture);
   const parsed = validatePlan(raw,settings(),[],'D:/ai_projects');
   assert.equal(parsed.tasks[0].goal.length,838);
-  assert.deepEqual(parsed.tasks,fixture.tasks.map(task=>({...task,context:12000,steps:12,output:2048})));
+  assert.deepEqual(parsed.tasks,fixture.tasks.map(task=>({...task,context:12000,steps:12,output:8192})));
   let plans = 0;
   const engine = createProjectOrchestration({store,workspacePermissions:permissions,context:()=>65536,providers:()=>({}),
     tools:(_,registry)=>registry, model:{ local(messages,opts) {
@@ -670,12 +670,13 @@ test('диагностика шаблона использует только п
   const api=require('../core/engine-http');
   const current=require('../core/engine').apiEngine();
   const values=[];
-  t.mock.method(api,'get',async()=>({data:{chat_template:'ЛИЧНОЕ {{tools}} {{message.tool_calls}}'}}));
+  t.mock.method(api,'get',async()=>({data:{default_generation_settings:{params:{n_predict:3072,reasoning_budget_tokens:0}},chat_template:'ЛИЧНОЕ {{tools}} {{message.tool_calls}}'}}));
   const probe=require('../main/workspace').createContextProbe((enabled,info)=>values.push(info));
   probe({...current,model:'fixture',running:true,modelLoaded:true});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(values.at(-1).tools,true);
   assert.equal(values.at(-1).calls,true);
+  assert.equal(values.at(-1).outputLimit,3072);
   assert.doesNotMatch(JSON.stringify(values),/ЛИЧНОЕ/);
   probe({...current,running:false});
   assert.equal(values.at(-1),undefined);

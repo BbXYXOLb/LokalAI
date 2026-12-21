@@ -9,7 +9,7 @@ const { textError } = require('./input-budget');
 
 const defaults = Object.freeze({
   mode: 'auto', project: '', planner: 'local', maxTasks: 12, context: 12000,
-  tokenBudget: 1000000, output: 2048, steps: 12, noProgress: 3, progressRetries: 1, attempts: 2, parallel: 2, wallMinutes: 480, autoContinue: true, constraints: '', testCommand: '',
+  tokenBudget: 1000000, output: 8192, steps: 12, noProgress: 3, progressRetries: 1, attempts: 2, parallel: 2, wallMinutes: 480, autoContinue: true, constraints: '', testCommand: '',
 });
 const settingsRanges = {
   tokenBudget: [30000, 10000000], maxTasks: [1, 24], context: [2048, 1048576], output: [256, 65536], steps: [1, 500],
@@ -713,7 +713,7 @@ function createOrchestrator({ store, plan, execute, recover, verify, baseline, r
         }
         settle(run, task, 'Этап не прошёл проверку');
         if (recover && task.model === 'local' && !error.blocker && !awaitingApproval(error.code) &&
-            run.config.mode === 'autonomous' && !['ACCESS_DENIED','PROJECT_BUDGET','ENGINE_AUTH_REQUIRED','EFFECT_UNKNOWN'].includes(error.code)) {
+            run.config.mode === 'autonomous' && !['ACCESS_DENIED','PROJECT_BUDGET','LLM_GENERATION_BUDGET','ENGINE_AUTH_REQUIRED','EFFECT_UNKNOWN'].includes(error.code)) {
           const advice = await tracked(run, persist => recover(run, task, phase, error, signal, persist));
           if (cancelled()) return;
           if (advice) {
@@ -727,7 +727,7 @@ function createOrchestrator({ store, plan, execute, recover, verify, baseline, r
         task.error = task.diagnostic.message;
         if (!awaitingApproval(error.code)) run.errors.push({ task: task.id, error: task.error, at: Date.now() });
         if (run.errors.length > 100) run.errors.shift();
-        task.status = !error.blocker && !awaitingApproval(error.code) && !['ACCESS_DENIED', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'PROJECT_NO_PROGRESS', 'SEMANTIC_LOOP'].includes(error.code) && !['llm-error', 'same-action-repeated', 'action-cycle', 'generation-loop'].includes(error.stopReason) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
+        task.status = !error.blocker && !awaitingApproval(error.code) && !['ACCESS_DENIED', 'PROJECT_BUDGET', 'LLM_GENERATION_BUDGET', 'ENGINE_AUTH_REQUIRED', 'PROJECT_NO_PROGRESS', 'SEMANTIC_LOOP'].includes(error.code) && !['llm-error', 'same-action-repeated', 'action-cycle', 'generation-loop'].includes(error.stopReason) && task.model === 'local' && canRetry(run, task) ? 'pending' : 'blocked';
       }
     } finally {
       if (cancelled()) {
