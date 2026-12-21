@@ -1125,7 +1125,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
         'docker-create': 'Docker не создал контейнер', timeout: 'истекло время выполнения инструмента',
         'tool-error': 'ошибка инструмента', 'no-action': 'нет действия', 'no-new-data': 'нет новых данных',
         'reasoning-limit': 'исчерпан бюджет рассуждений', repetition: 'повтор внутри генерации', length: 'исчерпан лимит ответа',
-        'model-error': 'ошибка запроса', 'generation-budget':'обрыв вызова по лимиту ответа', 'invalid-call': 'повреждённый вызов', aborted: 'отмена', empty: 'пустой ответ' };
+        'model-error': 'ошибка запроса', 'generation-budget':'обрыв вызова по лимиту ответа', 'argument-part':'сборка аргументов', 'invalid-call': 'повреждённый вызов', aborted: 'отмена', empty: 'пустой ответ' };
       details.append(element('summary', '', 'Диагностика прогресса'));
       if (caps) details.append(element('pre', '', [
         ...(plan.plannerCatalog ? ['Планировщик — ' + plan.plannerCatalog.tools.join(', ')] : []),
@@ -1150,6 +1150,10 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
           (round.request.ceiling ? '\nПредел ' + round.request.ceiling + ' · после резерва рассуждений ' + round.request.useful +
             ' · сгенерировано ' + (round.request.completion ?? 'нет данных') + ' · из них рассуждения ' + (round.request.reasoningUsed ?? 'нет данных') +
             ' · завершение ' + (round.request.finish || '—') : '') +
+          (round.request.caps ? '\nОграничения ответа · проект ' + round.request.caps.project + ' · генерация ' + round.request.caps.generation +
+            ' · движок ' + (round.request.caps.engine ?? 'не указан') + ' · окно после входа ≈ ' + round.request.caps.context +
+            ' · остаток задачи после входа ≈ ' + round.request.caps.remaining : '') +
+          (round.request.budgetRetry?.part ? '\nСборка аргументов · часть ' + round.request.budgetRetry.part + '/' + (round.request.budgetRetry.total ?? '?') : '') +
           (round.request.budgetRetry ? '\nПовтор №' + round.request.budgetRetry.attempt + ' · ' + round.request.budgetRetry.from +
             ' → ' + round.request.output + (round.request.budgetRetry.mode === 'split' ? ' · по частям' : ' · расширение') : '') +
           (round.request.skipped?.length ? ' · пропущены при смене стратегии ' + round.request.skipped.join(', ') : '') + '\n' : '') +

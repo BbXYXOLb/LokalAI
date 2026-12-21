@@ -305,21 +305,27 @@ function createAgent(opts = {}) {
       const volume = last?.role === 'tool' ? compress.estimateTokens([last]) : 0;
       let requested = Math.min(ceiling,Math.max(learnedOutput,volume));
       let split = false;
+      let parts, partLimit;
+      const budgetFailure = message => finish(lastContent,'output-limit',
+        Object.assign(new Error(message),{code:'LLM_GENERATION_BUDGET'}));
       let cuts = 0;
       for (let attempt = 0; ; attempt++) {
         if (signal?.aborted) return finish(lastContent, 'aborted');
         if (llmCalls >= maxAgentSteps) return finish(lastContent, 'max-steps');
         llmCalls++;
         try {
-          const request = repair ? [...messages, { role: 'user', content: repairCall || 'Предыдущая генерация прервалась. Продолжи исходную задачу без повторов. Если нужен инструмент, отправь один полный JSON-объект аргументов.' }] : messages;
+          const frame = parts?.request(partLimit);
+          const offered = frame ? [frame.schema] : schemas;
+          if (frame) budgetRetry = {...budgetRetry,part:frame.index,total:frame.total};
+          const request = frame ? [...messages,...frame.history,{role:'user',content:frame.prompt}] : repair ? [...messages, { role: 'user', content: repairCall || 'Предыдущая генерация прервалась. Продолжи исходную задачу без повторов. Если нужен инструмент, отправь один полный JSON-объект аргументов.' }] : messages;
           const room = generation?.adaptiveCeiling ? generation.budget - compress.estimateTokens([...request,
-            {role:'system',content:JSON.stringify(schemas)}]) : ceiling;
+            {role:'system',content:JSON.stringify(offered)}]) : ceiling;
           // The transport can refine the estimate using the engine tokenizer.
           allocation = Math.min(requested, room >= 256 ? room : ceiling);
           res = await llm.chatComplete(request, {
             ...retrySampling(generation ? sampling(generation) : { temperature: opts.temperature ?? 0.2 }, loopAttempt),
             ...(withoutThinking ? { thinking: 'off' } : {}),
-            tools: schemas, signal,
+            tools: offered, signal,
             ...(opts.onCatalog ? { onCatalog: opts.onCatalog } : {}),
             maxTokens: allocation,
             ...(generation?.adaptiveCeiling && {reserveTokens:allocation,adaptive:true}),
@@ -333,10 +339,26 @@ function createAgent(opts = {}) {
             const from = res.toolDiagnostic?.maxTokens || res.allocatedOutput || allocation;
             const available = Math.min(ceiling, res.outputRoom ?? (from < allocation || room < 256 ? from : room));
             const next = Math.min(available, from * 2);
-            const canGrow = next >= from + 128 && !split && cuts === 0;
-            if (generation?.repairJson && cuts < Math.min(2,generation.budgetRetries ?? maxRetries) &&
-                llmCalls < maxAgentSteps && (canGrow || !split)) {
+            const consumed = res.toolDiagnostic?.completionTokens ?? res.usage?.completion_tokens;
+            const serverStoppedEarly = consumed > 0 && consumed < from - 16;
+            const canGrow = next >= from + 128 && !split && !serverStoppedEarly;
+            const retryAllowed = generation?.repairJson && cuts < (generation.budgetRetries ?? maxRetries) &&
+              llmCalls < maxAgentSteps;
+            if (retryAllowed && frame && partLimit >= 512) {
+              // No bytes from this frame were accepted. Retain earlier frames.
+              partLimit = Math.floor(partLimit / 2);
+              budgetRetry = {...budgetRetry,from,attempt:++cuts};
+              sendStep({kind:'retry',step:llmCalls,attempt:++retries,channel:'generation-budget',from,to:requested,
+                mode:'split',error:'Сокращён размер очередной части'});
+              continue;
+            }
+            if (retryAllowed && (canGrow || !split)) {
               split = !canGrow;
+              if (split) {
+                const name = res.toolDiagnostic?.tool || res.toolCalls?.at(-1)?.name;
+                parts = require('./generation-parts').beginParts(schemas,name,maxAgentSteps-llmCalls);
+                partLimit = serverStoppedEarly ? consumed : from;
+              }
               requested = canGrow ? next : Math.min(from,available);
               withoutThinking = true;
               repair = true;
@@ -348,7 +370,18 @@ function createAgent(opts = {}) {
               sendStep({kind:'retry',step:llmCalls,attempt:++retries,channel:'generation-budget',from,to:requested,mode:budgetRetry.mode,error:'Исчерпан бюджет генерации'});
               continue;
             }
-            return finish(lastContent,'output-limit',Object.assign(new Error('Лимит генерации исчерпан внутри вызова инструмента'),{code:'LLM_GENERATION_BUDGET'}));
+            return budgetFailure('Лимит генерации исчерпан внутри вызова инструмента');
+          }
+          if (frame) {
+            if (badToolBatch(res) || (res.finishReason != null && !['tool_calls','stop'].includes(res.finishReason)))
+              return budgetFailure('Оборванная часть аргументов отклонена');
+            let assembled;
+            try { assembled = parts.accept(res,frame.schema); }
+            catch (e) { return budgetFailure(e.message); }
+            if (!assembled) continue;
+            // Only the reconstructed original call reaches history, policy,
+            // the action journal, and the normal instrument dispatcher.
+            res = {...res,content:'',toolCalls:[assembled],finishReason:'tool_calls'};
           }
           if (res.finishReason === 'reasoning-limit') {
             if (!withoutThinking && generation?.thinking !== 'off' && maxRetries > 0 && llmCalls < maxAgentSteps) {

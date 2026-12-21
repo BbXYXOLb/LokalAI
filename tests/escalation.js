@@ -715,3 +715,61 @@ test('проектный потолок не превышается, лимит 
   assert.equal(run.tasks[0].progressDiagnostics.at(-1).request.budgetRetry.mode,'split');
   assert.ok(!fs.existsSync(path.join(f.root,'result.txt')));
 });
+
+test('nightly.161 — жёсткий потолок, SSE, сборка частей до единственной проверенной записи',async t=>{
+  const pieces=Array.from({length:6},(_,i)=>'verified '+i+'\n'+require('node:crypto').randomBytes(1450).toString('base64')+'\n');
+  const f=setup(t,()=>plan,{...takeoverOptions,stream:true,level:'deep',context:131072,
+    runtime:{context:32000,output:4096,noProgress:1,progressRetries:0,steps:12}});
+  const file=path.join(f.root,'result.txt');
+  fs.writeFileSync(file,'original');
+  const frames=[];
+  const server=require('node:http').createServer(async(req,res)=>{
+    const chunks=[];
+    for await(const chunk of req) chunks.push(chunk);
+    const body=JSON.parse(Buffer.concat(chunks));
+    const n=frames.length;
+    frames.push({max:body.max_tokens,names:body.tools.map(s=>s.function.name),before:fs.readFileSync(file,'utf8')});
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    const frame=(delta,finish_reason,usage)=>res.write('data: '+JSON.stringify({choices:[{delta,finish_reason}],usage})+'\n\n');
+    if(n<=pieces.length) {
+      const args=n ? JSON.stringify({index:n,total:pieces.length,part:pieces[n-1],
+        ...(n===1 && {field:'content',base:{path:'result.txt'}})}) :
+        JSON.stringify({path:'result.txt',content:pieces.join('')}).slice(0,8000);
+      frame({tool_calls:[{id:'p'+n,index:0,function:{name:n?'runtime_part':'fs.write',arguments:args.slice(0,300)}}]});
+      frame({tool_calls:[{index:0,function:{arguments:args.slice(300)}}]},n?'tool_calls':'length',
+        {completion_tokens:n?1700:4096,total_tokens:n?5700:8192});
+    } else frame({content:'Готово'},'stop');
+    res.end('data: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1');
+  await require('node:events').once(server,'listening');
+  const engine=require('../core/config').getConfig().engine,old={...engine};
+  t.after(()=>{server.close();Object.assign(engine,old);});
+  Object.assign(engine,{host:'127.0.0.1',port:server.address().port,backend:'llama'});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify(run.errors));
+  assert.equal(frames.length,pieces.length+2);
+  assert.ok(frames.every(frame=>frame.max<=4096));
+  assert.ok(frames.slice(1,-1).every(frame=>frame.names.join()==='runtime_part' && frame.before==='original'));
+  assert.equal(fs.readFileSync(file,'utf8'),pieces.join(''));
+  const saved=f.store.getOrchestration(f.convId).tasks[0];
+  assert.equal(saved.progressDiagnostics.flatMap(r=>r.tools).filter(t=>t.name==='fs.write').length,1);
+  assert.equal(saved.progressDiagnostics[1].request.caps.project,4096);
+  assert.equal(saved.progressDiagnostics[2].request.budgetRetry.part,2);
+  assert.equal(f.requests.length,0);
+});
+
+test('пропуск части не изменяет существующий файл и не запускает исполнителя',async t=>{
+  const f=setup(t,({stage,n})=>!stage ? plan : n===1 ?
+    {finishReason:'incomplete-tool-call',toolDiagnostic:{tool:'fs.write',finish:'length',maxTokens:4096}} :
+    {finishReason:'tool_calls',toolCalls:[{id:'part'+n,name:'runtime_part',arguments:n===2 ?
+      {index:1,total:3,base:{path:'result.txt'},field:'content',part:'verified'} :
+      {index:3,total:3,part:'end'}}]},{...takeoverOptions,level:'deep',runtime:{output:4096}});
+  const file=path.join(f.root,'result.txt');
+  fs.writeFileSync(file,'original');
+  const run=await f.run();
+  assert.equal(run.status,'blocked');
+  assert.equal(fs.readFileSync(file,'utf8'),'original');
+  assert.equal(run.tasks[0].progressDiagnostics.flatMap(r=>r.tools).length,0);
+  assert.equal(f.requests.length,0);
+});

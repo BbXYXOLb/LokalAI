@@ -153,3 +153,53 @@ test('budget split discards siblings and does not replay a successful operation'
   assert.equal(result.ok,true);
   assert.deepEqual(effects,['first','second','third']);
 });
+
+test('successive cutoffs double within the configured budget and reject partial batches',async()=>{
+  const sizes=[],effects=[];
+  const agent=createAgent({
+    generation:{...gen.defaults,budget:131072,input:32000,output:4096,adaptiveCeiling:32768,retries:3},
+    tools:{openai:()=>[],async call(name,args){effects.push(args);return {ok:true,result:'ok'};}},
+    llm:{async chatComplete(messages,opts){
+      sizes.push(opts.maxTokens);
+      if(sizes.length>4) return {content:'done'};
+      return {toolCalls:[{name:'document.create',arguments:sizes.length===4?{title:'complete'}:'{"title":'}],
+        finishReason:sizes.length===4?'tool_calls':'length'};
+    }},
+  });
+  const result=await agent.run({prompt:'Create the document'});
+  assert.equal(result.ok,true);
+  assert.deepEqual(sizes.slice(0,4),[4096,8192,16384,32768]);
+  assert.deepEqual(effects,[{title:'complete'}]);
+});
+
+test('array fragments require the original schema after assembly',()=>{
+  const schemas=[{function:{name:'data.save',parameters:{type:'object',properties:{
+    rows:{type:'array',items:{type:'integer'},minItems:3}},required:['rows']}}}];
+  const parts=require('../core/generation-parts').beginParts(schemas,'data.save',4);
+  const push=args=>parts.accept({toolCalls:[{id:'p',name:'runtime_part',arguments:args}]},parts.request(4096).schema);
+  assert.equal(push({field:'rows',base:{},index:1,total:2,part:[1,2]}),null);
+  assert.deepEqual(push({index:2,total:2,part:[3]}).arguments.rows,[1,2,3]);
+});
+
+test('second cutoff repeats only the missing frame, then dispatches one validated array',async()=>{
+  const effects=[],indices=[];
+  const agent=createAgent({
+    generation:{...gen.defaults,budget:65536,input:32000,output:4096,adaptiveCeiling:4096,retries:2},
+    tools:{openai:()=>[{function:{name:'data.save',parameters:{type:'object',properties:{
+      rows:{type:'array',items:{type:'integer'},minItems:3}},required:['rows']}}}],
+      async call(name,args){effects.push([name,args]);return {ok:true,result:'ok'};}},
+    llm:{async chatComplete(messages,opts){
+      if(effects.length) return {content:'done'};
+      const i=opts.budgetRetry?.part;
+      indices.push(i);
+      if(!i || indices.length===3) return {finishReason:'incomplete-tool-call',
+        toolDiagnostic:{tool:i?'runtime_part':'data.save',finish:'length',maxTokens:4096}};
+      return {finishReason:'tool_calls',toolCalls:[{id:'p'+i,name:'runtime_part',arguments:i===1 ?
+        {field:'rows',base:{},index:i,total:2,part:[1,2]}:{index:i,total:2,part:[3]}}]};
+    }},
+  });
+  const result=await agent.run({prompt:'Save all rows'});
+  assert.equal(result.ok,true);
+  assert.deepEqual(indices,[undefined,1,2,2]);
+  assert.deepEqual(effects,[['data.save',{rows:[1,2,3]}]]);
+});

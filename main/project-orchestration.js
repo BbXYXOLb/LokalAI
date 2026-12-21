@@ -1005,7 +1005,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         } finally { delegated.syncCount(run.providerRequests); }
         guard.next(!!advice);
         const turn = feedback.deliver(messages,options,advice);
-        trace = {advised:turn.advised};
+        trace = {advised:turn.advised,budgetRetry:options.budgetRetry};
         guard.request(trace);
         if (turn.reply) { guard.response('tool-calls'); return turn.reply; }
         return turn.messages;
@@ -1016,7 +1016,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           trace.argumentFault = reply.argumentFault;
           trace.toolDiagnostic = reply.toolDiagnostic;
         }
-        guard.response(outputCut(reply) ? 'generation-budget' : badToolBatch(reply) ? 'invalid-call' : reply.toolCalls?.length ? 'tool-calls' : reply.finishReason || 'text');
+        guard.response(trace?.budgetRetry?.part ? 'argument-part' : outputCut(reply) ? 'generation-budget' : badToolBatch(reply) ? 'invalid-call' : reply.toolCalls?.length ? 'tool-calls' : reply.finishReason || 'text');
       },
       finish() {
         feedback.release('Завершение хода · локальная проверка');
@@ -1756,7 +1756,8 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
               tracker.retry();
               options = { ...options, thinking: 'off' };
             }
-            skipped = names.filter(name => !options.tools.some(schema => schema.function.name === name));
+            // Argument frames are transport only. Keep the original request exclusions.
+            if (!options.budgetRetry?.part) skipped = names.filter(name => !options.tools.some(schema => schema.function.name === name));
             if (recovery) {
               tracker.retry();
               // For one request divert repeated probes towards an available deliverable.
@@ -1806,6 +1807,8 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             const trace = { advised, catalogHash: requestCatalog.hash, skipped, attempt: task.attempts,
               thinking: options.thinking, reasoningBudgetTokens, maxReasoningBytes, input: liveInput,
               estimated, capacity: cfg.budget, toolChars, output: options.maxTokens, ceiling:adaptiveCeiling,
+              caps:{project:run.config.output,generation:cfg.output,engine:templateInfo()?.outputLimit,
+                context:cfg.budget-estimated,remaining:limit-used-estimated},
               useful:maxTokens-(reasoningBudgetTokens || 0), budgetRetry:options.budgetRetry };
             guard.request(trace);
             options.onCatalog = wire => { trace.wire = wire; };
@@ -1832,7 +1835,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             }
             guard.response(response.aborted ? 'aborted' : outputCut(response) ? 'generation-budget' :
               ['reasoning-limit', 'repetition', 'length'].includes(response.finishReason) ? response.finishReason :
-              badToolBatch(response) ? 'invalid-call' :
+              options.budgetRetry?.part ? 'argument-part' : badToolBatch(response) ? 'invalid-call' :
               response.toolCalls?.length ? 'tool-calls' :
               response.content?.trim() ? 'text' : 'empty');
             tracker.update('analysis');

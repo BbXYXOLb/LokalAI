@@ -9,7 +9,7 @@ const {validateArgs} = require('./tools/contracts');
 function modelFailure(round) {
   const fault = round?.request?.argumentFault;
   if (fault && (fault.origin === 'adapter' || !['invalid-object','missing-arguments','parse-rejected'].includes(fault.reason))) return false;
-  return !['generation-budget','reasoning-limit','length','runtime','permission','unavailable','docker-create','timeout','aborted','model-error'].includes(round?.cause);
+  return !['generation-budget','argument-part','reasoning-limit','length','runtime','permission','unavailable','docker-create','timeout','aborted','model-error'].includes(round?.cause);
 }
 
 function nextLevel(run, task, policy, reason) {

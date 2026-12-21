@@ -554,10 +554,10 @@ function createContextProbe(onCapabilities = () => {}) {
           hash:require('node:crypto').createHash('sha256').update(template).digest('hex').slice(0,12),
           thinking:/\benable_thinking\b/.test(template), tools:/\btools\b/.test(template), calls:/\btool_calls\b/.test(template),
         } : undefined;
-        // Some llama-server builds nest sampling fields under params. A
-        // positive advertised prediction count is a conservative upper bound.
+        // default_generation_settings.n_predict is the fallback when the
+        // client omits max_tokens. Only explicit output caps constrain growth.
         const params = generation?.params;
-        const limits = [generation?.max_output_tokens,generation?.n_predict,params?.n_predict]
+        const limits = [result.data?.max_output_tokens,generation?.max_output_tokens,params?.max_output_tokens]
           .filter(n=>Number.isSafeInteger(n) && n>0);
         const supports = [generation,params].some(g=>g && Object.hasOwn(g,'reasoning_budget_tokens'));
         onCapabilities(supports,limits.length ? {...info,outputLimit:Math.min(...limits)} : info);
