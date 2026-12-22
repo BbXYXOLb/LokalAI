@@ -1090,6 +1090,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
       card.append(log);
     }
     if (task.error) card.append(element('p', '', task.error));
+    if (task.error && task.escalationStop) card.append(element('p','muted','Внешняя помощь · ' + task.escalationStop));
     if (task.blocker) card.append(element('p', 'muted', [task.blocker.tool, task.blocker.reason, task.blocker.action].filter(Boolean).join(' · ')));
     const cancellation = {
       'project-deadline': 'Лимит времени проекта', 'stage-pause': 'Ручная пауза этапа',
@@ -1137,6 +1138,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
         'Запрос ' + round.query + ' · ' + round.response + ' · без прогресса ' + round.stagnant + '/' + round.limit +
         ' · смен стратегии ' + round.recovery + ' · ' + (reasons[round.cause] || '') + '\n' +
         (round.request?.advised ? 'Исполнителю передан совет консультанта\n' : '') +
+        (round.request?.diverted ? 'Отклонён возврат к другому действию во время восстановления вызова\n' : '') +
         (round.request?.cut ? 'Партия не исполнялась · finish_reason=length · ' + JSON.stringify(round.request.toolDiagnostic || {}) + '\n' : '') +
         (round.request?.argumentFault ? 'Вызов отклонён · ' + round.request.argumentFault.origin + ' · ' +
           round.request.argumentFault.reason + ' · ' + JSON.stringify(round.request.toolDiagnostic || {}) + '\n' : '') +
@@ -1147,7 +1149,10 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
         (round.request ? 'Бюджет входа/ответа ' + round.request.input + '/' + round.request.output + ' · рассуждения ' +
           (round.request.thinking || 'auto') + ' · токены ' + (round.request.reasoningBudgetTokens ?? 'не переданы') +
           ' · байты ' + (round.request.reasoningBytes ?? '—') + '/' + round.request.maxReasoningBytes +
-          (round.request.ceiling ? '\nПредел ' + round.request.ceiling + ' · после резерва рассуждений ' + round.request.useful +
+          (round.request.ceiling ? '\nПредел ' + round.request.ceiling +
+            (round.request.initial ? ' · стартовая оценка ' + round.request.initial : '') +
+            ' · HTTP max_tokens ' + (round.request.wire?.maxTokens ?? 'нет данных') +
+            ' · бюджет без рассуждений ' + round.request.useful +
             ' · сгенерировано ' + (round.request.completion ?? 'нет данных') + ' · из них рассуждения ' + (round.request.reasoningUsed ?? 'нет данных') +
             ' · завершение ' + (round.request.finish || '—') : '') +
           (round.request.caps ? '\nОграничения ответа · проект ' + round.request.caps.project + ' · генерация ' + round.request.caps.generation +
@@ -1155,7 +1160,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
             ' · остаток задачи после входа ≈ ' + round.request.caps.remaining : '') +
           (round.request.budgetRetry?.part ? '\nСборка аргументов · часть ' + round.request.budgetRetry.part + '/' + (round.request.budgetRetry.total ?? '?') : '') +
           (round.request.budgetRetry ? '\nПовтор №' + round.request.budgetRetry.attempt + ' · ' + round.request.budgetRetry.from +
-            ' → ' + round.request.output + (round.request.budgetRetry.mode === 'split' ? ' · по частям' : ' · расширение') : '') +
+            ' → ' + round.request.output + ({split:' · по частям',grow:' · расширение',resume:' · продолжение',assist:' · внешняя помощь'}[round.request.budgetRetry.mode] || '') : '') +
           (round.request.skipped?.length ? ' · пропущены при смене стратегии ' + round.request.skipped.join(', ') : '') + '\n' : '') +
         [...round.fresh.map((type) => '+ ' + type), ...round.repeated.map((type) => '= ' + type),
           ...round.tools.map(({ name, outcome, code, detail }) => name + ' — ' + outcome + (code ? ' ' + code : '') + (detail ? ' · ' + detail : ''))].join(' · ')).join('\n')));

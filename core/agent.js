@@ -178,6 +178,7 @@ function createAgent(opts = {}) {
     let lastCompressionAttempt = -Infinity;
     const { refusalKey } = require('./task-blockers');
     const refusedApprovals = new Set();
+    const withheld = new Map();
     let pendingApproval, uncertain;
 
     const journal = opts.actions && require('./action-journal').actionJournal({ ...opts.actions, checkpointed:!!opts.onCheckpoint });
@@ -255,12 +256,14 @@ function createAgent(opts = {}) {
     try {
     agentLoop: while (true) {
       if (signal && signal.aborted) return finish(null, 'aborted');
-      if (llmCalls >= maxAgentSteps) return finish(lastContent || null, 'max-steps');
+      if (llmCalls >= maxAgentSteps) return pendingApproval
+        ? finish(lastContent,'approval-required',pendingApproval) : finish(lastContent || null,'max-steps');
       // Автоматическое сжатие контекста ВНУТРИ цикла (ARCHITECTURE.md §4):
       // история растёт с каждым tool-результатом; при превышении бюджета
       // старые сообщения суммаризируются основной моделью.
       receiveUpdates();
-      const schemas = (await tools.openai()).filter(s => !runtimeFailures.has(s.function.name));
+      const schemas = (await tools.openai()).filter(s => !runtimeFailures.has(s.function.name) &&
+        !(pendingApproval?.blocker?.code === 'APPROVAL_REQUIRED' && pendingApproval.blocker.tool === s.function.name));
       if (strategies?.needsRecovery() && !pendingApproval) {
         if (!recoverStrategy('tool-strategy', schemas) && !opts.onRecovery?.('semantic')) {
           return finish(lastContent, 'semantic-loop', Object.assign(new Error('Безрезультатная стратегия повторилась после восстановления'), { code: 'SEMANTIC_LOOP' }));
@@ -306,6 +309,24 @@ function createAgent(opts = {}) {
       let requested = Math.min(ceiling,Math.max(learnedOutput,volume));
       let split = false;
       let parts, partLimit;
+      let target = llmCalls === 0 ? generation?.resumeTool : undefined;
+      if (target && schemas.some(s=>s.function.name===target)) {
+        repair = withoutThinking = true;
+        budgetRetry = {target,mode:'resume',attempt:0,from:generation.previousLimit};
+        repairCall = 'Продолжи прерванный вызов '+target+' заново с полными аргументами по цели и контрольным точкам. Не повторяй обследование.';
+      } else target = undefined;
+      let assistance = 0;
+      // Advice and execution are distinct turns, both gated by the existing
+      // project policy, action ledger, model step count and provider limits.
+      const requestHelp = () => {
+        if (!opts.budgetAssistance || !target || assistance >= 2 || llmCalls >= maxAgentSteps) return false;
+        parts = null;
+        repair = withoutThinking = true;
+        requested = ceiling;
+        budgetRetry = {target,mode:'assist',attempt:++assistance,from:allocation};
+        repairCall = 'Вызов '+target+' не исполнен. Примени разрешённую рекомендацию к незавершённому действию. Не повторяй обследование.';
+        return true;
+      };
       const budgetFailure = message => finish(lastContent,'output-limit',
         Object.assign(new Error(message),{code:'LLM_GENERATION_BUDGET'}));
       let cuts = 0;
@@ -333,7 +354,10 @@ function createAgent(opts = {}) {
           });
           accumulateUsage(usage, res.usage);
           if (res.aborted) break;
+          if (res.recoveryUnavailable) return budgetFailure('Нет разрешённого способа продолжить вызов');
           if (outputCut(res)) {
+            const interrupted = res.toolDiagnostic?.tool || res.toolCalls?.at(-1)?.name;
+            if (!target && schemas.some(s=>s.function.name===interrupted)) target = interrupted;
             // The whole batch is discarded. Never concatenate a prefix with a
             // fresh answer or classify the truncation as a model strategy.
             const from = res.toolDiagnostic?.maxTokens || res.allocatedOutput || allocation;
@@ -342,7 +366,7 @@ function createAgent(opts = {}) {
             const consumed = res.toolDiagnostic?.completionTokens ?? res.usage?.completion_tokens;
             const serverStoppedEarly = consumed > 0 && consumed < from - 16;
             const canGrow = next >= from + 128 && !split && !serverStoppedEarly;
-            const retryAllowed = generation?.repairJson && cuts < (generation.budgetRetries ?? maxRetries) &&
+            const retryAllowed = !assistance && generation?.repairJson && cuts < (generation.budgetRetries ?? maxRetries) &&
               llmCalls < maxAgentSteps;
             if (retryAllowed && frame && partLimit >= 512) {
               // No bytes from this frame were accepted. Retain earlier frames.
@@ -362,7 +386,7 @@ function createAgent(opts = {}) {
               requested = canGrow ? next : Math.min(from,available);
               withoutThinking = true;
               repair = true;
-              budgetRetry = {from,mode:split?'split':'grow',attempt:++cuts};
+              budgetRetry = {from,target,mode:split?'split':'grow',attempt:++cuts};
               repairCall = 'Партия не исполнена. Ответ обрезан по лимиту. ' +
                 (split ? 'Раздели результат на меньшие самостоятельные части. Используй только доступные операции, сохраняй ранее записанные части, проверяй их перед изменением. Если безопасное разбиение невозможно, сообщи о препятствии. ' :
                   'Бюджет ответа увеличен. Сформируй вызов заново. ') +
@@ -370,14 +394,23 @@ function createAgent(opts = {}) {
               sendStep({kind:'retry',step:llmCalls,attempt:++retries,channel:'generation-budget',from,to:requested,mode:budgetRetry.mode,error:'Исчерпан бюджет генерации'});
               continue;
             }
+            if (requestHelp()) continue;
             return budgetFailure('Лимит генерации исчерпан внутри вызова инструмента');
+          }
+          if (opts.budgetAssistance && target && !frame && !res.externalTurn && budgetRetry && res.finishReason !== 'reasoning-limit' &&
+              (res.toolCalls?.length !== 1 || res.toolCalls[0]?.name !== target || badToolBatch(res))) {
+            if (requestHelp()) continue;
+            return budgetFailure('Модель не восстановила прерванное действие');
           }
           if (frame) {
             if (badToolBatch(res) || (res.finishReason != null && !['tool_calls','stop'].includes(res.finishReason)))
+            {
+              if (requestHelp()) continue;
               return budgetFailure('Оборванная часть аргументов отклонена');
+            }
             let assembled;
             try { assembled = parts.accept(res,frame.schema); }
-            catch (e) { return budgetFailure(e.message); }
+            catch (e) { if (requestHelp()) continue; return budgetFailure(e.message); }
             if (!assembled) continue;
             // Only the reconstructed original call reaches history, policy,
             // the action journal, and the normal instrument dispatcher.
@@ -386,6 +419,7 @@ function createAgent(opts = {}) {
           if (res.finishReason === 'reasoning-limit') {
             if (!withoutThinking && generation?.thinking !== 'off' && maxRetries > 0 && llmCalls < maxAgentSteps) {
               withoutThinking = true;
+              requested = Math.min(ceiling,Math.max(requested,generation?.offOutput || 0));
               retries++;
               repair = true;
               sendStep({ kind: 'retry', step: llmCalls, attempt: retries, channel: 'reasoning', error: 'Достигнут лимит рассуждения' });
@@ -534,10 +568,12 @@ function createAgent(opts = {}) {
         const started = Date.now();
         let call;
         const hash = loopguard.actionHash(name,args);
+        const deniedBefore = withheld.get(hash);
         const duplicate = budgetRetry && completed.has(hash);
-        const action = duplicate ? null : journal?.begin(name,args,res.externalTurn);
+        const action = duplicate || deniedBefore ? null : journal?.begin(name,args,res.externalTurn);
         try {
-          if (duplicate) call = {ok:false,repeated:true,code:'ALREADY_EXECUTED',error:'Действие уже выполнено до обрыва. Проверь сохранённый результат.'};
+          if (deniedBefore) call = {...deniedBefore,repeated:true};
+          else if (duplicate) call = {ok:false,repeated:true,code:'ALREADY_EXECUTED',error:'Действие уже выполнено до обрыва. Проверь сохранённый результат.'};
           else if (action?.refusal) call = action.refusal;
           else if (runtimeFailures.has(name)) {
             call = { ok: false, code: 'TOOL_UNAVAILABLE', error: 'После внутреннего сбоя этот инструмент отключён до возобновления. Проверь результат другим способом.' };
@@ -560,6 +596,11 @@ function createAgent(opts = {}) {
           call = { ...call, ok: false, code: blocker.code, error: blocker.reason, blocker };
         }
         call = outcome(call);
+        if (call.code === 'APPROVAL_REQUIRED') {
+          call = {...call,source:'permission',blocker:call.blocker || require('./task-blockers').blocker(
+            'approval',call.error,{tool:name,permission:call.operation || name})};
+          withheld.set(hash,call);
+        }
         if (call.ok) completed.add(hash);
         if (action) journal.finish(action, call);
         if (call.code === 'EFFECT_UNKNOWN') uncertain = Object.assign(new Error(call.error), {

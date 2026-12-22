@@ -122,7 +122,7 @@ function completionRequest(messages, opts, stream) {
     const sent = body.tools || [];
     const offered = opts.structuredCatalog || sent.map(t => ({ ...t,
       function: { ...t.function, name: original.get(t.function.name) || t.function.name } }));
-    opts.onCatalog({ ...manifest(offered), adapter: target ? 'provider' : !useOllama ? 'llama' :
+    opts.onCatalog({ ...manifest(offered), maxTokens:body.max_tokens, adapter: target ? 'provider' : !useOllama ? 'llama' :
       opts.structuredOllama ? 'ollama-json' : sent.length ? 'ollama-native' : 'ollama-text',
       modelHash: digest(body.model || ''), wireHash: digest(opts.structuredCatalog || sent) });
   }

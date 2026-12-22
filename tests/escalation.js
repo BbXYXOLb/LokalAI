@@ -673,7 +673,7 @@ test('nightly.160 — reasoning-limit, length на 4096/4096, полная па�
   const engine=require('../core/config').getConfig().engine, old={...engine};
   t.after(()=>{server.close();Object.assign(engine,old);});
   Object.assign(engine,{host:'127.0.0.1',port:server.address().port,backend:'llama'});
-  const f=setup(t,()=>plan,{...takeoverOptions,level:'deep',context:131072,stream:true,
+  const f=setup(t,()=>({content:JSON.stringify({tasks:[{...task,output:4096}]})}),{...takeoverOptions,level:'deep',context:131072,stream:true,
     runtime:{context:32000,output:8192,noProgress:1,progressRetries:0}});
   const run=await f.run();
   assert.equal(run.status,'done',JSON.stringify(run.errors));
@@ -764,12 +764,113 @@ test('пропуск части не изменяет существующий �
     {finishReason:'incomplete-tool-call',toolDiagnostic:{tool:'fs.write',finish:'length',maxTokens:4096}} :
     {finishReason:'tool_calls',toolCalls:[{id:'part'+n,name:'runtime_part',arguments:n===2 ?
       {index:1,total:3,base:{path:'result.txt'},field:'content',part:'verified'} :
-      {index:3,total:3,part:'end'}}]},{...takeoverOptions,level:'deep',runtime:{output:4096}});
+      {index:3,total:3,part:'end'}}]},{...takeoverOptions,policy:{enabled:false},level:'deep',runtime:{output:4096}});
   const file=path.join(f.root,'result.txt');
   fs.writeFileSync(file,'original');
   const run=await f.run();
   assert.equal(run.status,'blocked');
   assert.equal(fs.readFileSync(file,'utf8'),'original');
   assert.equal(run.tasks[0].progressDiagnostics.flatMap(r=>r.tools).length,0);
+  assert.equal(f.requests.length,0);
+});
+
+test('nightly.162 — обрыв, уход к обследованию, совет и внешнее исполнение через единый журнал', async t=>{
+  const bodies=[];
+  const server=require('node:http').createServer(async(req,res)=>{
+    const chunks=[];
+    for await(const chunk of req) chunks.push(chunk);
+    const body=JSON.parse(Buffer.concat(chunks));
+    const n=bodies.push(body);
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    const frame=(delta,finish_reason,usage)=>res.write('data: '+JSON.stringify({choices:[{delta,finish_reason}],usage})+'\n\n');
+    const name=n===1?'fs.write':n===2?'fs.list':'fs.read';
+    const args=n===1?'{"path":"result.txt","content":"'+require('node:crypto').randomBytes(11055).toString('base64'):JSON.stringify({path:n===2?'.':'source.txt'});
+    frame({tool_calls:[{index:0,id:'call'+n,function:{name,arguments:args.slice(0,8)}}]});
+    frame({tool_calls:[{index:0,function:{arguments:args.slice(8)}}]},n===1?'length':'tool_calls',
+      {completion_tokens:n===1?4096:20,total_tokens:n===1?8200:3500});
+    res.end('data: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1');
+  await require('node:events').once(server,'listening');
+  const engine=require('../core/config').getConfig().engine,old={...engine};
+  t.after(()=>{server.close();Object.assign(engine,old);});
+  Object.assign(engine,{host:'127.0.0.1',port:server.address().port,backend:'llama'});
+  const f=setup(t,()=>plan,{...takeoverOptions,level:'deep',context:131072,stream:true,restart:true,
+    runtime:{context:32000,output:16384,tokenBudget:3000000,noProgress:1,progressRetries:0},external:()=>response(repair)});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify([run.errors,run.escalationDecisions]));
+  assert.deepEqual(bodies.map(b=>b.max_tokens),[4096,8192,8192]);
+  assert.ok(bodies.slice(1).every(b=>b.reasoning_budget_tokens===0 && !b.chat_template_kwargs.enable_thinking &&
+    b.tools.map(s=>s.function.name).join()==='fs.write'));
+  assert.ok(bodies[2].messages.some(m=>m.content?.includes('проверь структуру входа')));
+  assert.deepEqual(run.consultations.map(e=>e.level),['advice','execute']);
+  const saved=f.store.getOrchestration(f.convId).tasks[0];
+  assert.deepEqual(saved.actions.map(a=>[a.name,a.state]),[['delegate.ask','completed'],['delegate.ask','completed'],['fs.write','completed']]);
+  assert.equal(saved.progressDiagnostics[1].request.wire.maxTokens,8192);
+  assert.equal(saved.progressDiagnostics[1].request.useful,8192);
+  assert.equal(saved.progressDiagnostics[1].request.caps.project,16384);
+  assert.equal(saved.pendingGeneration,undefined);
+  assert.equal(fs.readFileSync(path.join(f.root,'result.txt'),'utf8'),'verified');
+});
+
+test('продолжение из SQLite после старой отсечки сохраняет лимит и фокус, без повторного обследования',async t=>{
+  const calls=[];
+  let blocked=true;
+  const f=setup(t,({stage,opts})=>{
+    if(!stage) return plan;
+    if(blocked) return {finishReason:'incomplete-tool-call',toolDiagnostic:{tool:'fs.write',finish:'length',maxTokens:4096}};
+    calls.push(opts);
+    return calls.length===1 ? write('verified') : {content:'Готово'};
+  },{...takeoverOptions,policy:{enabled:false},level:'deep',context:131072,runtime:{context:32000,output:4096}});
+  const old=await f.run();
+  assert.equal(old.status,'blocked');
+  const stage=old.tasks[0];
+  delete stage.pendingGeneration;
+  stage.progressStop={cause:'repeated',stagnant:4};
+  stage.progressDiagnostics=stage.progressDiagnostics.slice(0,1);
+  stage.progressDiagnostics.push({cause:'repeated',stagnant:4,tools:[{name:'fs.read'}],fresh:[],repeated:['read']});
+  blocked=false;
+  const next=f.reopen(old);
+  next.setProgressLimits(f.convId,{output:16384});
+  next.modify(f.convId,stage.id,'retry');
+  const run=await next.resume(f.convId);
+  assert.equal(run.status,'done',JSON.stringify(run.errors));
+  assert.equal(run.config.output,16384);
+  assert.equal(calls[0].maxTokens,8192);
+  assert.equal(calls[0].thinking,'off');
+  assert.deepEqual(calls[0].tools.map(s=>s.function.name),['fs.write']);
+  assert.equal(run.tasks[0].progressStop,undefined);
+  assert.equal(run.id,old.id);
+  assert.equal(f.requests.length,0);
+});
+
+test('после обрыва и неудачного разбиения показана причина запрета внешнего исполнения',async t=>{
+  const f=setup(t,({stage,opts})=>!stage ? plan : {
+    finishReason:'incomplete-tool-call',toolDiagnostic:{finish:'length',tool:opts.budgetRetry?.part?'runtime_part':'fs.write',
+      maxTokens:opts.maxTokens,completionTokens:opts.maxTokens,json:'unexpected-end'}},
+    {...takeoverOptions,takeover:false,level:'deep',runtime:{output:16384}});
+  const run=await f.run();
+  assert.equal(run.status,'blocked');
+  assert.equal(run.tasks[0].diagnostic.code,'LLM_GENERATION_BUDGET');
+  assert.match(run.tasks[0].escalationStop,/Нет проектного согласия/);
+  assert.equal(f.requests.length,1);
+  assert.equal(run.tasks[0].actions.filter(a=>a.name!=='delegate.ask').length,0);
+  assert.ok(!fs.existsSync(path.join(f.root,'result.txt')));
+});
+
+test('этап с APPROVAL_REQUIRED может выбрать разрешённую альтернативу без повторного отказа',async t=>{
+  const f=setup(t,({stage,opts,n})=>{
+    if(!stage) return plan;
+    if(n===1) return {toolCalls:[{id:'one',name:'fs.read',arguments:{path:'source.txt'}}]};
+    if(n===2) {
+      assert.ok(!opts.tools.some(s=>s.function.name==='fs.read'));
+      return write('verified');
+    }
+    return {content:'Готово'};
+  },{...takeoverOptions,readMode:'confirm',runtime:{noProgress:1,progressRetries:0}});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify(run.errors));
+  assert.equal(run.tasks[0].progressDiagnostics[0].cause,'permission');
+  assert.equal(run.tasks[0].progressDiagnostics[0].stagnant,0);
   assert.equal(f.requests.length,0);
 });

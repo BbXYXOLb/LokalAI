@@ -901,6 +901,8 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       }
       const policy = providers().escalation;
       let level = takeover.nextLevel(run,task,policy,reason);
+      if (level === 'repair' && policy.mode === 'execute' && (options.budgetRetry?.mode === 'assist' ||
+          ['repeated','no-new-data','no-action'].includes(previous?.cause))) level = 'execute';
       if (level === 'repair' && !latest()?.repair && !previous?.request?.toolDiagnostic?.tool &&
           (reason === 'Повтор стратегии' || !previous?.tools?.length) && policy.mode === 'execute') level = 'execute';
       if (level) {
@@ -1598,9 +1600,22 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       const demand = base + Math.ceil(toolChars / 3) + 2048;
       const inputLimit = Math.min(cfg.input, Math.max(task.context, demand));
       const adaptiveCeiling = Math.min(run.config.output,cfg.output,templateInfo()?.outputLimit ?? Infinity);
-      const output = Math.min(adaptiveCeiling,generation.initialOutput(cfg,task));
+      // Old snapshots have no pendingGeneration. Only recover a named call
+      // from an uninterrupted tail of budget failures in the same revision.
+      const oldRound = !revision && !task.pendingGeneration && task.progressDiagnostics?.findLast(round =>
+        round.cause === 'generation-budget' || round.tools?.some(t=>!/^fs\.(list|read|search)$/.test(t.name)) ||
+        round.fresh?.some(kind=>kind==='write'));
+      const oldCut = oldRound?.cause === 'generation-budget' && oldRound.request;
+      const pending = task.pendingGeneration || (oldCut && {tool:oldCut.toolDiagnostic?.tool,from:oldCut.output,revision});
+      const resumeTool = pending?.revision === revision && names.includes(pending.tool) ? pending.tool : undefined;
+      const initial = generation.initialOutput(cfg,task);
+      const offOutput = task.artifacts.length && initial >= 4096 ? Math.min(adaptiveCeiling,task.output,8192) : initial;
+      const startOff = task.attempts > 1 || (run.level ? cfg.thinking : run.thinking) === 'off';
+      const output = Math.min(adaptiveCeiling,Math.max(initial, startOff ? offOutput : 0, resumeTool ? pending.from*2 || 0 : 0));
+      delete task.progressStop;
+      delete task.escalationStop;
       const effort = generation.effort(cfg,'project',task.goal,output);
-      const profile = { ...cfg, input: inputLimit, output, reserve: output, adaptiveCeiling, budgetRetries:cfg.repairJson ? cfg.retries : 0,
+      const profile = { ...cfg, input: inputLimit, output, reserve: output, adaptiveCeiling, offOutput, resumeTool, previousLimit:pending?.from, budgetRetries:cfg.repairJson ? cfg.retries : 0,
         steps: task.steps, thinking: task.attempts > 1 ? 'off' : run.level ? effort.thinking : (run.thinking || 'auto'), retries: 1, repeatedText: true,
         repeatedActions: true, repairJson: true };
       const supportsReasoningBudget = reasoningSupport() && run.nativeReasoningBudget !== false;
@@ -1612,6 +1627,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       let tokens = 0;
       let finalizationSuggested = false;
       let skipped = [];
+      let exhaustedProbes = new Set();
       let stageTools = tools(run.convId, registry, signal, scope, run.config.mode === 'autonomous', tracker.tool);
       const permissions = scope.permissions?.() || [];
       const denied = registry.names().filter(name => !names.includes(name));
@@ -1648,6 +1664,8 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       task.stageCapabilities = { runtimeContract: 2, tools: names, hash, decisions, ...capabilities, verification: capabilities.verification === command ? 'Согласованная изолированная команда' : capabilities.verification };
       const refused = new Map();
       async function invoke(name, args) {
+        if (exhaustedProbes.has(name)) return {ok:false,code:'EXHAUSTED_STRATEGY',
+          error:'Обследование не дало новых данных. Перейди к невыполненному результату.'};
         if (!names.includes(name) || skipped.includes(name)) return { ok: false, code: 'TOOL_UNAVAILABLE',
           error: 'Инструмент недоступен на этапе. Выбери функцию из переданного набора.' };
         const issue = argumentIssue(registry.get(name), args);
@@ -1703,6 +1721,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             tracker.retry();
           }
           if (info.kind === 'retry') tracker.retry();
+          if (info.kind==='tool' && info.ok && task.pendingGeneration?.tool===info.name) delete task.pendingGeneration;
           feedback.observe(info);
         },
         // The retry without thinking already addresses this cutoff. Do not start a semantic loop recovery for it.
@@ -1719,6 +1738,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           feedback.release('Файловые критерии выполнены · передано на проверку этапа');
           return true;
         },
+        budgetAssistance:true,
         onRecovery: feedback.recover,
         onRepeatedAction: () => guard.requestRecovery() || feedback.recover('repeated'),
         onIncomplete(content) {
@@ -1743,14 +1763,31 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
         safety: config.getConfig().safety, limits: { maxAgentSteps: task.steps, maxToolResultChars: toolChars },
         llm: { async chatComplete(messages, options) {
           terminalError = null;
+          let trace;
           try {
             if (revision !== (run.updates?.length || 0)) throw changedInput();
             guard.flush();
-            const reason = semanticRecovery ? 'Повтор стратегии' : failedChecks >= sensitivity() ?
+            const assist = options.budgetRetry?.mode === 'assist';
+            if (assist && task.progressDiagnostics?.length) task.progressDiagnostics.at(-1).localExhausted = true;
+            const reason = assist ? 'Не удалось восстановить вызов после обрыва' :
+              guard.exhausted() ? 'Локальная стратегия исчерпана' :
+              semanticRecovery ? 'Повтор стратегии' : failedChecks >= sensitivity() ?
               'Повторные ошибки проверки результата' : difficulty(task, sensitivity());
             semanticRecovery = false;
-            const advice = await feedback.prepare(options,reason,lastCheck);
+            // Retain history but do not consult on a stale failed attempt
+            // before a resumed local action can use the updated limits.
+            const advice = options.budgetRetry?.mode === 'resume' ? null :
+              await feedback.prepare(options,reason,lastCheck);
             if (advice) { failedChecks = 0; lastCheck = null; }
+            if ((assist || guard.exhausted()) && !advice) {
+              const policy = providers().escalation;
+              if (assist && options.budgetRetry.attempt > 1 && policy?.enabled && (!policy.mode || policy.mode === 'advice'))
+                decision(run,task,reason,policy,'Блокировка · разрешены только консультации');
+              const last = run.escalationDecisions?.findLast(e=>e.task===task.id && e.at >= task.startedAt);
+              if (last && !last.status.startsWith('Запуск')) task.escalationStop = last.status;
+              save();
+              if (assist) return {recoveryUnavailable:true};
+            }
             const recovery = guard.next(!!advice);
             if (task.progressDiagnostics?.at(-1)?.repair) {
               tracker.retry();
@@ -1758,14 +1795,26 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             }
             // Argument frames are transport only. Keep the original request exclusions.
             if (!options.budgetRetry?.part) skipped = names.filter(name => !options.tools.some(schema => schema.function.name === name));
-            if (recovery) {
+            const focus = options.budgetRetry?.target;
+            if (focus && !options.budgetRetry.part && !advice?.reply) {
+              options = {...options,tools:options.tools.filter(s=>s.function.name===focus)};
+              skipped = names.filter(name=>name!==focus);
+            }
+            exhaustedProbes = new Set();
+            if (recovery && !focus && !advice?.reply) {
               tracker.retry();
               // For one request divert repeated probes towards an available deliverable.
               const recent = task.progressDiagnostics.slice(-run.config.noProgress);
               const probes = new Set(recent.flatMap(r => r.tools.map(t => t.name)));
               const targets = task.artifacts.filter(file => !task.checkpoint?.some(c => c.type === 'write' && c.path === file));
-              if (targets.length && names.includes('fs.write')) {
-                skipped.push(...names.filter(name => !skipped.includes(name) && probes.has(name) && /^(system\.|fs\.list$)/.test(name)));
+              if (targets.length && options.tools.some(t=>t.function.name==='fs.write' || t.function.name==='fs.edit')) {
+                const browsingFiles = name => /^fs\.(list|read|search)$/.test(name);
+                const repeatedScan = [...probes].some(browsingFiles);
+                for (const name of names) {
+                  if (!skipped.includes(name) && ((repeatedScan && browsingFiles(name)) ||
+                      (probes.has(name) && name.startsWith('system.')))) exhaustedProbes.add(name);
+                }
+                skipped.push(...exhaustedProbes);
                 options = { ...options, tools: options.tools.filter(t => !skipped.includes(t.function.name)) };
               }
               messages = [...messages, { role: 'user', content: 'Несколько запросов не дали новых подтверждённых данных. Не повторяй тот же запрос или команду. Выбери другой источник, инструмент или способ проверки. Используй сохранённые результаты, соблюдай разрешения проекта. Проверь достаточность и заверши артефакт, если можно. Состояние: ' +
@@ -1804,9 +1853,9 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
               ? Math.min(effort.maxReasoningBytes,Math.max(1024,Math.floor(maxTokens/3)*6)) : Math.max(1024, Math.floor(maxTokens / 3) * 6));
             options = { ...options, maxTokens, reserveTokens: maxTokens };
             const requestCatalog = manifest(options.tools);
-            const trace = { advised, catalogHash: requestCatalog.hash, skipped, attempt: task.attempts,
+            trace = { advised, catalogHash: requestCatalog.hash, skipped, attempt: task.attempts,
               thinking: options.thinking, reasoningBudgetTokens, maxReasoningBytes, input: liveInput,
-              estimated, capacity: cfg.budget, toolChars, output: options.maxTokens, ceiling:adaptiveCeiling,
+              estimated, capacity: cfg.budget, toolChars, initial, output: options.maxTokens, ceiling:adaptiveCeiling,
               caps:{project:run.config.output,generation:cfg.output,engine:templateInfo()?.outputLimit,
                 context:cfg.budget-estimated,remaining:limit-used-estimated},
               useful:maxTokens-(reasoningBudgetTokens || 0), budgetRetry:options.budgetRetry };
@@ -1828,14 +1877,22 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             trace.reasoningUsed = response.usage?.completion_tokens_details?.reasoning_tokens;
             trace.finish = response.toolDiagnostic?.finish || (['length','stop','tool_calls','reasoning-limit','repetition','incomplete-tool-call'].includes(response.finishReason) ? response.finishReason : undefined);
             if (response.toolDiagnostic) trace.toolDiagnostic = {...response.toolDiagnostic, template:templateInfo()};
-            if (outputCut(response)) trace.cut = 'length';
+            if (outputCut(response)) {
+              trace.cut = 'length';
+              const tool = response.toolDiagnostic?.tool || response.toolCalls?.at(-1)?.name;
+              if (options.tools.some(s=>s.function.name===tool) && names.includes(tool)) task.pendingGeneration = {tool,from:trace.output,revision};
+            }
             else if (response.argumentFault) trace.argumentFault = response.argumentFault;
             else if (response.toolCalls?.some(call=>call && call.arguments === undefined)) {
               trace.argumentFault = {origin:'adapter',reason:'missing-arguments'};
             }
+            if (focus && !options.budgetRetry.part && !outputCut(response) && !response.aborted &&
+                (response.toolCalls?.length !== 1 || response.toolCalls[0]?.name !== focus)) {
+              trace.diverted = true;
+            }
             guard.response(response.aborted ? 'aborted' : outputCut(response) ? 'generation-budget' :
               ['reasoning-limit', 'repetition', 'length'].includes(response.finishReason) ? response.finishReason :
-              options.budgetRetry?.part ? 'argument-part' : badToolBatch(response) ? 'invalid-call' :
+              trace.diverted ? 'no-action' : options.budgetRetry?.part ? 'argument-part' : badToolBatch(response) ? 'invalid-call' :
               response.toolCalls?.length ? 'tool-calls' :
               response.content?.trim() ? 'text' : 'empty');
             tracker.update('analysis');
@@ -1847,7 +1904,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
               save();
             }
             if (/failed to parse tool call arguments as json/i.test(error.message)) {
-              trace.argumentFault = {origin:trace.wire?.adapter === 'ollama-json' ? 'adapter' : 'server',reason:'parse-rejected'};
+              guard.fault({origin:trace?.wire?.adapter === 'ollama-json' ? 'adapter' : 'server',reason:'parse-rejected'});
             }
             terminalError = error;
             guard.response(signal.aborted ? 'aborted' : 'model-error');
