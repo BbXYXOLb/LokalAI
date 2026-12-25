@@ -414,8 +414,15 @@ function rawChatStream(messages, opts = {}) {
                 return;
               }
               const ch = evt.choices && evt.choices[0];
-              if (ch?.finish_reason) { finishReason = ch.finish_reason; terminalFrame = true; }
               const d = ch?.delta ?? ch?.message ?? {};
+              // A usage-only tail is legal. A second payload cannot extend a
+              // finished choice or replace its length/content_filter verdict.
+              if (terminalFrame && (d.tool_calls?.length || d.content || d.reasoning_content ||
+                  d.reasoning || ch?.finish_reason && ch.finish_reason !== finishReason)) {
+                rejectFrame('payload-after-finish');
+                continue;
+              }
+              if (ch?.finish_reason) { finishReason = ch.finish_reason; terminalFrame = true; }
               if (d.tool_calls?.length && ch?.message && toolCallsAcc && !ch.delta) { rejectFrame('mixed-message-delta'); continue; }
               const rDelta = d.reasoning_content || d.reasoning || '';
               const delta = d.content || '';

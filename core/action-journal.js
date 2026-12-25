@@ -11,6 +11,9 @@ function policyKey(scope, contract) {
 
 // Interactive refusals and unavailable windows can be retried on explicit resume.
 // Persist only deterministic refusals, never a positive authorization.
+// Reading evidence does not invalidate a prior external effect, including
+// after SQLite reload. Keep this independent of parallel scheduling flags.
+const observation = /^(?:fs\.(?:read|list|search)|system\.(?:environment|which)|data\.(?:read|search|list)|delegate\..+)$/;
 const deterministic = new Set(['INVALID_TOOL_ARGUMENTS','COMMAND_SYNTAX','COMMAND_POLICY',
   'TOOL_DENIED','TERMINAL_SCOPE','PROJECT_SCOPE']);
 
@@ -45,7 +48,7 @@ function actionJournal({ owner, save, policy = () => '', peers = [], checkpointe
     // A handback is not a request to repeat the effect. The prior receipt
     // remains authoritative until another operation changes the workspace.
     if (last?.executor && last.state === 'completed' && last.scope === scope &&
-        last === entries.findLast(e=>e.state === 'completed' && !e.name.startsWith('delegate.'))) {
+        last === entries.findLast(e=>e.state === 'completed' && !observation.test(e.name))) {
       return {prior:last.id, refusal:{ok:false,repeated:true,code:'ALREADY_EXECUTED',
         error:'Внешний исполнитель уже выполнил действие. Проверь результат другим инструментом.'}};
     }

@@ -14,6 +14,7 @@ async function main() {
   const copy = await fs.mkdtemp(path.join(realpathSync.native(os.tmpdir()), 'lokalai-orchestration-electron-'));
   const root = path.resolve(__dirname, '..');
   const sent = [];
+  const started=Date.now();
   const approvalGoal = 'Исправь файл при недоступном окне подтверждения';
   const androidGoal = 'Собери APK проекта NarodnyVPN и подготовь независимый отчёт';
   const waitingGoal = 'Измени файл без доступного окна и сохрани контрольную точку';
@@ -122,16 +123,20 @@ async function main() {
     Object.assign(cfg.engine, { autoStart: false, mode: 'llama', port: server.address().port, modelId: 'mock-model' });
     await fs.writeFile(configFile, JSON.stringify(cfg));
     await fs.mkdir(workspaceRoot, { recursive: true });
-    app = await _electron.launch({
-      args: [copy, '--user-data-dir=' + path.join(copy, 'profile'),
-        ...(process.env.LOKALAI_TEST_NO_SANDBOX === '1' ? ['--no-sandbox'] : [])],
-    });
-    const page = await app.firstWindow();
-    page.setDefaultTimeout(10000);
-    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
-    await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
-    await page.getByText('Чем помочь?').waitFor();
-    await page.waitForFunction(() => document.querySelector('#app-version').textContent === 'v0.4.0-rc.1');
+    let page;
+    async function launch(restoring=false) {
+      app = await _electron.launch({
+        args: [copy, '--user-data-dir=' + path.join(copy, 'profile'),
+          ...(process.env.LOKALAI_TEST_NO_SANDBOX === '1' ? ['--no-sandbox'] : [])],
+      });
+      page = await app.firstWindow();
+      page.setDefaultTimeout(10000);
+      await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+      await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
+      if (!restoring) await page.getByText('Чем помочь?').waitFor();
+      await page.waitForFunction(() => document.querySelector('#app-version').textContent === 'v0.4.0-rc.1');
+    }
+    await launch();
     const permissions = await page.evaluate((root) => window.api.invoke('project:permissions', { action: 'add', root, activate: true }), workspaceRoot);
     assert.ok(permissions.ok);
     const workspaceId = permissions.active;
@@ -162,6 +167,18 @@ async function main() {
     await page.locator('#task-progress-panel').getByText(/✓ Файл изменён/).waitFor();
     assert.match(await page.locator('#orchestration-budget').innerText(), /остаток 1/);
     const originalPlan = (await page.evaluate(() => window.api.invoke('project:plan'))).run;
+    if (process.env.LOKALAI_RESTART_TEST) {
+      const exited = once(app.process(),'exit');
+      await page.evaluate(()=>{void window.api.invoke('app:quit');}).catch(()=>{});
+      await exited;
+      await launch(true);
+      await page.evaluate(id=>window.api.invoke('conversations:open',id),originalPlan.convId);
+      const restored = (await page.evaluate(()=>window.api.invoke('project:plan'))).run;
+      assert.equal(restored.id, originalPlan.id);
+      assert.equal(restored.localTokens, originalPlan.localTokens);
+      assert.deepEqual(restored.tasks[0].checkpoint, originalPlan.tasks[0].checkpoint);
+      await page.getByRole('button', {name:'План проекта',exact:true}).click();
+    }
     const other = path.join(copy, 'Другой проект');
     await fs.mkdir(other);
     await page.evaluate(root => window.api.invoke('project:permissions', { action: 'add', root, activate: true }), other);
@@ -194,6 +211,13 @@ async function main() {
     await page.getByText(/Завершён · 2 из 2 этапов/).waitFor();
     const resumedPlan = (await page.evaluate(() => window.api.invoke('project:plan'))).run;
     assert.equal(resumedPlan.id, originalPlan.id);
+    if (process.env.LOKALAI_RESTART_TEST) {
+      assert.deepEqual(writes,['ocr','export']);
+      assert.equal(await fs.readFile(path.join(workspaceRoot,firstFile),'utf8'),'Готов ocr');
+      assert.equal(await fs.readFile(path.join(workspaceRoot,'export.txt'),'utf8'),'Готов export');
+      console.log('RESTART PASS',JSON.stringify({requests:sent.length,ms:Date.now()-started,retries:planning.length-1,writes}));
+      return;
+    }
     assert.equal(resumedPlan.updates[0].text, clarification);
     assert.equal(resumedPlan.tasks[0].attempts, 1);
     assert.ok(resumedPlan.tasks[1].checkpoint.some(check => check.type === 'write'));
@@ -279,7 +303,7 @@ async function main() {
     const managed = path.join(copy, 'managed', 'LectureNotes');
     await fs.mkdir(managed, { recursive: true });
     await page.locator('#btn-conv-new').click();
-    await page.getByText('Чем помочь?').waitFor();
+      await page.locator('#btn-send').waitFor({state:'attached'});
     const bound = await page.evaluate(async (root) => {
       const result = await window.api.invoke('project:permissions', { action: 'add', root, activate: true });
       if (!result.ok) return result;
@@ -334,7 +358,7 @@ async function main() {
     assert.ok(sent.at(-1).tools);
 
     await page.locator('#btn-conv-new').click();
-    await page.getByText('Чем помочь?').waitFor();
+      await page.locator('#btn-send').waitFor({state:'attached'});
     for (let n = 1; n <= 17; n++) await fs.writeFile(path.join(workspaceRoot, 'probe-' + n + '.txt'), 'probe ' + n);
     await page.evaluate(async (id) => {
       await window.api.invoke('project:permissions', { action: 'bind', id });
@@ -386,7 +410,7 @@ async function main() {
 
     await assert.rejects(fs.access(checkpointPath), { code: 'ENOENT' });
     await page.locator('#btn-conv-new').click();
-    await page.getByText('Чем помочь?').waitFor();
+      await page.locator('#btn-send').waitFor({state:'attached'});
     const vpn = path.join(copy, 'NarodnyVPN');
     await fs.mkdir(vpn);
     assert.ok(await page.evaluate(async (root) => {

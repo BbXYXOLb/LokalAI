@@ -349,6 +349,7 @@ test('один каталог на четырёх уровнях — брауз�
   let catalog;
   for(const level of Object.keys(generation.levels)){
     const convId=store.createConversation();
+    const started=Date.now();
     const dataset='companies',columns=['id','name'];
     const scope={convId,owner:'fixture',check};
     data=createTaskData({...scope,store});
@@ -356,12 +357,15 @@ test('один каталог на четырёх уровнях — брауз�
     const calls=['a','b'].flatMap(site=>[['browser.goto',{url:url+'/'+site}],
       ['browser.persist',{source:'rows',dataset,key:'id',columns}]]);
     for (const ext of office?['csv','xlsx']:['csv']) calls.push(['data.export',{dataset,columns,output:level+'.'+ext}]);
-    const agent=createAgent({tools:registry,generation:generation.resolve({},level,65536),llm:{async chatComplete(_,opts){
-      catalog??=opts.tools;
-      assert.deepEqual(opts.tools,catalog);
+    const {serve,call}=require('./model-server.cjs');
+    const wire=await serve(t,body=>{
+      catalog??=body.tools;
+      assert.deepEqual(body.tools,catalog);
       const next=calls.shift();
-      return next?{toolCalls:[{id:'step'+calls.length,name:next[0],arguments:next[1]}]}:{content:'Итог'};
-    }}});
+      return next?call(...next):{text:'Итог'};
+    });
+    const agent=createAgent({tools:registry,generation:generation.resolve({},level,65536),
+      llm:{chatComplete:require('../core/llm').chatStream}});
     const result=await agent.run({prompt:'Собери данные и экспортируй'});
     const failed=result.steps.filter(s=>s.kind==='tool'&&!s.ok);
     assert.deepEqual(failed,[]);
@@ -375,5 +379,8 @@ test('один каталог на четырёх уровнях — брауз�
       const report=await read.run({input:level+'.xlsx',limit:20000});
       assert.equal(report.content.split('\n').filter(line=>/^[ab]\d+\t/.test(line)).length,300);
     }
+    if(process.env.LOKALAI_METRICS) await fs.appendFile(process.env.LOKALAI_METRICS,
+      JSON.stringify({name:'browser-'+level,requests:wire.requests.length,external:0,retries:result.retries,
+        status:result.reason,verified:office,rows:300,ms:Date.now()-started})+'\n');
   }
 });

@@ -255,6 +255,7 @@ function createAgent(opts = {}) {
 
     try {
     let reasoningExhausted = false;
+    let rejectedArgs, correctionRequested = false;
     agentLoop: while (true) {
       if (signal && signal.aborted) return finish(null, 'aborted');
       if (llmCalls >= maxAgentSteps) return pendingApproval
@@ -275,7 +276,8 @@ function createAgent(opts = {}) {
       const estimated = compress.estimateTokens(messages);
       if (compressionCfg?.budgetTokens > 0 && estimated > threshold &&
           (!generation || estimated - lastCompressionAttempt >= 2048 || estimated + schemaTokens > generation.input)) {
-        lastCompressionAttempt = estimated;
+        // The first complete tool batch may still be entirely protected.
+        // Only throttle subsequent attempts after there was a reducible prefix.
         const prepared = await compress.prepareMessages(messages, threshold, {
           keepRecent: compressionCfg.keepRecent || 1,
           summaryTokens: compressionCfg.summaryTokens,
@@ -283,6 +285,7 @@ function createAgent(opts = {}) {
           preserveOnFailure: !!generation,
           summarizer: compressionCfg.summarizer || null,
         });
+        if (!prepared.deferred) lastCompressionAttempt = estimated;
         if (prepared.did) {
           messages = prepared.messages;
           lastCompressionAttempt = prepared.after;
@@ -335,8 +338,11 @@ function createAgent(opts = {}) {
         if (signal?.aborted) return finish(lastContent, 'aborted');
         if (llmCalls >= maxAgentSteps) return finish(lastContent, 'max-steps');
         llmCalls++;
+        const retryAllowed = !assistance && generation?.repairJson && cuts < (generation.budgetRetries ?? maxRetries) &&
+          llmCalls < maxAgentSteps;
+        let frame;
         try {
-          const frame = parts?.request(partLimit);
+          frame = parts?.request(partLimit);
           const offered = frame ? [frame.schema] : schemas;
           if (frame) budgetRetry = {...budgetRetry,part:frame.index,total:frame.total};
           const request = frame ? [...messages,...frame.history,{role:'user',content:frame.prompt}] : repair ? [...messages, { role: 'user', content: repairCall || 'Предыдущая генерация прервалась. Продолжи исходную задачу без повторов. Если нужен инструмент, отправь один полный JSON-объект аргументов.' }] : messages;
@@ -368,8 +374,6 @@ function createAgent(opts = {}) {
             const consumed = res.toolDiagnostic?.completionTokens ?? res.usage?.completion_tokens;
             const serverStoppedEarly = consumed > 0 && consumed < from - 16;
             const canGrow = next >= from + 128 && !split && !serverStoppedEarly;
-            const retryAllowed = !assistance && generation?.repairJson && cuts < (generation.budgetRetries ?? maxRetries) &&
-              llmCalls < maxAgentSteps;
             if (retryAllowed && frame && partLimit >= 512) {
               // No bytes from this frame were accepted. Retain earlier frames.
               partLimit = Math.floor(partLimit / 2);
@@ -405,14 +409,20 @@ function createAgent(opts = {}) {
             return budgetFailure('Модель не восстановила прерванное действие');
           }
           if (frame) {
-            if (badToolBatch(res) || (res.finishReason != null && !['tool_calls','stop'].includes(res.finishReason)))
-            {
+            if (badToolBatch(res) || (res.finishReason != null && !['tool_calls','stop'].includes(res.finishReason))) {
+              if (retryAllowed && badToolBatch(res) && !['content_filter','length'].includes(res.toolDiagnostic?.finish)) {
+                budgetRetry = {...budgetRetry,attempt:++cuts};
+                sendStep({kind:'retry',step:llmCalls,attempt:++retries,channel:'argument-part',
+                  error:'Неполная часть '+frame.index+'. Повтор только этой части'});
+                continue;
+              }
               if (requestHelp()) continue;
               return budgetFailure('Оборванная часть аргументов отклонена');
             }
             let assembled;
             try { assembled = parts.accept(res,frame.schema); }
             catch (e) { if (requestHelp()) continue; return budgetFailure(e.message); }
+            // Receiving a valid part consumes a model step, not a repair.
             if (!assembled) continue;
             // Only the reconstructed original call reaches history, policy,
             // the action journal, and the normal instrument dispatcher.
@@ -477,11 +487,13 @@ function createAgent(opts = {}) {
           const message = String(e.message || e);
           const invalidJson = /failed to parse tool call arguments as json/i.test(message);
           const transient = ['LLM_IDLE_TIMEOUT', 'LLM_CONNECT_TIMEOUT', 'LLM_STREAM_CLOSED'].includes(e.code);
-          if (attempt < maxRetries && llmCalls < maxAgentSteps && (invalidJson ? generation?.repairJson : transient || /HTTP (408|429|5\d\d)|timeout|ETIMEDOUT|ECONNRESET|socket hang up|stream (error|closed)/i.test(message))) {
+          const retryTransport = frame ? retryAllowed : attempt < maxRetries;
+          if (retryTransport && llmCalls < maxAgentSteps && (invalidJson ? generation?.repairJson : transient || /HTTP (408|429|5\d\d)|timeout|ETIMEDOUT|ECONNRESET|socket hang up|stream (error|closed)/i.test(message))) {
+            if (frame) budgetRetry = {...budgetRetry,attempt:++cuts};
             repair ||= invalidJson;
             retries++;
             sendStep({ kind: 'retry', step: llmCalls, attempt: retries, error: invalidJson ? 'Некорректный JSON вызова' : 'Временная ошибка API' });
-            await require('node:timers/promises').setTimeout(250 * (attempt + 1), undefined, { signal }).catch(() => {});
+            await require('node:timers/promises').setTimeout(250 * (frame ? cuts : attempt + 1), undefined, { signal }).catch(() => {});
             continue;
           }
           if (invalidJson && e instanceof Error) e.code='LLM_TOOL_ARGUMENTS';
@@ -525,6 +537,18 @@ function createAgent(opts = {}) {
           if (res.content) messages.push({ role: 'assistant', content: res.content });
           messages.push({ role: 'user', content: nextAction });
           continue;
+        }
+        // A text-only claim is not a receipt for a rejected tool call.
+        // Project stages have their own artifact verifier (onIncomplete).
+        if (rejectedArgs && !opts.onIncomplete) {
+          if (!correctionRequested && generation?.repairJson && retries < maxRetries && llmCalls < maxAgentSteps) {
+            correctionRequested = true;
+            sendStep({kind:'retry',step:llmCalls,attempt:++retries,channel:'arguments',error:'Нет подтверждённого действия'});
+            messages.push({role:'user',content:'Вызов '+rejectedArgs+' отклонён валидатором. Исправь аргументы по схеме либо выбери допустимую альтернативу. Не повторяй успешные операции.'});
+            continue;
+          }
+          if (generation?.repairJson && llmCalls < maxAgentSteps && opts.onRecovery?.('arguments',res)) continue;
+          return finish(lastContent,'llm-error',Object.assign(new Error('Вызов '+rejectedArgs+' отклонён. Исполнение не подтверждено.'),{code:'LLM_TOOL_ARGUMENTS'}));
         }
         return finish(res.content || '', 'done');
       }
@@ -605,7 +629,11 @@ function createAgent(opts = {}) {
             'approval',call.error,{tool:name,permission:call.operation || name})};
           withheld.set(hash,call);
         }
-        if (call.ok) completed.add(hash);
+        if (call.code === 'INVALID_TOOL_ARGUMENTS') rejectedArgs = name;
+        if (call.ok) {
+          completed.add(hash);
+          if (!isParallelTool(name) || name===rejectedArgs) rejectedArgs = undefined;
+        }
         if (action) journal.finish(action, call);
         if (call.code === 'EFFECT_UNKNOWN') uncertain = Object.assign(new Error(call.error), {
           code:call.code, blocker:{ code:call.code, reason:call.error, tool:name, settings:'project-plan',
