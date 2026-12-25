@@ -50,7 +50,9 @@ window.TaskProgress = (() => {
     const active = progress.stages.find(s => s.activity?.kind === 'approval') ||
       progress.stages.find(s => s.activity || ['running', 'verifying', 'retrying'].includes(s.status));
     const operation = progress.activity?.kind === 'approval' ? progress.activity : active?.activity || progress.activity;
-    box.append(node('span', [showTitle && progress.title.slice(0, 120), statuses[progress.status],
+    box.append(node('span', [showTitle && progress.title?.slice(0, 120),
+      progress.lane === 'chat' && progress.status === 'answered' ? 'Ответ получен' : statuses[progress.status],
+      progress.waiting && !operation && statuses.approval,
       active?.title, action(operation), progress.workspaceWarning, progress.percent != null && progress.percent + '%'].filter(Boolean).join(' · ')));
     if (progress.percent != null) box.append(meter(progress.percent));
     return box;
@@ -95,6 +97,41 @@ window.TaskProgress = (() => {
           stage.title + ' · ' + action(stage.activity)));
       }
     } else if (progress.activity) base.append(node('p', action(progress.activity)));
+    if (progress.escalationDecisions?.length) {
+      const item = node('details');
+      item.dataset.stage = 'escalation-decisions';
+      item.open = opened.has(item.dataset.stage);
+      item.append(node('summary','Эскалация · ' + progress.escalationDecisions.at(-1).status));
+      for (const e of progress.escalationDecisions.slice().reverse()) {
+        item.append(node('p',[e.task || 'План',e.mode,e.provider,e.reason,e.status].filter(Boolean).join(' · ')));
+      }
+      base.append(item);
+    }
+    if (progress.consultations?.length) {
+      const active = progress.consultations.filter(e=>e.sent && e.level && e.level !== 'advice' &&
+        !e.failed && !e.closed && progress.status === 'running' &&
+        !progress.consultations.some(newer=>newer.task === e.task && newer.sent && newer.at > e.at));
+      base.append(node('p','Исполнитель · ' + (active.map(e=>e.provider+' / '+e.model).join(', ') || progress.localExecutor || 'локальная модель')));
+    }
+    for (const entry of (progress.consultations || []).slice(-5).reverse()) {
+      const item = node('details');
+      item.dataset.stage = 'consult-' + entry.at;
+      item.open = opened.has(item.dataset.stage);
+      const role = {repair:'Исправление вызова',execute:'Внешнее исполнение'}[entry.level] || 'Консультация';
+      item.append(node('summary', role + ' · ' + entry.reason + ' · ' + entry.status));
+      if (entry.tool) item.append(node('p', entry.tool + ' · ' + (entry.result?.code || entry.status)));
+      if (entry.budget?.caps) item.append(node('p','Бюджет ответа '+entry.budget.output+' · '+Object.entries(entry.budget.caps).map(([k,v])=>k+' '+v).join(' · ')));
+      if (entry.outcome) item.append(node('p',entry.outcome));
+      if (entry.closed) item.append(node('p','Возврат управления · ' + entry.closed));
+      item.append(node('p', (entry.task || 'План') + ' · ' + entry.provider + ' · ' + (entry.model || '—') +
+        ' · токенов ' + (entry.tokens ?? 'нет данных')));
+      if (entry.price) item.append(node('p','Оценка расходов · ' +
+        ((entry.tokens ?? entry.reserve) * entry.price / 1e6).toFixed(6)));
+      if (entry.repair) item.append(node('p', entry.repair.name + ' · ' +
+        (entry.repair.executed ? 'Вызов выполнен' : 'Исполнение не подтверждено') + ' · ' + entry.repair.code));
+      if (entry.recommendation) item.append(node('p', entry.recommendation));
+      base.append(item);
+    }
     const total = progress.total ?? progress.stages.length;
     if (total) base.append(node('p', 'Завершено ' + progress.completed + ' · Осталось ' + (total - progress.completed)));
     else if (progress.stages.length) base.append(node('p', 'Обследование · основные этапы ещё не определены'));
@@ -162,7 +199,7 @@ window.TaskProgress = (() => {
       elements.push(box);
     }
     if (progress.stages.length) elements.push(stages);
-    if (openPlan) elements.push(button);
+    if (openPlan && progress.lane !== 'chat') elements.push(button);
     if (progress.errors.length) {
       const errors = node('details');
       errors.dataset.stage = 'errors';

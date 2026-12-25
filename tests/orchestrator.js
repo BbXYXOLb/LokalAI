@@ -22,7 +22,7 @@ const advice = (id) => step(id, [], { model: 'deepseek', files: [], artifacts: [
 
 test('маршрутизация, проверка схемы плана, лимиты и зависимости', () => {
   const limits = settings({ mode: 'auto', maxTasks: 3 });
-  assert.equal(shouldPlan('agent', 'Заверши разработку приложения'), false);
+  assert.equal(shouldPlan('agent', 'Заверши разработку приложения'), true);
   assert.equal(shouldPlan('auto', 'Заверши разработку приложения для создания конспектов лекций'), true);
   assert.equal(shouldPlan('auto', 'Что такое OCR?'), false);
   assert.equal(shouldPlan('project', 'Привет'), false);
@@ -1213,7 +1213,7 @@ test('три хода без прогресса меняют стратегию 
       if (count === 2) return { finishReason: 'reasoning-limit' };
       if (count === 8) {
         assert.equal(opts.thinking, 'off');
-        assert.ok(!names.includes('system.which') && !names.includes('fs.list'));
+        assert.ok(!names.includes('system.which') && !names.includes('fs.list') && !names.includes('fs.read') && !names.includes('fs.search'));
         assert.match(messages.at(-1).content, /"targets":\["foundation.txt"\]/);
       }
       const action = script.shift();

@@ -79,7 +79,7 @@
     "servers": []
   },
   "generation": {
-    "profile": "custom",
+    "level": "standard",
     "custom": {
       "budget": 0,
       "threshold": 98304,
@@ -97,7 +97,6 @@
       "frequencyPenalty": 0,
       "presencePenalty": 0,
       "seed": -1,
-      "thinking": "auto",
       "steps": 200,
       "toolChars": 20000,
       "retries": 2,

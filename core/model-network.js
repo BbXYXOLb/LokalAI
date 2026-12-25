@@ -78,7 +78,7 @@ function validateSettings(input) {
     }
     return { ...(p.contextSize != null ? { contextSize: p.contextSize } : {}), id: id(p.id), url: endpoint(p.url, false).replace(/\/chat\/completions$/, ''), model: p.model.trim(),
       keyEnv: p.keyEnv === 'TIMEWEB_AI_TOKEN' ? p.keyEnv : envName(p.keyEnv),
-      ...(p.stream === false ? { stream: false } : {}) };
+      ...(p.tools === true ? {tools:true} : {}), ...(p.stream === false ? { stream: false } : {}) };
   });
   const models = new Set(parsedProviders.map((p) => p.id));
   if (models.size !== parsedProviders.length || (primary !== 'local' && !models.has(primary))) {
@@ -106,7 +106,21 @@ function validateSettings(input) {
       tokenEnv: envName(listener.tokenEnv), certEnv: envName(listener.certEnv), keyEnv: envName(listener.keyEnv),
     };
   }
-  return { primary, role, providers: parsedProviders, workers: parsedWorkers, listener: parsedListener, autoDelegate, maxProviderRequests, maxConcurrentTasks };
+  const escalation = input.escalation;
+  if (escalation !== undefined && (!escalation || typeof escalation.enabled !== 'boolean' ||
+      typeof escalation.provider !== 'string' || (escalation.enabled && !models.has(escalation.provider)) ||
+      (escalation.mode !== undefined && !['off','advice','repair','execute'].includes(escalation.mode)) ||
+      ((escalation.price != null || escalation.costLimit != null) &&
+        (![escalation.price,escalation.costLimit].every(n=>Number.isFinite(n) && n>0 && n<=1e9))) ||
+      (escalation.tokenLimit !== undefined && (!Number.isSafeInteger(escalation.tokenLimit) || escalation.tokenLimit < 1 || escalation.tokenLimit > 1000000)) ||
+      !Number.isInteger(escalation.budget) || escalation.budget < 1 || escalation.budget > 20 ||
+      ![1,2,3].includes(escalation.threshold) || !['diagnostics','goal','snippets'].includes(escalation.data))) {
+    throw new Error('Проверьте модель, бюджет, чувствительность и разрешение передачи данных для консультаций');
+  }
+  return { ...(escalation && { escalation: {enabled:escalation.enabled && escalation.mode !== 'off', provider:escalation.provider,
+    ...(escalation.price && {price:escalation.price,costLimit:escalation.costLimit}),
+    ...(escalation.mode && {mode:escalation.mode}), ...(escalation.tokenLimit && {tokenLimit:escalation.tokenLimit}),
+    budget:escalation.budget, threshold:escalation.threshold, data:escalation.data} }), primary, role, providers: parsedProviders, workers: parsedWorkers, listener: parsedListener, autoDelegate, maxProviderRequests, maxConcurrentTasks };
 }
 
 function taskInput(input, kinds) {

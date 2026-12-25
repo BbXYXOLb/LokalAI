@@ -47,7 +47,7 @@ function catalog() {
     }, windowDefaults, ['global']],
     ['autonomy', 'intent', {
       mode: ['Интерпретация намерения, уточнение задачи и согласование задания', require('./intent').modes],
-    }, { mode: 'direct' }, ['global', 'project']],
+    }, { mode: 'auto' }, ['global', 'project']],
   ];
   const entries = groups.flatMap(([category, prefix, fields, defaults, scopes]) =>
     Object.entries(fields).map(([field, [title, allowed]]) => ({
@@ -66,12 +66,14 @@ function catalog() {
       title: descriptions[field], description: descriptions[field], default: value, scopes: ['global'], storage: 'config.json',
       restart: false, access: 'user', sensitive: field === 'microphone' });
   }
+  entries.push({key:'generation.level',category:'generation',type:'string',title:'Уровень мышления',
+    default:'standard',scopes:['global'],storage:'existing generation config',restart:false,
+    allowed:Object.keys(generation.levels),description:'Глубина анализа и проверки. Выбирается в чате.'});
   for (const [field, definition] of Object.entries(generation.fields)) {
     const value = generation.defaults[field];
     entries.push({ key: 'generation.' + field, category: 'generation', type: typeof value, title: field,
-      description: definition.at(-1), allowed: definition.length === 4 ? definition.slice(0, 2) :
-        field === 'thinking' ? ['auto', 'on', 'off'] : [true, false],
-      default: value, scopes: ['global', 'chat-profile'], storage: 'existing generation config', restart: false,
+      description: definition.at(-1), allowed: definition.length === 4 ? definition.slice(0, 2) : [true, false],
+      default: value, scopes: ['global'], storage: 'existing generation config', restart: false,
       access: 'user', sensitive: false });
   }
   return entries;

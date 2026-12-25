@@ -45,7 +45,6 @@
         <button data-page="memory" data-icon="memory">Память</button>
         <button data-page="tools" data-icon="tools">Инструменты</button>
         <button data-page="telegram" data-icon="send">Telegram</button>
-        <button data-page="agents" data-icon="agent">Агенты</button>
         <button data-page="providers" data-icon="cloud">Модели</button>
         <button data-page="logs" data-icon="logs">Журналы</button>
         <button data-page="settings" data-icon="settings">Настройки</button>
@@ -107,7 +106,7 @@
             <div class="composer-actions">
               <input id="file-input" type="file" accept=".txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.ini,.py,.js,.css,.html,.png,.jpg,.jpeg,.docx,.doc,.odt,.rtf,.pptx,.ppt,.odp,.pdf,.pages,.xlsx,.xls,.ods,.odg" multiple hidden>
               <button id="attach" class="text-button" type="button" data-icon="clip">Прикрепить</button>
-              <span class="composer-spacer"></span><select id="generation-chat-profile" aria-label="Профиль генерации" hidden></select>
+              <span class="composer-spacer"></span><label class="thinking-control" hidden>Мышление <select id="thinking-level" aria-label="Уровень мышления"></select></label>
               <button id="btn-continue" hidden data-icon="play">Продолжить</button>
               <button id="btn-clarify" type="button" hidden>Уточнить задачу</button>
               <button id="btn-abort" hidden data-icon="stop">Стоп</button>
@@ -157,7 +156,8 @@
         <div class="page-content">
           <form id="orchestration-settings" class="card settings-card">
             <h2>Планирование и оркестрация</h2>
-            <label for="orchestration-mode">Режим выполнения проекта</label><select id="orchestration-mode" name="mode"><option value="agent">Обычный агент</option><option value="auto">Автоматический</option><option value="project">Проектный</option><option value="autonomous">Полностью автономный</option></select>
+            <label><input id="background-execution" type="checkbox"> Разрешить фоновое выполнение без диалогов подтверждения</label>
+            <small>Агент автоматически планирует сложные задачи. В фоне действуют только выданные разрешения. Если их недостаточно, агент сохранит прогресс.</small>
             <p id="orchestration-workspace" hidden></p>
             <label for="orchestration-planner">Планировщик</label><select id="orchestration-planner" name="planner"></select>
             <label>Ограничения проекта <textarea name="constraints" rows="2" maxlength="4000"></textarea></label>
@@ -169,7 +169,7 @@
               <label>Лимит одного автономного запуска, минуты <input name="wallMinutes" type="number" min="1" max="1440" required></label>
               <label>Максимум этапов <input name="maxTasks" type="number" min="1" max="24" required></label>
               <label>Входных токенов на этап <input name="context" type="number" min="2048" max="1048576" required></label>
-              <label>Выходных токенов на запрос <input name="output" type="number" min="256" max="65536" required></label>
+              <label>Максимум токенов ответа на запрос <input name="output" type="number" min="256" max="65536" required></label>
               <label>Шагов агента на этап <input name="steps" type="number" min="1" max="500" required></label>
               <label>Запросов без прогресса <input name="noProgress" type="number" min="1" max="30" required></label>
               <label>Автоповторов со сменой стратегии <input name="progressRetries" type="number" min="0" max="4" required></label>
@@ -211,10 +211,6 @@
           </article>
         </div>
       </section>
-      <section id="page-agents" class="page collection-page" hidden>
-        <div class="section-heading"><h1>Агенты</h1></div>
-        <div class="page-content"><article class="card settings-card"><h2>Локальный агент</h2><label>Лимит запросов к модели за один ход <select id="agent-limits" aria-label="Лимит шагов агента"><option>25</option><option>50</option><option>100</option><option>150</option><option>200</option></select></label></article></div>
-      </section>
       <section id="page-providers" class="page collection-page" hidden>
         <div class="section-heading"><h1>Модели и делегирование</h1></div>
         <div class="page-content">
@@ -227,6 +223,29 @@
             <label><input type="checkbox" id="model-auto-delegate"> Разрешить агенту предлагать делегирование</label>
             <label for="model-request-limit">Внешних запросов на задачу</label>
             <input type="number" id="model-request-limit" min="1" max="20" required>
+            <fieldset>
+              <legend>Помощь внешней модели в автономном проекте</legend>
+              <label>Автоматическая помощь внешней модели без отдельных подтверждений
+                <select id="escalate-mode"><option value="off">Выключено</option><option value="advice">Только консультации</option>
+                  <option value="repair">Консультации и исправление вызовов инструментов</option><option value="execute">Полная адаптивная передача управления</option></select>
+              </label>
+              <p class="muted">Для исправлений и исполнения дайте отдельное право в разделе «Проекты». Для полного перехода оставьте не менее трёх запросов в обоих бюджетах. Обмен ограничен выбранными данными. Для исполнения разрешите передачу цели или фрагментов. Ответ проверяет LokalAI.</p>
+              <label>Лимит расходов на помощь в токенах за задачу <input type="number" min="1" max="1000000" id="escalate-tokens" required></label>
+              <label>Предельная цена за миллион токенов, включая вывод <input type="number" step="any" min="0" id="escalate-price"></label>
+              <label>Лимит расходов в валюте указанной цены <input type="number" step="any" min="0" id="escalate-cost"></label>
+              <p class="muted">Для денежного ограничения заполните оба поля. Оценка по вашей ставке включает резерв до ответа. Для профиля с поддержкой tool_calls можно указать "tools": true в JSON провайдера.</p>
+              <p class="muted">Требуются разрешения на фоновое выполнение и консультации, роль координатора, включённое делегирование, право передачи для всех папок чата и разрешение delegate.ask. Уровень мышления не меняет права проекта. Каждая консультация входит в общий лимит внешних запросов. Совет проверяет локальный исполнитель.</p>
+              <label for="escalate-provider">Профиль консультанта</label><select id="escalate-provider"></select>
+              <label for="escalate-budget">Внешних запросов помощи на задачу</label><input id="escalate-budget" type="number" min="1" max="20" required>
+              <label for="escalate-threshold">Чувствительность</label><select id="escalate-threshold">
+                <option value="1">Высокая · после первой ошибки</option><option value="2">Обычная · после двух</option><option value="3">Низкая · после трёх</option>
+              </select>
+              <label for="escalate-data">Разрешённые данные</label><select id="escalate-data">
+                <option value="diagnostics">Только коды, типы проверок и схемы инструментов</option>
+                <option value="goal">Также цель и относительные имена файлов</option>
+                <option value="snippets">Также фрагменты файлов этапа и ошибок проверки</option>
+              </select>
+            </fieldset>
             <label for="model-concurrency">Одновременных фоновых запросов</label>
             <input type="number" id="model-concurrency" min="1" max="8" required>
             <label for="model-settings-json">Настройки моделей (JSON)</label>
@@ -264,9 +283,7 @@
           <p id="generation-capacity"></p>
           <p class="muted">Размер слота задаётся при запуске llama-server. Для его изменения требуется перезапуск двигателя вне LokalAI. Остальные настройки применяются к следующему запросу.</p>
           <form id="generation-form">
-            <label for="generation-profile">Активный профиль</label>
-            <select id="generation-profile"></select>
-            <p class="muted">Изменения полей сохраняются в пользовательский профиль.</p>
+            <p class="muted">Общие лимиты для всех уровней мышления. Уровень выбирается в чате.</p>
             <div id="generation-fields"></div>
             <div class="button-row"><button type="submit">Сохранить</button><button type="button" id="generation-reset">Сбросить настройки</button></div>
             <p id="generation-status" role="status"></p>
@@ -306,12 +323,12 @@
           </form>
           <form id="intent-settings" class="card settings-card">
             <h2>Интерпретация задачи</h2>
-            <label>Глобальный режим <select name="global">
-              <option value="direct">Прямой</option><option value="auto">Автоматический</option>
+            <label>Подготовка ТЗ для сложных задач <select name="global">
+              <option value="direct">План без черновика ТЗ</option><option value="auto">Автоматический</option>
               <option value="review">Согласование задания</option><option value="collaborate">Совместное планирование</option>
             </select></label>
-            <label id="intent-project-label">Режим активного проекта <select name="project">
-              <option value="">Использовать глобальный</option><option value="direct">Прямой</option>
+            <label id="intent-project-label">ТЗ для активного проекта <select name="project">
+              <option value="">Использовать глобальный</option><option value="direct">План без черновика ТЗ</option>
               <option value="auto">Автоматический</option><option value="review">Согласование задания</option>
               <option value="collaborate">Совместное планирование</option>
             </select></label>

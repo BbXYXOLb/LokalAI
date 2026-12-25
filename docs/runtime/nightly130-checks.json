@@ -1,0 +1,19 @@
+{
+  "progress": {
+    "percent": 19,
+    "completed": 0,
+    "total": 5
+  },
+  "structured": {
+    "sent": 70,
+    "visible": 64,
+    "missing": [
+      "system.version",
+      "system.which",
+      "terminal.output",
+      "terminal.run",
+      "web.read",
+      "web.search"
+    ]
+  }
+}

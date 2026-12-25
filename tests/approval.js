@@ -108,3 +108,22 @@ test('approval refusal gives the agent a fallback and saves complete history whe
   assert.equal(executions, 0);
   assert.equal(edits, 1);
 });
+
+test('APPROVAL_REQUIRED не повторяет отклонённую операцию в том же ходе', async()=>{
+  const {createAgent}=require('../core/agent');
+  let calls=0,turn=0;
+  const agent=createAgent({
+    tools:{openai:()=>[{function:{name:'document.create'}}],async call(){
+      calls++;
+      return {ok:false,code:'APPROVAL_REQUIRED',error:'Требуется разрешение'};
+    }},
+    llm:{async chatComplete(messages,opts){
+      if(turn) assert.equal(opts.tools.length,0);
+      return {toolCalls:[{id:'call'+(++turn),name:'document.create',arguments:{path:'report'}}]};
+    }},
+  });
+  const result=await agent.run({prompt:'Подготовь документ'});
+  assert.equal(result.reason,'approval-required');
+  assert.equal(result.blocker.tool,'document.create');
+  assert.equal(calls,1);
+});

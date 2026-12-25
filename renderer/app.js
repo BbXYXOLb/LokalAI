@@ -397,9 +397,13 @@ async function compileIntent(command) {
   status('Уточняю намерение…');
   try {
     const reply = !!intentDraft;
-    const result = await invoke('intent:compile', { action: reply ? 'reply' : 'compile', command, profile: $('#generation-chat-profile').value });
+    const result = await invoke('intent:compile', { action: reply ? 'reply' : 'compile', command, level: $('#thinking-level').value });
     if (chatId !== conversation || field.value !== command) return false;
-    if (!result.ok) { notify(result.error || 'Интерпретация недоступна'); return false; }
+    if (!result.ok) {
+      if (result.diagnostic) showDiagnostic(result.diagnostic);
+      notify(result.error || 'Интерпретация недоступна');
+      return false;
+    }
     if (!result.draft) return result.passthrough ? 'passthrough' : true;
     showIntent(result.draft);
     if (result.draft.spec.question) {
@@ -491,12 +495,12 @@ async function voiceCommand(text, spoken = true) {
       return say(error ? typeof error === 'string' ? error : error.error : 'Ошибок проекта не зарегистрировано.');
     }
     if (action === 'continue') {
-      if (project?.stages?.length && ['paused', 'blocked'].includes(project.status)) return projectControl('resume');
+      if (project?.stages?.length && ['paused', 'blocked'].includes(project.status)) return projectControl('resume', {}, project);
       if (resumable) return send(true);
       return say('Нет задачи, доступной для продолжения.');
     }
     if (project?.id && (project.status === 'running' || project.status === 'planning')) {
-      return projectControl('pause-project');
+      return projectControl('pause-project', {}, project);
     }
     if (activeTurn || compilingIntent) window.api.send('chat:abort');
     else say('Нет выполняющейся задачи.');
@@ -515,7 +519,7 @@ async function send(continuation = false, retry, approvedIntent = false) {
   if (compilingIntent || activeTurn || switching || readingFiles || (remote && remoteReadOnly)) return;
   const input = $('#input');
   let draft = input.value;
-  let intentKind;
+  let intentKind, intentId;
   const files = attachments;
   if (!continuation && !retry && !files.length && !remote && intentMode !== 'direct' && (draft.trim() || approvedIntent) && !/^@[\w-]+(?:\s|$)/.test(draft.trimStart())) {
     if (!approvedIntent && window.VoiceLanguage.control(draft)) {
@@ -529,7 +533,8 @@ async function send(continuation = false, retry, approvedIntent = false) {
       draft = $('#intent-spec').value;
       if (!draft.trim() || intentDraft.spec.question || intentDraft.blocker) return;
       intentKind = intentDraft.spec.kind;
-      await invoke('intent:compile', { action: 'clear' });
+      intentId = intentDraft.recovery?.id;
+      await invoke('intent:compile', { action: 'clear', submit:intentId });
       $('#intent-card').open = false;
       intentDraft = null;
     }
@@ -561,8 +566,8 @@ async function send(continuation = false, retry, approvedIntent = false) {
   }
   showDiagnostic(null);
   const request = retry?.request || { convId: conversation, draft, files, payload: {
-    messages: messages.slice(), profile: $('#generation-chat-profile').value, attachments: previews,
-    requestId: globalThis.crypto.randomUUID(), intentKind,
+    messages: messages.slice(), level: $('#thinking-level').value, attachments: previews,
+    requestId: intentId || globalThis.crypto.randomUUID(), intentKind,
   } };
   failedSubmission = null;
   let result;
@@ -771,20 +776,18 @@ function options(values, selected, label) {
 let generationState;
 const generationGroups = [
   ['Контекст', { budget:'Рабочий бюджет', threshold:'Порог сжатия', reserve:'Резерв генерации', output:'Максимум выходных токенов', keep:'Последних сообщений', summary:'Лимит сводки', compress:'Автоматическое сжатие', cache:'Prompt caching' }],
-  ['Семплирование', { temperature:'Temperature', topP:'Top P', topK:'Top K', minP:'Min P', repeatPenalty:'Repeat penalty', frequencyPenalty:'Frequency penalty', presencePenalty:'Presence penalty', seed:'Seed', thinking:'Thinking' }],
+  ['Семплирование', { temperature:'Temperature', topP:'Top P', topK:'Top K', minP:'Min P', repeatPenalty:'Repeat penalty', frequencyPenalty:'Frequency penalty', presencePenalty:'Presence penalty', seed:'Seed' }],
   ['Агентный цикл', { steps:'Агентные шаги', toolChars:'Размер результата инструмента', retries:'Повторные попытки', repeatedActions:'Защита от повторных действий', repeatedText:'Защита от повторов генерации', repairJson:'Исправлять JSON вызовов', checkpoints:'Сохранять контрольные точки' }],
 ];
 
 function showGeneration(result, renderForm = true) {
-  if (!result?.ok || !result.presets) return;
+  if (!result?.ok || !result.levels) return;
   generationState = result;
-  const entries = Object.entries(result.presets).map(([id, preset]) => [id, preset.title]);
-  for (const id of ['#generation-chat-profile', '#generation-profile']) {
-    const select = $(id);
-    select.replaceChildren(...entries.map(([key, title]) => new Option(title, key)));
-    select.value = result.settings.profile;
-    select.hidden = false;
-  }
+  const select = $('#thinking-level');
+  select.replaceChildren(...Object.entries(result.levels).map(([key, item]) => new Option(item.title, key)));
+  select.value = result.settings.level;
+  select.title = result.levels[select.value].instruction;
+  select.parentElement.hidden = false;
   if (!renderForm) return;
   const { actual, configured, effective, backend } = result;
   $('#generation-capacity').textContent = 'Измеренный слот: ' + (actual ?? 'нет данных') +
@@ -800,11 +803,9 @@ function showGeneration(result, renderForm = true) {
     for (const [name, titleText] of Object.entries(fields)) {
       const info = result.fields[name];
       const label = element('label', '', titleText);
-      const input = document.createElement(name === 'thinking' ? 'select' : 'input');
+      const input = document.createElement('input');
       input.name = name;
-      if (name === 'thinking') {
-        input.replaceChildren(...[['auto','Авто'],['on','Включить'],['off','Выключить']].map(([key, text]) => new Option(text, key)));
-      } else if (typeof info[0] === 'boolean') {
+      if (typeof info[0] === 'boolean') {
         input.type = 'checkbox';
       } else {
         input.type = 'number';
@@ -825,30 +826,31 @@ function showGeneration(result, renderForm = true) {
   }
 }
 
-async function saveGeneration(profile, custom) {
-  const result = await invoke('generation:save', { profile, custom });
+async function saveGeneration(level, custom) {
+  const result = await invoke('generation:save', { level, custom });
   if (result.ok) showGeneration(result);
   $('#generation-status').textContent = result.ok ? 'Настройки сохранены' : result.error || 'Не удалось сохранить настройки';
 }
 
-$('#generation-form').addEventListener('change', (event) => {
-  if (event.target.name) $('#generation-profile').value = 'custom';
-});
 $('#generation-form').onsubmit = (event) => {
   event.preventDefault();
   const custom = Object.fromEntries([...$('#generation-fields').querySelectorAll('[name]')].map((input) =>
     [input.name, input.type === 'checkbox' ? input.checked : input.type === 'number' ? input.valueAsNumber : input.value]));
-  run(() => saveGeneration($('#generation-profile').value, custom));
+  run(() => saveGeneration($('#thinking-level').value, { ...generationState.settings.custom, ...custom }));
 };
 $('#generation-reset').onclick = () => run(() => {
   if (!generationState) return;
   const values = Object.fromEntries(Object.entries(generationState.fields).map(([name, info]) => [name, info.length === 2 ? info[0] : info[2]]));
-  return saveGeneration('normal', values);
+  return saveGeneration('standard', values);
 });
-$('#generation-chat-profile').onchange = (event) => run(async () => {
-  const result = await invoke('generation:profile', event.target.value);
-  if (result.ok) showGeneration(result, false);
-  else if (generationState) showGeneration(generationState, false);
+$('#thinking-level').onchange = (event) => run(async () => {
+  const select = event.target;
+  select.disabled = true;
+  try {
+    const result = await invoke('generation:level', select.value);
+    if (!result.ok) notify('Не удалось сохранить уровень мышления');
+    showGeneration(result.ok ? result : generationState, false);
+  } finally { select.disabled = false; }
 });
 run(async () => showGeneration(await invoke('generation:get'), false));
 
@@ -902,6 +904,17 @@ function showModelSettings(result) {
   $('#model-settings-json').value = JSON.stringify(result.settings, null, 2);
   $('#model-auto-delegate').checked = result.settings.autoDelegate;
   $('#model-request-limit').value = result.settings.maxProviderRequests;
+  const policy = result.settings.escalation;
+  $('#escalate-mode').value = policy?.enabled ? policy.mode || 'advice' : 'off';
+  $('#escalate-price').value = policy?.price || '';
+  $('#escalate-cost').value = policy?.costLimit || '';
+  $('#escalate-tokens').value = policy?.tokenLimit || 60000;
+  $('#escalate-provider').replaceChildren(new Option('Выберите сохранённый профиль',''),
+    ...result.settings.providers.map(p => new Option(p.id + ' · ' + p.model, p.id)));
+  $('#escalate-provider').value = policy?.provider || '';
+  $('#escalate-data').value = policy?.data || 'diagnostics';
+  $('#escalate-threshold').value = policy?.threshold || 2;
+  $('#escalate-budget').value = policy?.budget || 2;
   $('#model-concurrency').value = result.settings.maxConcurrentTasks;
   renderProviderState(result);
 }
@@ -950,11 +963,12 @@ const projectStates = {
   planning: 'Планирование', pending: 'Ожидает', running: 'Выполняется', verifying: 'Проверяется',
   skipped: 'Пропущен · выбран запасной способ', paused: 'Приостановлен', done: 'Завершён', error: 'Ошибка', blocked: 'Заблокирован', cancelled: 'Отменён',
 };
-let shownPlan;
+let shownPlan, editBase;
 let planRefreshPending = false;
 let planDirty = false;
 function showProjectSettings(result) {
   const form = $('#orchestration-settings');
+  $('#background-execution').checked = result.settings.mode === 'autonomous';
   const bound = $('#orchestration-workspace');
   bound.hidden = !result.workspace;
   bound.textContent = result.workspace ? 'Рабочая директория чата · ' + result.workspace : '';
@@ -1017,7 +1031,11 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
   $('#orchestration-attempts').replaceChildren(...attempts.map((attempt) => {
     const details = element('details');
     details.append(element('summary', '', 'Попытка ' + attempt.number + ' · ' + attempt.source));
-    if (attempt.error) details.append(element('p', '', attempt.error));
+    if (attempt.issues?.length>1) for (const issue of attempt.issues.slice(1)) details.append(element('p','',issue.field+' · '+issue.expected));
+    if (attempt.budget) details.append(element('p','muted','max_tokens '+attempt.budget.output+' · '+Object.entries(attempt.budget.caps).map(([k,v])=>k+' '+v).join(' · ')));
+    if (attempt.escalation) details.append(element('p', '', 'Эскалация · ' + attempt.escalation));
+    if (attempt.error) details.append(element('p', '', [({incomplete:'Неполный ответ',syntax:'Синтаксис JSON',schema:'Схема',semantic:'Смысл плана'})[attempt.kind], attempt.error].filter(Boolean).join(' · ')));
+    if (attempt.repairField) details.append(element('p', '', 'Повторная проверка поля ' + attempt.repairField));
     if (attempt.value !== undefined) details.append(element('p', '', 'Отклонённое значение: ' + attempt.value));
     if (attempt.raw != null) {
       const raw = element('textarea');
@@ -1026,6 +1044,15 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
       raw.setAttribute('aria-label', 'Ответ планировщика, попытка ' + attempt.number);
       raw.value = attempt.raw;
       details.append(raw);
+    }
+    if (!active && !plan.tasks.length && attempt.raw && !attempt.truncated && plan.status !== 'cancelled') {
+      const review = element('button', '', 'Открыть ответ в редакторе плана');
+      review.onclick = () => {
+        editBase = plan;
+        $('#orchestration-json').value = attempt.raw;
+        $('#orchestration-edit-form').hidden = false;
+      };
+      details.append(review);
     }
     if (attempt.truncated) details.append(element('p', '', 'Ответ сохранён частично.'));
     return details;
@@ -1064,6 +1091,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
       card.append(log);
     }
     if (task.error) card.append(element('p', '', task.error));
+    if (task.error && task.escalationStop) card.append(element('p','muted','Внешняя помощь · ' + task.escalationStop));
     if (task.blocker) card.append(element('p', 'muted', [task.blocker.tool, task.blocker.reason, task.blocker.action].filter(Boolean).join(' · ')));
     const cancellation = {
       'project-deadline': 'Лимит времени проекта', 'stage-pause': 'Ручная пауза этапа',
@@ -1099,21 +1127,42 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
         'docker-create': 'Docker не создал контейнер', timeout: 'истекло время выполнения инструмента',
         'tool-error': 'ошибка инструмента', 'no-action': 'нет действия', 'no-new-data': 'нет новых данных',
         'reasoning-limit': 'исчерпан бюджет рассуждений', repetition: 'повтор внутри генерации', length: 'исчерпан лимит ответа',
-        'model-error': 'ошибка запроса', 'invalid-call': 'повреждённый вызов', aborted: 'отмена', empty: 'пустой ответ' };
+        'model-error': 'ошибка запроса', 'generation-budget':'обрыв вызова по лимиту ответа', 'argument-part':'сборка аргументов', 'invalid-call': 'повреждённый вызов', aborted: 'отмена', empty: 'пустой ответ' };
       details.append(element('summary', '', 'Диагностика прогресса'));
       if (caps) details.append(element('pre', '', [
+        ...(plan.plannerCatalog ? ['Планировщик — ' + plan.plannerCatalog.tools.join(', ')] : []),
         'Инструменты последней попытки — ' + caps.tools.join(', '), 'Права проекта — ' + (caps.permissions.join(', ') || 'локальная область'),
         'Терминал — ' + caps.terminal, 'Git — ' + caps.git, 'Веб — ' + caps.web, ...(caps.gradle ? ['Gradle — ' + caps.gradle] : []), 'Проверка — ' + caps.verification,
-        ...(caps.denied.length ? ['Отключены политикой — ' + caps.denied.join(', ')] : []),
+        ...(caps.denied.length ? ['Отключены политикой — ' + caps.denied.map(name => name + ' (' + (caps.decisions?.[name] || 'policy') + ')').join(', ')] : []),
       ].join('\n')));
       details.append(element('pre', '', task.progressDiagnostics.map((round) =>
         'Запрос ' + round.query + ' · ' + round.response + ' · без прогресса ' + round.stagnant + '/' + round.limit +
         ' · смен стратегии ' + round.recovery + ' · ' + (reasons[round.cause] || '') + '\n' +
+        (round.request?.advised ? 'Исполнителю передан совет консультанта\n' : '') +
+        (round.request?.diverted ? 'Отклонён возврат к другому действию во время восстановления вызова\n' : '') +
+        (round.request?.cut ? 'Партия не исполнялась · finish_reason=length · ' + JSON.stringify(round.request.toolDiagnostic || {}) + '\n' : '') +
+        (round.request?.argumentFault ? 'Вызов отклонён · ' + round.request.argumentFault.origin + ' · ' +
+          round.request.argumentFault.reason + ' · ' + JSON.stringify(round.request.toolDiagnostic || {}) + '\n' : '') +
+        (round.request?.wire ? 'Адаптер ' + round.request.wire.adapter + ' · ' + round.request.wire.names.length +
+          ' инструментов · ' + (round.request.wire.hash === round.request.catalogHash ? 'схемы совпадают' : 'состав или схема изменены') +
+          ' · ' + round.request.wire.hash.slice(0, 12) + '\n' : '') +
         (round.request?.estimated ? 'Оценка входа ' + round.request.estimated + ' · окно ' + round.request.capacity + ' · символов инструмента ' + round.request.toolChars + '\n' : '') +
         (round.request ? 'Бюджет входа/ответа ' + round.request.input + '/' + round.request.output + ' · рассуждения ' +
           (round.request.thinking || 'auto') + ' · токены ' + (round.request.reasoningBudgetTokens ?? 'не переданы') +
-          ' · байты ' + round.request.maxReasoningBytes +
-          (round.request.skipped.length ? ' · пропущены при смене стратегии ' + round.request.skipped.join(', ') : '') + '\n' : '') +
+          ' · байты ' + (round.request.reasoningBytes ?? '—') + '/' + round.request.maxReasoningBytes +
+          (round.request.ceiling ? '\nПредел ' + round.request.ceiling +
+            (round.request.initial ? ' · стартовая оценка ' + round.request.initial : '') +
+            ' · HTTP max_tokens ' + (round.request.wire?.maxTokens ?? 'нет данных') +
+            ' · бюджет без рассуждений ' + round.request.useful +
+            ' · сгенерировано ' + (round.request.completion ?? 'нет данных') + ' · из них рассуждения ' + (round.request.reasoningUsed ?? 'нет данных') +
+            ' · завершение ' + (round.request.finish || '—') : '') +
+          (round.request.caps ? '\nОграничения ответа · проект ' + round.request.caps.project + ' · генерация ' + round.request.caps.generation +
+            ' · резерв ' + (round.request.caps.reserve ?? '—') + ' · движок ' + (round.request.caps.engine ?? 'не указан') + ' · окно после входа ≈ ' + round.request.caps.context +
+            ' · остаток задачи после входа ≈ ' + round.request.caps.remaining : '') +
+          (round.request.budgetRetry?.part ? '\nСборка аргументов · часть ' + round.request.budgetRetry.part + '/' + (round.request.budgetRetry.total ?? '?') : '') +
+          (round.request.budgetRetry ? '\nПовтор №' + round.request.budgetRetry.attempt + ' · ' + round.request.budgetRetry.from +
+            ' → ' + round.request.output + ({split:' · по частям',grow:' · расширение',resume:' · продолжение',assist:' · внешняя помощь'}[round.request.budgetRetry.mode] || '') : '') +
+          (round.request.skipped?.length ? ' · пропущены при смене стратегии ' + round.request.skipped.join(', ') : '') + '\n' : '') +
         [...round.fresh.map((type) => '+ ' + type), ...round.repeated.map((type) => '= ' + type),
           ...round.tools.map(({ name, outcome, code, detail }) => name + ' — ' + outcome + (code ? ' ' + code : '') + (detail ? ' · ' + detail : ''))].join(' · ')).join('\n')));
       card.append(details);
@@ -1147,9 +1196,12 @@ async function refreshProjectPlan() {
     }
   } finally { planRefreshPending = false; }
 }
-async function projectControl(action, payload = {}) {
+function planVersion(plan) {
+  return plan && { convId: plan.convId, id: plan.id, runtimeRevision: plan.runtimeRevision };
+}
+async function projectControl(action, payload = {}, plan = action === 'edit' ? editBase : shownPlan) {
   const output = $('#orchestration-control-status');
-  const result = await invoke('project:control', { action, ...payload });
+  const result = await invoke('project:control', { action, ...payload, expected: planVersion(plan) });
   output.textContent = result.ok ? '' : result.error || 'Операция недоступна';
   await refreshProjectPlan();
   return result.ok;
@@ -1214,12 +1266,12 @@ function scheduleTaskProgress() {
         window.TaskProgress.panel($('#task-progress-panel'), current, current?.id ? () => show('project-plan') : null, {
           navigate: show,
           check: () => run(async () => {
-            const result = await invoke('project:control', { action: 'recheck' });
+            const result = await invoke('project:control', { action: 'recheck', expected: planVersion(current) });
             notify(result.ok ? 'Проверка завершена. Состояние этапов обновлено.' : result.error || 'Проверка недоступна');
             scheduleTaskProgress();
           }),
-          retry: (id) => run(() => projectControl('retry', { id })),
-          resume: () => run(() => projectControl('resume')),
+          retry: (id) => run(() => projectControl('retry', { id }, current)),
+          resume: () => run(() => projectControl('resume', {}, current)),
         });
         const list = $('#background-progress');
         const items = view.background || [];
@@ -1246,6 +1298,7 @@ $('#orchestration-settings').onsubmit = (event) => {
   const values = Object.fromEntries([...event.currentTarget.elements].filter(({ name }) => name).map((field) => [
     field.name, field.type === 'number' ? field.valueAsNumber : field.type === 'checkbox' ? field.checked : field.value,
   ]));
+  values.mode = $('#background-execution').checked ? 'autonomous' : 'auto';
   run(async () => {
     const result = await invoke('project:settings', values);
     $('#orchestration-settings-status').textContent = result.ok ? 'Настройки сохранены' : result.error || 'Ошибка сохранения';
@@ -1262,6 +1315,7 @@ for (const action of ['resume', 'pause', 'cancel']) {
   $('#orchestration-' + action).onclick = () => run(() => projectControl(action === 'resume' ? action : action + '-project'));
 }
 $('#orchestration-edit').onclick = () => {
+  editBase = shownPlan;
   $('#orchestration-json').value = !shownPlan.tasks.length && shownPlan.planningAttempts?.at(-1)?.raw ||
     JSON.stringify({ tasks: shownPlan.tasks, decisions: shownPlan.decisions }, null, 2);
   $('#orchestration-edit-form').hidden = false;
@@ -1271,7 +1325,7 @@ $('#orchestration-edit-form').onsubmit = (event) => {
   event.preventDefault();
   run(async () => {
     try {
-      if (await projectControl('edit', { plan: JSON.parse($('#orchestration-json').value) })) $('#orchestration-edit-form').hidden = true;
+      if (await projectControl('edit', { plan: $('#orchestration-json').value })) $('#orchestration-edit-form').hidden = true;
     } catch { $('#orchestration-control-status').textContent = 'Проверьте JSON плана'; }
   });
 };
@@ -1280,6 +1334,8 @@ const directoryPermissions = {
   read: 'Чтение файлов', list: 'Список файлов', create: 'Создание файлов',
   edit: 'Редактирование', delete: 'Удаление', terminal: 'Терминал',
   git: 'Git', share: 'Передача внешним моделям',
+  repairCalls: 'Внешняя модель может исправлять вызовы с исполнением в этом проекте',
+  takeover: 'Разрешаю внешней модели исправлять вызовы и временно выполнять этапы этого проекта',
 };
 
 function projectControls() {
@@ -1533,10 +1589,6 @@ const loaders = {
     if (!result.ok) throw new Error();
     showModelSettings(result);
     $('#model-settings-status').textContent = result.status;
-  },
-  async agents() {
-    const result = await invoke('agent:limits');
-    $('#agent-limits').value = result.maxAgentSteps;
   },
 };
 
@@ -1886,6 +1938,21 @@ $('#model-settings').onsubmit = (event) => {
       settings.autoDelegate = $('#model-auto-delegate').checked;
       settings.maxProviderRequests = Number($('#model-request-limit').value);
       settings.maxConcurrentTasks = Number($('#model-concurrency').value);
+      settings.escalation = { enabled:$('#escalate-mode').value !== 'off', mode:$('#escalate-mode').value,
+        tokenLimit:Number($('#escalate-tokens').value), provider:$('#escalate-provider').value,
+        data:$('#escalate-data').value, threshold:Number($('#escalate-threshold').value), budget:Number($('#escalate-budget').value) };
+      if ($('#escalate-price').value || $('#escalate-cost').value) {
+        settings.escalation.price = Number($('#escalate-price').value);
+        settings.escalation.costLimit = Number($('#escalate-cost').value);
+      }
+      if (settings.escalation.enabled) {
+        const profile = settings.providers.find(p => p.id === settings.escalation.provider);
+        const selected = $('#escalate-provider').selectedOptions[0];
+        if (!profile || selected.textContent !== profile.id + ' · ' + profile.model) {
+          info.textContent = 'Сначала сохраните профиль с выключенными консультациями, затем выберите консультанта.';
+          return;
+        }
+      }
       const result = await invoke('models:save', settings);
       info.textContent = result.ok ? 'Сохранено. LAN: ' + result.status : result.error || 'Не удалось сохранить';
       if (result.ok) showModelSettings(result);
@@ -1909,10 +1976,6 @@ $('#model-example').onclick = () => {
   }
 };
 
-$('#agent-limits').onchange = () => run(async () => {
-  const result = await invoke('agent:limits', { maxAgentSteps: Number($('#agent-limits').value) });
-  if (!result.ok) await loaders.agents();
-});
 async function loadLocalGguf() {
   const state = await invoke('engine:gguf-state');
   $('#gguf-select').hidden = state?.selected === true;

@@ -23,6 +23,46 @@ function inRoots(resolved, roots) {
   return false;
 }
 
+// The destination is never a scratch buffer. Validate the staged bytes and
+// recheck the authorized destination just before the same-directory commit.
+function commitFile(target, bytes, original, recheck) {
+  const {writeAtomic} = require('../settings-center');
+  let staged;
+  writeAtomic(target,bytes,{
+    writeFileSync(file, data) {
+      const fd = fs.openSync(file,'wx+',0o600);
+      try {
+        staged = fs.fstatSync(fd);
+        fs.writeFileSync(fd,data);
+        fs.fsyncSync(fd);
+        if (fs.fstatSync(fd).size !== bytes.length) throw new Error('Записаны не все данные');
+        const block = Buffer.alloc(Math.min(bytes.length,65536));
+        for (let offset=0;offset<bytes.length;) {
+          const n = fs.readSync(fd,block,0,Math.min(block.length,bytes.length-offset),offset);
+          if (!n || !block.subarray(0,n).equals(bytes.subarray(offset,offset+n)))
+            throw new Error('Содержимое временного файла изменилось');
+          offset+=n;
+        }
+        if (original) fs.fchmodSync(fd,original.mode & 0o777);
+      } finally { fs.closeSync(fd); }
+    },
+    renameSync(file) {
+      recheck();
+      const current = fs.lstatSync(file);
+      if (!current.isFile() || current.nlink !== 1 || current.ino !== staged.ino || current.dev !== staged.dev)
+        throw new Error('Временный файл был заменён');
+      // link is exclusive. A concurrent creator must never be overwritten.
+      if (original) fs.renameSync(file,target);
+      else fs.linkSync(file,target);
+    },
+    existsSync(file) {
+      const current = staged && fs.lstatSync(file,{throwIfNoEntry:false});
+      return current && staged.ino === current.ino && staged.dev === current.dev;
+    },
+    unlinkSync:file=>fs.unlinkSync(file),
+  });
+}
+
 function createFsTools(opts = {}) {
   const sandboxRoot = opts.sandboxRoot || 'data/projects';
   const allowedReadPaths = (opts.allowedReadPaths || []).concat(sandboxRoot);
@@ -106,22 +146,30 @@ function createFsTools(opts = {}) {
         },
         required: ['path', 'content'],
       },
-      run(args) {
-        const resolved = checkWrite(args.path);
+      run(args, { createOnly = false } = {}) {
+        const resolved = checkWrite(args.path, createOnly ? 'create' : 'write');
         fs.mkdirSync(path.dirname(resolved), { recursive: true });
-        if (opts.check) {
-          const existing = fs.existsSync(resolved);
-          opts.check(resolved, existing ? 'edit' : 'create');
-          const flags = existing ? fs.constants.O_WRONLY : fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL;
-          const fd = fs.openSync(resolved, flags | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+        const existing = fs.lstatSync(resolved,{throwIfNoEntry:false});
+        if (existing && createOnly) throw Object.assign(new Error('Файл уже существует'),{code:'EEXIST'});
+        if (existing && (!existing.isFile() || existing.nlink !== 1))
+          throw new Error('Запись требует обычный файл без ссылок либо новый путь');
+        const verify = () => {
+          if (opts.check && opts.check(resolved,existing?'edit':'create') !== resolved)
+            throw new Error('Путь изменился перед записью');
+          if (!opts.check && checkWrite(args.path,existing?'edit':'create') !== resolved)
+            throw new Error('Путь изменился перед записью');
+          if (!existing) return;
+          const fd = fs.openSync(resolved,fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
           try {
             const stat = fs.fstatSync(fd);
-            const current = fs.lstatSync(opts.check(resolved, existing ? 'edit' : 'create'));
-            if (!stat.isFile() || stat.nlink !== 1 || stat.ino !== current.ino || stat.dev !== current.dev) throw new Error('Путь изменился перед записью');
-            fs.ftruncateSync(fd);
-            fs.writeFileSync(fd, args.content, 'utf8');
+            const current = fs.lstatSync(resolved);
+            if (!current.isFile() || !stat.isFile() || stat.nlink !== 1 || stat.ino !== current.ino || stat.dev !== current.dev ||
+                existing.ino !== stat.ino || existing.dev !== stat.dev || existing.ctimeMs !== stat.ctimeMs)
+              throw new Error('Файл изменился перед записью');
           } finally { fs.closeSync(fd); }
-        } else fs.writeFileSync(resolved, args.content, 'utf8');
+        };
+        verify();
+        commitFile(resolved,Buffer.from(args.content,'utf8'),existing,verify);
         return { path: resolved, bytes: Buffer.byteLength(args.content) };
       },
     },
@@ -151,7 +199,7 @@ function createFsTools(opts = {}) {
           }
         }
         if (!fs.lstatSync(target).isFile()) throw new Error('Для редактирования нужен обычный файл');
-        const fd = fs.openSync(target, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+        let fd = fs.openSync(target, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
         try {
           verify(fd);
           const size = fs.fstatSync(fd).size;
@@ -168,19 +216,24 @@ function createFsTools(opts = {}) {
           }
           const result = Buffer.from(content.slice(0, offset) + after + content.slice(offset + before.length), 'utf8');
           if (result.length > 1024 * 1024) throw new Error('Результат редактирования превышает 1 МБ');
-          verify(fd);
-          const latest = Buffer.alloc(bytes.length);
-          if (fs.fstatSync(fd).size !== bytes.length || fs.readSync(fd, latest, 0, latest.length, 0) !== bytes.length ||
-              !latest.equals(bytes)) throw new Error('Файл изменился после чтения');
-          let written = 0;
-          while (written < result.length) {
-            const count = fs.writeSync(fd, result, written, result.length - written, written);
-            if (!count) throw new Error('Запись файла прервана');
-            written += count;
-          }
-          fs.ftruncateSync(fd, result.length);
+          const original = fs.fstatSync(fd);
+          commitFile(target,result,original,()=>{
+            verify(fd);
+            const latest = Buffer.alloc(bytes.length);
+            if (fs.fstatSync(fd).size !== bytes.length || fs.readSync(fd,latest,0,latest.length,0) !== bytes.length ||
+                !latest.equals(bytes)) throw new Error('Файл изменился после чтения');
+            // Windows can reject replacement while our own read/write handle is open.
+            fs.closeSync(fd);
+            fd = undefined;
+            checkRead(target);
+            checkWrite(target, 'edit');
+            const current = fs.lstatSync(target);
+            if (!current.isFile() || current.nlink !== 1 || current.ino !== original.ino ||
+                current.dev !== original.dev || current.ctimeMs !== original.ctimeMs)
+              throw new Error('Файл изменился перед заменой');
+          });
           return { path: target, replacements: 1, bytes: result.length };
-        } finally { fs.closeSync(fd); }
+        } finally { if (fd !== undefined) fs.closeSync(fd); }
       },
     },
     {

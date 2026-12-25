@@ -130,9 +130,15 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
     if (selected === 'deny' || selected === 'confirm' || selected === 'allow') return selected;
     return DEFAULT_ALLOW.has(name) ? 'allow' : 'confirm';
   }
-  async function mode(name) {
+  async function mode(name, { tool, scope, unattended, autonomousProject, scopedSandbox } = {}) {
     const saved = await readPolicy();
     const selected = individualMode(saved, name);
+    if (unattended) {
+      if (!saved[name] && (scope?.id || scopedSandbox) && ['fs.write', 'fs.edit', 'data.merge', 'data.export'].includes(name)) return 'allow';
+      if (!saved[name] && autonomousProject && tool?.projectResearch === true && ['browser.goto', 'browser.persist', 'browser.tabs.create', 'browser.tabs.switch', 'browser.tabs.close'].includes(name)) return 'allow';
+      if (!saved[name] && autonomousProject && scope?.permissions().includes('create') && name === 'document.create') return 'allow';
+      return selected;
+    }
     return selected === 'confirm' && saved[AUTOMATION_KEY] === true ? 'allow' : selected;
   }
   function setPolicy(name, selected) {
@@ -203,6 +209,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
         });
       }
       if (step.kind === 'limit-raised') limit = step.to;
+      if (step.kind === 'strategy-recovery') event(step.kind, { step: step.step, name: step.origin });
       if (step.kind === 'retry') event('retry', { step: step.step, attempt: step.attempt, channel: step.channel, error: step.error });
       if (step.kind === 'compression') event('compression', { before: step.before, after: step.after });
       if (step.kind === 'limit-raised') event('limit', { from: step.from, limit });
@@ -216,7 +223,9 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
       const capacity = getContext();
       function withContext(result) {
         const metrics = modelMetrics(result, reserve);
-        return { ...metrics, context: metrics.context ?? capacity, outputLimit: asNumber(opts.maxTokens) };
+        return { ...metrics, ...(result.generationBudget && {budgetCaps:result.generationBudget.caps}), context: metrics.context ?? capacity, outputLimit: asNumber(result.allocatedOutput ?? result.toolDiagnostic?.maxTokens ?? opts.maxTokens),
+          ...(opts.budgetRetry && {budgetRetry:opts.budgetRetry}),
+          ...(result.toolDiagnostic?.finish === 'length' && {cut:'length'}) };
       }
       event('model', { id, state: 'running', summary, step: calls, limit, metrics: { reserve } });
       try {
@@ -251,6 +260,13 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
         },
         async call(name, args) {
           const tool = registry.get(name);
+          if (tool) {
+            const issue = require('../core/tools/contracts').argumentIssue(tool, args);
+            if (issue) {
+              event('tool', { name, state:'denied', code:issue.code, result:issue.error, step:calls, limit });
+              return issue;
+            }
+          }
           const description = redactText(tool?.description).slice(0, 1200);
           const delegation = name.startsWith('delegate.');
           const argsPreview = inspect(delegation ? { provider: args?.provider, worker: args?.worker, task_id: args?.task_id } : args);
@@ -258,14 +274,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
           const provider = name.startsWith('delegate.') && typeof args?.provider === 'string' ? redactText(args.provider) : undefined;
           event('tool', { id, state: 'running', name, provider, description, args: redactSecrets(argsPreview.text), step: calls, limit });
           const start = performance.now();
-          let selected = await mode(name);
-          if (unattended) {
-            const saved = await readPolicy();
-            selected = individualMode(saved, name);
-            if (!saved[name] && (scope?.id || scopedSandbox) && ['fs.write', 'fs.edit', 'data.merge', 'data.export'].includes(name)) selected = 'allow';
-            if (!saved[name] && autonomousProject && tool?.projectResearch === true && ['browser.goto', 'browser.persist', 'browser.tabs.create', 'browser.tabs.switch', 'browser.tabs.close'].includes(name)) selected = 'allow';
-            if (!saved[name] && autonomousProject && scope?.permissions().includes('create') && name === 'document.create') selected = 'allow';
-          }
+          let selected = await mode(name, { tool, scope, unattended, autonomousProject, scopedSandbox });
           const restricted = (config.isManagedInstall() || hasProjects || !!scope?.id) && /^(?:terminal\.(?:run|build|script|http)|project\.(?:run|test)|git\.)/.test(name);
           const terminalPolicy = scope?.terminalPolicy?.();
           const approvedOnly = restricted && ['approved-only','autonomous'].includes(terminalPolicy);
@@ -359,7 +368,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
                   observe?.('process', { id: process.id, state: process.status, name, exit: process.exit, reason: process.reason });
                 }
                 emit('process:changed', { convId, name, ...process,
-                  stdout: redactSecrets(process.stdout), stderr: redactSecrets(process.stderr) });
+                  stdout: redactSecrets(process.stdout ?? ''), stderr: redactSecrets(process.stderr ?? '') });
               }, ...(safe ? { safeOnly: safe.key } : {}) });
             };
             response = scope ? await scope.run(call, async (request) => {
@@ -540,7 +549,18 @@ function createContextProbe(onCapabilities = () => {}) {
       if (key === identity) {
         const generation = result.data?.default_generation_settings;
         context = asNumber(generation?.n_ctx);
-        onCapabilities(generation != null && Object.hasOwn(generation, 'reasoning_budget_tokens'));
+        const template = result.data?.chat_template_tool_use || result.data?.chat_template;
+        const info = typeof template === 'string' && template ? {
+          hash:require('node:crypto').createHash('sha256').update(template).digest('hex').slice(0,12),
+          thinking:/\benable_thinking\b/.test(template), tools:/\btools\b/.test(template), calls:/\btool_calls\b/.test(template),
+        } : undefined;
+        // default_generation_settings.n_predict is the fallback when the
+        // client omits max_tokens. Only explicit output caps constrain growth.
+        const params = generation?.params;
+        const limits = [result.data?.max_output_tokens,generation?.max_output_tokens,params?.max_output_tokens]
+          .filter(n=>Number.isSafeInteger(n) && n>0);
+        const supports = [generation,params].some(g=>g && Object.hasOwn(g,'reasoning_budget_tokens'));
+        onCapabilities(supports,limits.length ? {...info,outputLimit:Math.min(...limits)} : info);
       }
     }).catch(() => {
       if (key === identity) { context = null; onCapabilities(false); }

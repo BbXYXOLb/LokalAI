@@ -125,3 +125,140 @@ test('пустой content с reasoning не завершает агентную
   assert.match(result.error, /пустой ответ/);
   assert.equal(calls, 2);
 });
+
+test('budget split discards siblings and does not replay a successful operation', async () => {
+  const effects = [];
+  let turn = 0;
+  const call = id => ({id, name:'document.section', arguments:{section:id}});
+  const agent = createAgent({
+    generation:{...gen.defaults,input:32000,output:4096,adaptiveCeiling:4096},
+    tools:{openai:()=>[], async call(name,args) {
+      effects.push(args.section);
+      return {ok:true,result:args};
+    }},
+    llm:{async chatComplete(messages,options) {
+      switch (++turn) {
+        case 1:return {toolCalls:[call('first')]};
+        case 2:return {finishReason:'length',toolCalls:[call('discard'),{...call('cut'),arguments:'{"section":'}]};
+        case 3:
+          assert.equal(options.budgetRetry.mode,'split');
+          assert.match(messages.at(-1).content,/меньшие/);
+          return {toolCalls:[{...call('first'),id:'replay'},call('second')]};
+        case 4:return {toolCalls:[call('third')]};
+        default:return {content:'done'};
+      }
+    }},
+  });
+  const result = await agent.run({prompt:'Prepare document sections'});
+  assert.equal(result.ok,true);
+  assert.deepEqual(effects,['first','second','third']);
+});
+
+test('successive cutoffs double within the configured budget and reject partial batches',async()=>{
+  const sizes=[],effects=[];
+  const agent=createAgent({
+    generation:{...gen.defaults,budget:131072,input:32000,output:4096,adaptiveCeiling:32768,retries:3},
+    tools:{openai:()=>[],async call(name,args){effects.push(args);return {ok:true,result:'ok'};}},
+    llm:{async chatComplete(messages,opts){
+      sizes.push(opts.maxTokens);
+      if(sizes.length>4) return {content:'done'};
+      return {toolCalls:[{name:'document.create',arguments:sizes.length===4?{title:'complete'}:'{"title":'}],
+        finishReason:sizes.length===4?'tool_calls':'length'};
+    }},
+  });
+  const result=await agent.run({prompt:'Create the document'});
+  assert.equal(result.ok,true);
+  assert.deepEqual(sizes.slice(0,4),[4096,8192,16384,32768]);
+  assert.deepEqual(effects,[{title:'complete'}]);
+});
+
+test('array fragments require the original schema after assembly',()=>{
+  const schemas=[{function:{name:'data.save',parameters:{type:'object',properties:{
+    rows:{type:'array',items:{type:'integer'},minItems:3}},required:['rows']}}}];
+  const parts=require('../core/generation-parts').beginParts(schemas,'data.save',4);
+  const push=args=>parts.accept({toolCalls:[{id:'p',name:'runtime_part',arguments:args}]},parts.request(4096).schema);
+  assert.equal(push({field:'rows',base:{},index:1,total:2,part:[1,2]}),null);
+  assert.deepEqual(push({index:2,total:2,part:[3]}).arguments.rows,[1,2,3]);
+});
+
+test('second cutoff repeats only the missing frame, then dispatches one validated array',async()=>{
+  const effects=[],indices=[];
+  const agent=createAgent({
+    generation:{...gen.defaults,budget:65536,input:32000,output:4096,adaptiveCeiling:4096,retries:2},
+    tools:{openai:()=>[{function:{name:'data.save',parameters:{type:'object',properties:{
+      rows:{type:'array',items:{type:'integer'},minItems:3}},required:['rows']}}}],
+      async call(name,args){effects.push([name,args]);return {ok:true,result:'ok'};}},
+    llm:{async chatComplete(messages,opts){
+      if(effects.length) return {content:'done'};
+      const i=opts.budgetRetry?.part;
+      indices.push(i);
+      if(!i || indices.length===3) return {finishReason:'incomplete-tool-call',
+        toolDiagnostic:{tool:i?'runtime_part':'data.save',finish:'length',maxTokens:4096}};
+      return {finishReason:'tool_calls',toolCalls:[{id:'p'+i,name:'runtime_part',arguments:i===1 ?
+        {field:'rows',base:{},index:i,total:2,part:[1,2]}:{index:i,total:2,part:[3]}}]};
+    }},
+  });
+  const result=await agent.run({prompt:'Save all rows'});
+  assert.equal(result.ok,true);
+  assert.deepEqual(indices,[undefined,1,2,2]);
+  assert.deepEqual(effects,[['data.save',{rows:[1,2,3]}]]);
+});
+
+test('allocation accounts for each independent ceiling, including the remaining task budget',()=>{
+  const cfg={budget:131072,output:16384,reserve:32768};
+  const request={input:32000,project:8192,engine:10000,requested:16384};
+  assert.equal(gen.allocate(cfg,request).output,8192);
+  assert.equal(gen.allocate(cfg,{...request,remaining:32512}).output,512);
+  assert.equal(gen.allocate(cfg,{...request,input:131000}).output,72);
+  assert.equal(gen.allocate(cfg,{...request,external:1152}).output,1152);
+});
+
+test('failed final replacement leaves original intact and cleans only its own temporary file', t=>{
+  const fs=require('node:fs'),path=require('node:path');
+  // Windows TEMP may use an 8.3 alias. Exercise the final rename, not
+  // fs.edit's independent guard against a noncanonical sandbox root.
+  const root=fs.realpathSync.native(fs.mkdtempSync(path.join(require('node:os').tmpdir(),'atomic-write-')));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const target=path.join(root,'original');
+  fs.writeFileSync(target,'before');
+  const tools=require('../core/tools/fs').createFsTools({sandboxRoot:root});
+  const rename=fs.renameSync;
+  const attempted=[];
+  t.mock.method(fs,'renameSync',(src,dest)=>{
+    if (dest===target) {
+      attempted.push(fs.readFileSync(src,'utf8'));
+      throw Object.assign(new Error('locked'),{code:'EPERM'});
+    }
+    return rename(src,dest);
+  });
+  for (const [name,args] of [['fs.write',{content:'after'}],['fs.edit',{before:'before',after:'after'}]]) {
+    assert.throws(()=>tools.find(t=>t.name===name).run({path:'original',...args}),{code:'EPERM'});
+    assert.deepEqual(fs.readdirSync(root),['original']);
+    assert.equal(fs.readFileSync(target,'utf8'),'before');
+  }
+  assert.deepEqual(attempted,['after','after']);
+});
+
+test('edit closes the original before Windows replacement and exclusive creation reports EEXIST', t=>{
+  const fs=require('node:fs'),path=require('node:path');
+  const root=fs.realpathSync.native(fs.mkdtempSync(path.join(require('node:os').tmpdir(),'edit-handle-')));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const target=path.join(root,'item');
+  fs.writeFileSync(target,'before');
+  const tools=require('../core/tools/fs').createFsTools({sandboxRoot:root});
+  const {openSync,closeSync,renameSync}=fs;
+  const handles=new Set();
+  t.mock.method(fs,'openSync',(file,...args)=>{
+    const fd=openSync(file,...args);
+    if (file===target) handles.add(fd);
+    return fd;
+  });
+  t.mock.method(fs,'closeSync',fd=>{handles.delete(fd);return closeSync(fd);});
+  t.mock.method(fs,'renameSync',(src,dest)=>{
+    if (dest===target) assert.equal(handles.size,0);
+    return renameSync(src,dest);
+  });
+  assert.throws(()=>tools.find(t=>t.name==='fs.write').run({path:'item',content:'other'},{createOnly:true}),{code:'EEXIST'});
+  tools.find(t=>t.name==='fs.edit').run({path:'item',before:'before',after:'after'});
+  assert.equal(fs.readFileSync(target,'utf8'),'after');
+});

@@ -157,7 +157,17 @@ test('Ollama capabilities drive tool, thinking and image options and recover fro
     assert.equal(calls.length, count + 1);
     assert.deepEqual(probes, offered);
 
+    await assert.rejects(llm.chatStream(messages, { model:'plain', tools, requireTools:true }), { code:'TOOLS_UNSUPPORTED' });
     settings.structuredTools = true;
+    const many = Array.from({length:105}, (_,i)=>({type:'function', function:{name:'operation_'+i,
+      description:'test', parameters:{type:'object',properties:{}}}})).concat(tools);
+    let wire;
+    await llm.chatStream(messages, { model:'plain', tools:many, onCatalog: value=>{wire=value;} });
+    assert.equal(wire.adapter, 'ollama-json');
+    assert.equal(wire.names.length,106);
+    assert.ok(calls.at(-1).messages[0].content.includes('operation_104'));
+    assert.ok(calls.at(-1).messages[0].content.includes('fs.read'));
+    assert.doesNotMatch(JSON.stringify(wire), /пример|data:image/);
     const structured = await send('plain');
     assert.deepEqual(calls.at(-1).response_format, { type: 'json_object' });
     assert.equal(calls.at(-1).tools, undefined);

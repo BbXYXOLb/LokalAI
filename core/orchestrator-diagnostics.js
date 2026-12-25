@@ -9,6 +9,7 @@ const messages = {
   'database': 'Не удалось прочитать или сохранить состояние проекта. Проверьте доступ к базе SQLite.',
   'external-planner': 'Внешний планировщик недоступен. Проверьте подключение и разрешение передачи данных проекта.',
   'local-planner': 'Локальная модель не смогла построить план. Проверьте подключение к движку.',
+  'plan-generation': 'Ответ планировщика прерван до завершения плана.',
   'plan-validation': 'План модели не прошёл проверку. Проверьте JSON, зависимости и критерии завершения.',
   'stage-start': 'Не удалось получить доступ к файлам, нужным для начала этапа.',
   'stage-execution': 'Работа над этапом остановлена. Проверьте доступ к инструментам и состояние проекта.',
@@ -31,8 +32,8 @@ const workspaceMessages = {
   SANDBOX_INVALID: 'Путь встроенной песочницы указывает на ссылку или на объект, который не является каталогом.',
 };
 const codes = new Set([...Object.keys(workspaceMessages), 'EACCES', 'EPERM', 'ENOENT', 'ACCESS_DENIED', 'ENOSPC', 'ERR_SQLITE_ERROR',
-  'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'INVALID_PLAN', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'INPUT_BUDGET', 'PROJECT_PLAN_EXISTS', 'PROJECT_FILE_INVALID', 'GRADLE_DEPENDENCIES', 'PROCESS_CANCELLED', 'PROJECT_NO_PROGRESS', 'SEMANTIC_LOOP', 'LLM_HTTP_ERROR',
-  'LLM_CONNECT_TIMEOUT', 'LLM_IDLE_TIMEOUT', 'LLM_TOTAL_TIMEOUT', 'LLM_STREAM_CLOSED', 'LLM_SERVER_ERROR', 'LLM_REASONING_LIMIT']);
+  'APPROVAL_REQUIRED', 'APPROVAL_UNAVAILABLE', 'APPROVAL_DENIED', 'APPROVAL_ARGUMENTS', 'TERMINAL_SCOPE', 'SQLITE_BUSY', 'SQLITE_READONLY', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'SQLITE_CORRUPT', 'STALE_RUNTIME', 'INVALID_PLAN', 'PROJECT_BUDGET', 'ENGINE_AUTH_REQUIRED', 'INPUT_BUDGET', 'PROJECT_PLAN_EXISTS', 'PROJECT_FILE_INVALID', 'GRADLE_DEPENDENCIES', 'PROCESS_CANCELLED', 'PROJECT_NO_PROGRESS', 'SEMANTIC_LOOP', 'LLM_HTTP_ERROR',
+  'LLM_GENERATION_BUDGET', 'LLM_TOOL_ARGUMENTS', 'LLM_CONNECT_TIMEOUT', 'LLM_IDLE_TIMEOUT', 'LLM_TOTAL_TIMEOUT', 'LLM_STREAM_CLOSED', 'LLM_SERVER_ERROR', 'LLM_REASONING_LIMIT']);
 
 function report(error, phase, { convId, taskId } = {}) {
   const err = error instanceof Error ? error : new Error('Rejected operation');
@@ -48,9 +49,9 @@ function report(error, phase, { convId, taskId } = {}) {
     return frame ? ['    at ' + frame[1].replace(/\\/g, '/') + ':' + frame[2] + ':' + frame[3]] : [];
   }).slice(0, 24).join('\n');
   if (!Object.hasOwn(messages, phase)) phase = 'submission';
-  const reason = ['length', 'repetition', 'aborted', 'llm-error', 'generation-loop', 'semantic-loop', 'max-steps', 'output-limit',
+  const reason = ['missing-stage-coverage', 'length', 'repetition', 'aborted', 'llm-error', 'generation-loop', 'semantic-loop', 'max-steps', 'output-limit',
     'workspace-permission', 'approval-required', 'same-action-repeated', 'action-cycle'].includes(err.stopReason) ? err.stopReason : null;
-  const planField = phase === 'plan-validation' && /^(?:JSON|tasks(?:\[\d{1,2}\])?(?:\.(?:files|artifacts|criteria|dependencies)\[\d{1,2}\](?:\.(?:path|type))?)?)$/.test(err.field)
+  const planField = phase === 'plan-validation' && /^(?:JSON|decisions|tasks(?:\[\d{1,2}\])?(?:\.(?:files|artifacts|criteria|dependencies|id|model|title|goal|inputs|contracts|covers|priority|weight|discovery|context|output|steps|optionalResearch)(?:\[\d{1,2}\])?(?:\.(?:path|type|text|kind))?)?)$/.test(err.field)
     ? err.field : null;
   const id = randomUUID();
   const names = new Set(['Error', 'SyntaxError', 'TypeError', 'RangeError', 'AbortError']);
@@ -74,11 +75,14 @@ function report(error, phase, { convId, taskId } = {}) {
     ['no-new-data', 'Действия не дали новых подтверждённых данных.'],
   ]);
   const detail = {
+    STALE_RUNTIME: 'Состояние уже изменено. Откройте актуальную версию задачи.',
     PROCESS_CANCELLED: 'Команда остановлена. Журнал и контрольная точка сохранены.',
     GRADLE_DEPENDENCIES: 'Gradle не смог получить зависимости. Проверьте кэш и доступ к репозиториям.',
     SEMANTIC_LOOP: 'После перепланирования агент повторил исчерпанную стратегию. Сохранённые данные доступны через data.read.',
     PROJECT_NO_PROGRESS: (stalled.get(err.progressCause) || 'Нет подтверждённого прогресса.') +
       ' Контрольные точки сохранены. Откройте «Диагностика прогресса» в этапе.',
+    LLM_GENERATION_BUDGET: phase === 'plan-generation' ? 'План не поместился в ответ. Проверьте лимиты генерации и остаток бюджета проекта.' : 'Лимит ответа исчерпан внутри вызова. Незавершённая партия не исполнялась. Проверьте максимум ответа проекта, резерв генерации и остаток бюджета.',
+    LLM_TOOL_ARGUMENTS: 'Не удалось разобрать вызов. Партия не исполнялась. Причина указана в диагностике запросов этапа.',
     LLM_CONNECT_TIMEOUT: 'Истекло время подключения к модели.',
     LLM_IDLE_TIMEOUT: 'Модель перестала передавать данные.',
     LLM_TOTAL_TIMEOUT: 'Истекло общее время генерации.',
@@ -87,7 +91,9 @@ function report(error, phase, { convId, taskId } = {}) {
     LLM_REASONING_LIMIT: 'Защита остановила рассуждение без полезного ответа.',
     LLM_HTTP_ERROR: 'Сервер модели отклонил запрос.',
   }[code];
-  const message = detail || workspaceMessages[code] ||
+  const missingStages = reason === 'missing-stage-coverage' && Array.isArray(err.value?.missingStages)
+    ? err.value.missingStages.filter(n=>Number.isSafeInteger(n) && n>0 && n<=12).slice(0,12) : [];
+  const message = (missingStages.length && 'Исполняемые задачи не покрывают пункты ТЗ ' + missingStages.join(', ') + '.') || detail || workspaceMessages[code] ||
     (reason === 'generation-loop' ? 'В потоке генерации повторяется текст. Варианты восстановления исчерпаны.' :
       ['same-action-repeated', 'action-cycle'].includes(reason) ? 'Обнаружен цикл повторных действий инструментов.' : null) || (approval ? 'Для продолжения проверьте разрешения проекта и повторите этап или проверку.' :
     code === 'PROJECT_PLAN_EXISTS' ? 'В чате уже есть план. Продолжите его или отмените в панели «План проекта», чтобы начать новый.' :
@@ -101,7 +107,7 @@ function report(error, phase, { convId, taskId } = {}) {
   return { id, component: phase === 'ipc' ? 'Electron IPC' : phase === 'workspace' ? 'Workspace Manager' :
     phase === 'database' ? 'SQLite' : 'Task Orchestrator', phase,
     taskId: typeof taskId === 'string' && /^[a-f0-9-]{36}$/i.test(taskId) ? taskId : id,
-    convId: Number.isSafeInteger(convId) ? convId : null, exception, code, httpStatus, reason, cancelInitiator, planField, ...(operation ? { operation } : {}), ...(path ? { path } : {}), at: Date.now(), stack,
+    convId: Number.isSafeInteger(convId) ? convId : null, exception, code, httpStatus, reason, ...(missingStages.length ? {missingStages} : {}), cancelInitiator, planField, ...(operation ? { operation } : {}), ...(path ? { path } : {}), at: Date.now(), stack,
     message: message + (path ? ' Файл «' + path + '».' : '') + (planField ? ' Поле: ' + planField + '.' : '') + (httpStatus ? ' HTTP ' + httpStatus + '.' : '') };
 }
 

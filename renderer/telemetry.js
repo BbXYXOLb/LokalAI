@@ -128,6 +128,7 @@ window.WorkspaceTelemetry = (() => {
         ['Свободно в слоте', fmt(remaining)],
         ['Резерв генерации', fmt(measured.reserve)],
         ['Лимит ответа', fmt(measured.outputLimit ?? measured.reserve)],
+        ...(measured.budgetCaps ? [['Ограничения ответа',Object.entries(measured.budgetCaps).map(([k,v])=>k+' '+fmt(v)).join(' · ')]] : []),
         ['Входные токены', fmt(measured.prompt)],
         ['Из prompt cache', fmt(measured.cached)],
       ]);
@@ -156,7 +157,10 @@ window.WorkspaceTelemetry = (() => {
       if (item.kind === 'retry') return 'Повтор запроса' + (number(item.attempt) ? ' ' + item.attempt : '');
       if (item.kind === 'limit') return 'Увеличен лимит шагов';
       if (item.kind === 'plan') return 'План выполнения';
-      return 'Действие агента';
+      if (item.kind === 'catalog') return 'Доступные инструменты · ' + (item.names?.length ?? '—');
+      if (item.kind === 'catalog-wire') return 'Инструменты запроса · ' + (item.adapter || 'API') + ' · ' + (item.names?.length ?? '—');
+      if (item.kind === 'strategy-recovery') return 'Смена стратегии';
+      return item.name || item.kind || 'Событие без метаданных';
     }
 
     function updateCard(node, item) {
@@ -170,12 +174,16 @@ window.WorkspaceTelemetry = (() => {
     function drawDetails(node, item) {
       const body = node.body;
       body.replaceChildren();
+      if (Array.isArray(item.names)) body.append(element('pre', '', item.names.join(', ')));
       if (item.description) body.append(element('p', 'muted', item.description));
       if (item.at) body.append(element('p', 'muted', new Date(item.at).toLocaleTimeString('ru')));
       if (item.kind === 'compression') body.append(element('p', '', fmt(item.before) + ' → ' + fmt(item.after) + ' токенов (оценка)'));
       if (item.kind === 'limit') body.append(element('p', '', fmt(item.from) + ' → ' + fmt(item.limit)));
       if (item.kind === 'model' && item.metrics) {
-        body.append(element('p', 'muted', 'Вход · ' + fmt(item.metrics.prompt) + ' · Выход · ' + fmt(item.metrics.completion)));
+        body.append(element('p', 'muted', 'Вход · ' + fmt(item.metrics.prompt) + ' · Выход · ' + fmt(item.metrics.completion) +
+          ' / ' + fmt(item.metrics.outputLimit) + (item.metrics.cut ? ' · обрыв по лимиту ответа' : '') +
+          (item.metrics.budgetRetry ? ' · повтор после ' + item.metrics.budgetRetry.from +
+            (item.metrics.budgetRetry.mode === 'split' ? ' · по частям' : ' · увеличен бюджет') : '')));
       }
       for (const [label, text] of [['Параметры', item.args], ['Результат', item.result], ['Промежуточный результат', item.intermediate], ['Ошибка', item.error], ['План', item.plan]]) {
         if (text) body.append(element('span', 'detail-title', label), element('pre', '', text));

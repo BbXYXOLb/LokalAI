@@ -35,27 +35,50 @@ function computeTiming(usage, ms) {
   return tokPerSec;
 }
 
-// Нормализация tool_calls (non-stream): [{ id, type:'function', function:{name,arguments} }].
-// arguments может быть JSON-строкой — парсим в объект (не удалось — строка).
-function normalizeToolCalls(raw) {
-  if (!Array.isArray(raw)) return null;
-  const out = [];
-  for (const tc of raw) {
-    if (!tc || !tc.function || !tc.function.name) continue;
-    let args = tc.function.arguments;
-    if (typeof args === 'string') {
-      try {
-        args = JSON.parse(args);
-      } catch (e) {
-        /* оставляем строкой */
-      }
-    }
-    out.push({ id: tc.id || null, name: String(tc.function.name), arguments: args === undefined ? {} : args === null ? 'null' : args });
-  }
-  return out.length ? out : null;
+// Local-only metadata. Do not retain wire IDs, model text, arguments or parser messages.
+function toolDiagnostic(body, raw, originalName, slot, finish, reasoningBytes, usage, done) {
+  const call = raw?.[slot];
+  const fn = call?.function;
+  const args = fn?.arguments;
+  const name = typeof fn?.name === 'string' && originalName(fn.name);
+  return {
+    finish:finish == null ? null : ['length','stop','tool_calls','content_filter','function_call'].includes(finish) ? finish : 'other',
+    done, maxTokens:body.max_tokens, completionTokens:Number.isSafeInteger(usage?.completion_tokens) ? usage.completion_tokens : undefined,
+    thinking:body.chat_template_kwargs?.enable_thinking, reasoningBytes, slots:Array.isArray(raw) ? raw.length : 0,
+    slot, fragments:call?.fragments, idPresent:!!call?.id, indexed:call?.indexed,
+    tool:body.tools?.some(t=>t.function?.name === name) ? name : undefined,
+    format:args == null ? 'missing' : Array.isArray(args) ? 'array' : typeof args,
+    bytes:args == null ? 0 : Buffer.byteLength(typeof args === 'string' ? args : JSON.stringify(args)),
+  };
 }
 
-// Hosted providers typically restrict function names to alphanumerics, '_' and '-'.
+// Decode once for both transports. A broken sibling invalidates the batch.
+function normalizeToolCalls(raw, originalName, streamed = false, fault) {
+  if (raw == null || Array.isArray(raw) && !raw.length) return null;
+  const reject = reason => { fault.origin = streamed ? 'SSE' : 'HTTP'; fault.reason = reason; return false; };
+  if (!Array.isArray(raw) || raw.length > 256) return reject('invalid-batch');
+  const ids = new Set();
+  const out = [];
+  for (const [slot,tc] of raw.entries()) {
+    fault.slot = slot;
+    if (!tc) return reject('missing-slot');
+    const fn = tc.function;
+    if (typeof fn?.name !== 'string' || !fn.name.trim() || tc.type && tc.type !== 'function') return reject('invalid-function');
+    if (tc.id && (typeof tc.id !== 'string' || ids.has(tc.id))) return reject('invalid-id');
+    if (tc.id) ids.add(tc.id);
+    const args = require('./structured-response').objectResponse(fn.arguments, fault);
+    if (!args) {
+      // A transport failure never becomes an empty tool invocation.
+      if (streamed) fault.fragments = tc.fragments || 0;
+      return reject(fn.arguments == null || fn.arguments === '' ? 'missing-arguments' : 'invalid-object');
+    }
+    const name = originalName(fn.name);
+    require('./tools/contracts').traceArguments(name, args, streamed ? tc.fragments : null);
+    out.push({ id: tc.id || null, name, arguments: args });
+  }
+  return out;
+}
+
 function completionRequest(messages, opts, stream) {
   const target = opts.provider;
   const engine = eng();
@@ -84,7 +107,7 @@ function completionRequest(messages, opts, stream) {
     for (const [option, wire] of Object.entries({ topK: 'top_k', minP: 'min_p', repeatPenalty: 'repeat_penalty', cachePrompt: 'cache_prompt' })) {
       if (opts[option] != null) body[wire] = opts[option];
     }
-    if (['on', 'off'].includes(opts.thinking)) body.chat_template_kwargs = { enable_thinking: opts.thinking === 'on' };
+    if (opts.templateThinking !== false && ['on', 'off'].includes(opts.thinking)) body.chat_template_kwargs = { enable_thinking: opts.thinking === 'on' };
     if (Number.isSafeInteger(opts.reasoningBudgetTokens) && opts.reasoningBudgetTokens >= 0) {
       body.reasoning_budget_tokens = opts.reasoningBudgetTokens;
     }
@@ -94,6 +117,15 @@ function completionRequest(messages, opts, stream) {
   if (opts.maxTokens != null) body.max_tokens = opts.maxTokens;
   if (opts.stop) body.stop = opts.stop;
   if (opts.tools) body.tools = target || useOllama ? opts.tools.map(encodeTool) : opts.tools;
+  if (opts.onCatalog) {
+    const { manifest, digest } = require('./tools/contracts');
+    const sent = body.tools || [];
+    const offered = opts.structuredCatalog || sent.map(t => ({ ...t,
+      function: { ...t.function, name: original.get(t.function.name) || t.function.name } }));
+    opts.onCatalog({ ...manifest(offered), maxTokens:body.max_tokens, adapter: target ? 'provider' : !useOllama ? 'llama' :
+      opts.structuredOllama ? 'ollama-json' : sent.length ? 'ollama-native' : 'ollama-text',
+      modelHash: digest(body.model || ''), wireHash: digest(opts.structuredCatalog || sent) });
+  }
   if (useOllama && !body.model) throw new Error('Выберите загруженную модель Ollama в настройках');
   if (target && new URL(target.url).hostname === 'api.deepseek.com') body.thinking = { type: 'disabled' };
   return {
@@ -144,7 +176,16 @@ async function rawChatComplete(messages, opts = {}) {
       const content = typeof msg.content === 'string' ? msg.content : '';
       const reasoning = msg.reasoning_content || msg.reasoning || '';
       const usage = data.usage || null;
-      resolve({ content, reasoning, usage, finishReason: opts.detectRepetition && (repeated(content) || repeated(reasoning) || (Array.isArray(msg.tool_calls) && msg.tool_calls.some((call) => repeated(call?.function?.arguments)))) ? 'repetition' : choice?.finish_reason, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: normalizeToolCalls(msg.tool_calls)?.map((call) => ({ ...call, name: originalName(call.name) })) || null, raw: data });
+      const fault = {};
+      const parsedCalls = normalizeToolCalls(msg.tool_calls, originalName, false, fault);
+      const calls = parsedCalls && ['length','content_filter'].includes(choice?.finish_reason) ? false : parsedCalls;
+      const invalid = calls === false || choice?.finish_reason === 'tool_calls' && !calls;
+      const {slot,json,position,...issue} = fault;
+      resolve({ content, reasoning, usage, ...(invalid && {
+        argumentFault:issue.reason ? issue : {origin:'HTTP', reason:calls === false ? 'interrupted' : 'invalid-batch'},
+        toolDiagnostic:{...toolDiagnostic(body,msg.tool_calls,originalName,slot,choice?.finish_reason,
+          Buffer.byteLength(typeof reasoning === 'string' ? reasoning : ''),usage), json, position},
+      }), finishReason: invalid ? 'incomplete-tool-call' : opts.detectRepetition && (repeated(content) || repeated(reasoning) || (Array.isArray(msg.tool_calls) && msg.tool_calls.some((call) => repeated(call?.function?.arguments)))) ? 'repetition' : choice?.finish_reason, timing: { ms, tokPerSec: computeTiming(usage, ms) }, toolCalls: calls || null, raw: data });
     };
     const req = transport.request(
       url,
@@ -159,10 +200,12 @@ async function rawChatComplete(messages, opts = {}) {
       },
       (res) => {
         engineHttp.trace('/v1/chat/completions', route, headers, res.statusCode);
-        let data = '';
+        let data = '', received = 0;
+        res.setEncoding('utf8');
         res.on('data', (c) => {
           data += c;
-          if (opts.provider && data.length > 1024 * 1024) req.destroy(new Error('Ответ провайдера слишком большой'));
+          received += Buffer.byteLength(c);
+          if (opts.provider && received > 1024 * 1024) req.destroy(new Error('Ответ провайдера слишком большой'));
         });
         res.on('end', () => {
           if (res.statusCode !== 200) {
@@ -271,23 +314,11 @@ function rawChatStream(messages, opts = {}) {
       loopChannel = channel;
       requestController.abort();
     }
-    const finalizeToolCalls = () => {
-      if (!toolCallsAcc) return null;
-      const out = [];
-      for (const slot of toolCallsAcc) {
-        if (!slot || !slot.name) continue;
-        let args = slot.arguments;
-        if (typeof args === 'string') {
-          try {
-            args = JSON.parse(args);
-          } catch (err) {
-            /* оставляем строкой */
-          }
-        }
-        out.push({ id: slot.id, name: originalName(slot.name), arguments: args === undefined ? {} : args === null ? 'null' : args });
-      }
-      return out.length ? out : null;
-    };
+    let corrupt;
+    function rejectFrame(reason,slot) {
+      corrupt ??= {reason, slot:Number.isInteger(slot) && slot >= 0 && slot <= 255 ? slot : undefined};
+    }
+    let decoded = null;
     const finish = (err, extra) => {
       if (settled) return;
       settled = true;
@@ -309,9 +340,10 @@ function rawChatStream(messages, opts = {}) {
             {
               content,
               reasoning,
+              reasoningBytes,
               usage,
               serverTimings,
-              toolCalls: finalizeToolCalls(),
+              toolCalls: decoded || null,
               finishReason,
               timing: { ms: Date.now() - t0, tokPerSec: computeTiming(usage, Date.now() - t0), ttft: firstTokenAt ? firstTokenAt - t0 : null },
             },
@@ -342,6 +374,7 @@ function rawChatStream(messages, opts = {}) {
           return;
         }
         let buffer = '';
+        const dataLines = [];
         let received = 0;
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
@@ -357,12 +390,19 @@ function rawChatStream(messages, opts = {}) {
             let line = buffer.slice(0, idx);
             buffer = buffer.slice(idx + 1);
             line = line.replace(/\r$/, '');
-            if (!line.startsWith('data:')) continue;
-            const dataStr = line.slice(5).trim();
+            // SSE dispatches one event per blank line, not per TCP chunk or data field.
+            if (line) {
+              if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+              continue;
+            }
+            if (!dataLines.length) continue;
+            const dataStr = dataLines.join('\n').trim();
+            dataLines.length = 0;
             if (doneMarker) continue;
+            if (!dataStr) continue;
             if (dataStr === '[DONE]') { terminalFrame = doneMarker = true; continue; }
             let evt;
-            try { evt = JSON.parse(dataStr); } catch { continue; }
+            try { evt = JSON.parse(dataStr); } catch { rejectFrame('invalid-event'); continue; }
             try {
               if (evt.error) {
                 const status = evt.error.status ?? evt.error.code;
@@ -374,8 +414,16 @@ function rawChatStream(messages, opts = {}) {
                 return;
               }
               const ch = evt.choices && evt.choices[0];
+              const d = ch?.delta ?? ch?.message ?? {};
+              // A usage-only tail is legal. A second payload cannot extend a
+              // finished choice or replace its length/content_filter verdict.
+              if (terminalFrame && (d.tool_calls?.length || d.content || d.reasoning_content ||
+                  d.reasoning || ch?.finish_reason && ch.finish_reason !== finishReason)) {
+                rejectFrame('payload-after-finish');
+                continue;
+              }
               if (ch?.finish_reason) { finishReason = ch.finish_reason; terminalFrame = true; }
-              const d = ch && ch.delta ? ch.delta : {};
+              if (d.tool_calls?.length && ch?.message && toolCallsAcc && !ch.delta) { rejectFrame('mixed-message-delta'); continue; }
               const rDelta = d.reasoning_content || d.reasoning || '';
               const delta = d.content || '';
               if (delta.trim() || d.tool_calls?.length) {
@@ -399,24 +447,40 @@ function rawChatStream(messages, opts = {}) {
                 content += delta;
                 if (opts.onDelta) opts.onDelta(delta, content);
               }
-              // tool_calls по дельтам: index + фрагменты name/arguments.
+              if (d.tool_calls != null && !Array.isArray(d.tool_calls)) rejectFrame('invalid-batch');
               if (Array.isArray(d.tool_calls)) {
                 if (d.tool_calls.length && firstTokenAt == null) firstTokenAt = Date.now();
-                for (const t of d.tool_calls) {
-                  if (!t) continue;
-                  const idx = t.index != null ? t.index : 0;
-                  if (!Number.isInteger(idx) || idx < 0 || idx > 255) { finishReason = 'incomplete-tool-call'; continue; }
-                  if (!toolCallsAcc) toolCallsAcc = [];
-                  if (!toolCallsAcc[idx]) toolCallsAcc[idx] = { id: null, name: '', arguments: '' };
-                  const slot = toolCallsAcc[idx];
-                  if (t.id) slot.id = t.id;
-                  if (t.function) {
-                    if (t.function.name) slot.name += t.function.name;
-                    if (typeof t.function.arguments === 'string') {
-                      if (feed('tool:' + idx, t.function.arguments)) return;
-                      slot.arguments += t.function.arguments;
-                    }
+                for (const [position,t] of d.tool_calls.entries()) {
+                  const known = t?.id ? toolCallsAcc?.findIndex(slot => slot?.id === t.id) : -1;
+                  // Some endpoints identify parallel calls only by id and send
+                  // each delta in its own event. Never append a new id to slot 0.
+                  const idx = t?.index ?? (known >= 0 ? known : t?.id && toolCallsAcc?.[position]?.id ? toolCallsAcc.length : position);
+                  if (known >= 0 && known !== idx) { rejectFrame('id-index-conflict',idx); continue; }
+                  if (t?.index == null && !t?.id && toolCallsAcc?.length > 1 && d.tool_calls.length !== toolCallsAcc.length) {
+                    rejectFrame('ambiguous-index',idx); continue;
                   }
+                  if (t?.type && t.type !== 'function') { rejectFrame('invalid-function',idx); continue; }
+                  if (!t || !Number.isInteger(idx) || idx < 0 || idx > 255) {
+                    rejectFrame('invalid-index',idx); continue;
+                  }
+                  toolCallsAcc ??= [];
+                  const slot = toolCallsAcc[idx] ??= { id: null, function: { name: '', arguments: '' } };
+                  slot.indexed ||= t.index != null;
+                  if (t.id && slot.id && t.id !== slot.id) rejectFrame('index-id-conflict',idx);
+                  if (t.id) slot.id = t.id;
+                  const fn = t.function;
+                  if (!fn) continue;
+                  if (fn.name != null && typeof fn.name !== 'string') rejectFrame('invalid-name',idx);
+                  else if (fn.name && fn.name !== slot.function.name) slot.function.name += fn.name;
+                  if (fn.arguments === undefined || fn.arguments === '') continue;
+                  slot.fragments = (slot.fragments || 0) + 1;
+                  if (typeof slot.function.arguments !== 'string') { rejectFrame('mixed-argument-format',idx); continue; }
+                  if (typeof fn.arguments === 'string') {
+                    if (feed('tool:' + idx, fn.arguments)) return;
+                    slot.function.arguments += fn.arguments;
+                  } else if (fn.arguments && typeof fn.arguments === 'object' && !Array.isArray(fn.arguments) && !slot.function.arguments) {
+                    slot.function.arguments = fn.arguments;
+                  } else rejectFrame('invalid-argument-format',idx);
                 }
               }
               if (evt.usage) usage = evt.usage;
@@ -437,8 +501,20 @@ function rawChatStream(messages, opts = {}) {
           for (const [channel, detector] of detectors) {
             if (detector.finish()) { stopLoop(channel); return; }
           }
-          if (toolCallsAcc && (finishReason === 'incomplete-tool-call' || !terminalFrame || Array.from(toolCallsAcc).some((slot) => !slot?.name))) {
-            finish(null, { toolCalls: null, finishReason: 'incomplete-tool-call' });
+          if (dataLines.length === 1 && dataLines[0].trim() === '[DONE]' && !buffer.trim()) {
+            terminalFrame = doneMarker = true;
+          } else if (dataLines.length || buffer.trim().startsWith('data:') && buffer.trim() !== 'data: [DONE]') {
+            rejectFrame('incomplete-event');
+          }
+          const fault = {};
+          decoded = normalizeToolCalls(toolCallsAcc, originalName, true, fault);
+          if (corrupt || decoded && ['length','content_filter'].includes(finishReason) || decoded === false || toolCallsAcc && !terminalFrame || finishReason === 'tool_calls' && !decoded) {
+            const {slot,json,position,...issue} = fault;
+            finish(null, { toolCalls: null, finishReason: 'incomplete-tool-call',
+              toolDiagnostic:{...toolDiagnostic(body,toolCallsAcc,originalName,corrupt ? corrupt.slot : slot,finishReason,reasoningBytes,usage,doneMarker),
+                ...(!corrupt && {json,position})},
+              argumentFault: corrupt ? {origin:'SSE',reason:corrupt.reason} :
+                issue.reason ? issue : {origin:'SSE',reason:!terminalFrame || decoded ? 'interrupted' : 'invalid-batch'} });
           } else if (!terminalFrame) {
             finish(transportError('LLM_STREAM_CLOSED', 'Поток модели завершился без финального события'));
           } else finish(null);
@@ -507,18 +583,23 @@ async function withOllama(send, messages, options) {
   for (;;) {
     const native = !!requested && caps?.tools === true;
     const structured = !!requested && !native && config.structuredTools === true;
+    if (requested && options.requireTools && !native && !structured) {
+      throw Object.assign(new Error('Для этапа нужны инструменты. Выберите совместимую модель или включите структурированный JSON.'), { code: 'TOOLS_UNSUPPORTED' });
+    }
     const wire = !native && !structured ? textHistory(messages, caps?.vision !== true) :
       caps?.vision === true ? messages : messages.map((message) => Array.isArray(message.content) ?
         { ...message, content: message.content.filter((part) => part?.type === 'text').map((part) => part.text).join('\n') } : message);
     const prepared = structured ? structuredTools.prepare(wire, requested) : null;
+    if (prepared) await checkInput(prepared.messages, { ...options, tools: undefined });
     const thinking = caps?.thinking === true && ['on', 'off'].includes(options.thinking)
       ? (options.thinking === 'off' ? 'none' : 'medium') : null;
     try {
       const result = await send(prepared?.messages || wire, { ...options, model,
         tools: native ? requested : undefined, ollamaThinking: thinking,
-        structuredOllama: structured, ...(structured ? { onDelta: undefined } : {}) });
+        structuredOllama: structured,
+        structuredCatalog: prepared?.available.map(fn => ({ type: 'function', function: fn })), ...(structured ? { onDelta: undefined } : {}) });
       if (!structured) return result;
-      if (result.aborted || ['length', 'repetition', 'reasoning-limit'].includes(result.finishReason)) return { ...result, content: '', toolCalls: null };
+      if (result.aborted || ['length', 'repetition', 'reasoning-limit'].includes(result.finishReason)) return { ...result, structuredOutput:true, content: '', toolCalls: null };
       const parsed = structuredTools.parse(result.content, prepared.available);
       if (parsed.content) options.onDelta?.(parsed.content, parsed.content);
       return { ...result, ...parsed, finishReason: parsed.toolCalls ? 'tool_calls' : result.finishReason };
@@ -547,7 +628,7 @@ async function checkInput(messages, opts = {}) {
     const options = { headers: engineHttp.headers(engine), timeoutMs: 3000, signal: opts.signal, maxBytes: 16 * 1024 * 1024 };
     try {
       const template = await net.httpJson('POST', engineHttp.endpoint(engine) + '/apply-template', {
-        ...options, body: { messages, tools: opts.tools, chat_template_kwargs: ['on', 'off'].includes(opts.thinking) ?
+        ...options, body: { messages, tools: opts.tools, chat_template_kwargs: opts.templateThinking !== false && ['on', 'off'].includes(opts.thinking) ?
           { enable_thinking: opts.thinking === 'on' } : undefined },
       });
       if (template.status === 200 && typeof template.data?.prompt === 'string') {
@@ -559,17 +640,34 @@ async function checkInput(messages, opts = {}) {
     } catch { /* Optional tokenizer; generation still uses the normal authenticated API. */ }
   }
   (opts.signal?.signal || opts.signal)?.throwIfAborted?.();
-  if (used > limit) throw budgetError(used, limit);
+  if (!opts.adaptive) {
+    if (used > limit) throw budgetError(used,limit);
+    return;
+  }
+  const allocation = require('./generation').allocate({budget,output:opts.maxTokens},
+    {input:used,requested:opts.maxTokens});
+  if (allocation.output < Math.min(opts.maxTokens,256)) throw budgetError(used,limit);
+  opts.maxTokens = opts.reserveTokens = allocation.output;
+  if (opts.reasoningBudgetTokens) opts.reasoningBudgetTokens = Math.min(opts.reasoningBudgetTokens,Math.floor(opts.maxTokens/3));
+  opts.onAllocation?.(opts.maxTokens,opts.reasoningBudgetTokens);
+  const caps = {...opts.budgetCaps,context:budget-used};
+  opts.generationBudget = {...allocation,caps,ceiling:Math.min(...Object.values(caps))};
 }
 
 async function chatComplete(messages, opts = {}) {
+  if (opts.adaptive) opts = {...opts};
   await checkInput(messages, opts);
-  return withOllama(rawChatComplete, messages, opts);
+  const result = await withOllama(rawChatComplete, messages, opts);
+  if (opts.adaptive) Object.assign(result,{allocatedOutput:opts.maxTokens,generationBudget:opts.generationBudget});
+  return result;
 }
 
 async function chatStream(messages, opts = {}) {
+  if (opts.adaptive) opts = {...opts};
   await checkInput(messages, opts);
-  return withOllama(rawChatStream, messages, opts);
+  const result = await withOllama(rawChatStream, messages, opts);
+  if (opts.adaptive) Object.assign(result,{allocatedOutput:opts.maxTokens,generationBudget:opts.generationBudget});
+  return result;
 }
 
 module.exports = { health, listModels, chatComplete, chatStream };

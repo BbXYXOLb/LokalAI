@@ -149,7 +149,7 @@ async function prepareMessages(messages, budgetTokens, opts) {
   // (head + leadUser), а user-запрос трогать нельзя — список не меняем и
   // summarizer не вызываем.
   if (plan.compress.length === 0) {
-    return { messages, did: false, summary: existingSummary, before, after: before };
+    return { messages, did: false, deferred: true, summary: existingSummary, before, after: before };
   }
   const marker = '\n\nСводка предыдущей части разговора:\n';
   const trailingHead = plan.head.at(-1);

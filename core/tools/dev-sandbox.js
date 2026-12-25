@@ -74,7 +74,7 @@ function sources(scope) {
 }
 function description(scope) {
   return 'Одноразовый Linux Docker, без папок хоста. Java 21, Gradle 8.10.2, Python, npm, Node, Git, gcc, make. ' +
-    'Предпочитай executable и массив args, cwd относительно проекта. Поддерживаются кавычки, &&, |, 2>&1. Пример: pwd && ls -la && java -version 2>&1 | head -3 && gradle --version. ' +
+    'Выбери один вариант: executable и массив args либо строка cmd без args для цепочки. cwd относительно проекта. Поддерживаются кавычки, &&, |, 2>&1. Пример: pwd && ls -la && java -version 2>&1 | head -3 && gradle --version. ' +
     'Используй команды напрямую без bash -c, CMD, перенаправления в файлы и подстановок. Сохраняй исходники через fs.write/fs.edit. ' +
     'Сеть: ' + (scope.devOnline() ? 'только репозитории пакетов' : 'выключена');
 }

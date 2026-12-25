@@ -50,10 +50,10 @@ function createStrategies({ state = {}, save = () => {} } = {}) {
   let recoveredAt = -1;
   let rejected = false;
   function persist() { save({ entries: entries.slice(), completed: completed.slice(), evidence: [...evidence].slice(-256), revision, browserRevision }); }
-  function report(name, args, call) {
+  function report(name, args, call, actionId) {
     const reason = classify(name, call);
     if (reason) {
-      entries.push({ tool: name, attempt: actionHash(name, args), reason, revision, browserRevision });
+      entries.push({ tool: name, actionId, attempt: actionHash(name, args), reason, revision, browserRevision });
       if (entries.length > 60) entries.shift();
       persist();
     }
@@ -68,7 +68,7 @@ function createStrategies({ state = {}, save = () => {} } = {}) {
       const hash = digest(name + '\0' + normalizeArgs(stable));
       if (!evidence.has(hash)) {
         evidence.add(hash);
-        completed.push({ tool: name, attempt: actionHash(name, args), outcome: 'confirmed',
+        completed.push({ tool: name, actionId, attempt: actionHash(name, args), outcome: 'confirmed',
           ...(Number.isSafeInteger(result?.total) ? { total: result.total } : {}),
           ...(Number.isSafeInteger(result?.count) ? { count: result.count } : {}) });
         if (completed.length > 20) completed.shift();
