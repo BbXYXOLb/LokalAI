@@ -119,6 +119,17 @@ function initialOutput(values, {goal='',artifacts=[],criteria=[],output=values.o
   return Math.min(values.output,output,base);
 }
 
+// Shared by the request builders and the final tokenizer check. A requested
+// size is an estimate, never a new persistent limit. Never round up a cap.
+function allocate(values, {requested, input=0, project, engine, remaining, external}={}) {
+  const limits = {generation:values.output, reserve:values.reserve, project, engine, external,
+    context:values.budget-input, remaining:remaining-input};
+  const caps = Object.fromEntries(Object.entries(limits).filter(([,n])=>Number.isFinite(n)));
+  const ceiling = Math.max(0,Math.floor(Math.min(values.output,...Object.values(caps))));
+  const output = Math.min(requested ?? ceiling,ceiling);
+  return {input,requested:requested ?? ceiling,output,ceiling,caps};
+}
+
 function sampling(values) {
   return { temperature: values.temperature, maxTokens: values.output, topP: values.topP, topK: values.topK,
     minP: values.minP, repeatPenalty: values.repeatPenalty, frequencyPenalty: values.frequencyPenalty,
@@ -126,4 +137,4 @@ function sampling(values) {
     detectRepetition: values.repeatedText, reserveTokens: values.reserve };
 }
 
-module.exports = { fields, defaults, levels, levelOf, initialOutput, effort, inference, validate, read, resolve, sampling, repeated: require('./generation-loop').repeated };
+module.exports = { fields, defaults, levels, levelOf, allocate, initialOutput, effort, inference, validate, read, resolve, sampling, repeated: require('./generation-loop').repeated };

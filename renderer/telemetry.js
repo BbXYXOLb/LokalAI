@@ -128,6 +128,7 @@ window.WorkspaceTelemetry = (() => {
         ['Свободно в слоте', fmt(remaining)],
         ['Резерв генерации', fmt(measured.reserve)],
         ['Лимит ответа', fmt(measured.outputLimit ?? measured.reserve)],
+        ...(measured.budgetCaps ? [['Ограничения ответа',Object.entries(measured.budgetCaps).map(([k,v])=>k+' '+fmt(v)).join(' · ')]] : []),
         ['Входные токены', fmt(measured.prompt)],
         ['Из prompt cache', fmt(measured.cached)],
       ]);

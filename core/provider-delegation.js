@@ -64,7 +64,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     });
   }
 
-  async function request(target, text, { signal, stream = false, review = false, instruction, onDelta, onReasoningDelta, planning = false, nativeTools } = {}) {
+  async function request(target, text, { signal, stream = false, review = false, instruction, onDelta, onReasoningDelta, planning = false, nativeTools, budget } = {}) {
     const started = Date.now();
     const count = stats.get(target.id) || { requests: 0, tokens: null };
     stats.set(target.id, { ...count, requests: count.requests + 1 });
@@ -100,12 +100,23 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
         { role: 'system', content: instruction ?? (review ? 'Проверь присланное решение и перечисли конкретные замечания.' : 'Ответь на запрос пользователя текстом.') },
         { role: 'user', content: clean(text, keys) },
       ];
+      const generation = require('./generation');
+      const cfg = generation.resolve(require('./config').getConfig(),undefined,providerContext(target),true);
+      const input = estimateTokens(nativeTools ? [...messages,{role:'system',content:JSON.stringify(nativeTools)}] : messages);
+      const allocation = generation.allocate(cfg,{input,requested:budget?.output ?? (planning ? cfg.output : maxTokens),
+        project:budget?.caps?.project,external:budget?.caps?.external});
+      if (!allocation.output) throw budgetError(input,cfg.budget);
       const reply = await (stream ? client.chatStream : client.chatComplete)(messages, {
         provider: target, signal: combined, ...(nativeTools && {tools:nativeTools}),
-        maxTokens: planning ? Math.min(8192, Math.max(maxTokens, providerContext(target) - estimateTokens(messages) - 128)) : maxTokens, timeoutMs: 90000,
+        maxTokens:allocation.output,adaptive:true,budgetCaps:allocation.caps,contextBudget:cfg.budget, timeoutMs: 90000,
         onDelta: safeStream(onDelta), onReasoningDelta: safeStream(onReasoningDelta),
       });
       if (combined.aborted || reply.aborted) throw new Error('aborted');
+      const measured = reply.generationBudget || allocation;
+      if ((budget || planning || nativeTools) && (reply.finishReason==='length' || reply.toolDiagnostic?.finish==='length')) {
+        return {provider:target.id,model:target.model,content:planning ? clean(reply.content || '',keys) : '',
+          finishReason:'length',generationBudget:measured,usage:reply.usage && {total_tokens:reply.usage.total_tokens}};
+      }
       // A host-only capability, never an argument of delegate.ask.
       if (nativeTools && reply.toolCalls?.length) {
         if (reply.toolCalls.length !== 1 || reply.finishReason !== 'tool_calls') throw new Error('invalid tool batch');
@@ -118,7 +129,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
       const previous = stats.get(target.id);
       stats.set(target.id, { ...previous, status: 'Подключён', lastError: null, durationMs: Date.now() - started,
         tokens: Number.isSafeInteger(tokens) && tokens >= 0 ? (previous.tokens ?? 0) + tokens : previous.tokens });
-      return { provider: target.id, model: target.model, content: clean(reply.content, keys), finishReason: reply.finishReason,
+      return { provider: target.id, model: target.model, ...((budget || planning) && {generationBudget:measured}), content: clean(reply.content, keys), finishReason: reply.finishReason,
         reasoning: typeof reply.reasoning === 'string' ? clean(reply.reasoning, keys) : '',
         usage: Number.isSafeInteger(tokens) && tokens >= 0 ? { total_tokens: tokens } : null,
         timing: { ms: Date.now() - started } };
@@ -142,7 +153,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     const input = textOnly(text, maxLength);
     const invalid = textError(input);
     if (invalid) throw new Error(invalid);
-    const limit = providerContext(target) - maxTokens;
+    const limit = providerContext(target) - Math.min(256,maxTokens);
     const tokens = estimateTokens([{ content: input }, { content: instruction || 'Ответь на запрос пользователя текстом.' }]);
     if (tokens > limit) throw budgetError(tokens, Math.max(0, limit));
     if (!check && !await approval({ provider: id, model: target.model, text: input, signal })) throw new Error('Отправка отклонена');
@@ -199,7 +210,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     return true;
   }
 
-  function turn(scope, signal, priorCount = 0, approveAsk = authorize, nativeTools) {
+  function turn(scope, signal, priorCount = 0, approveAsk = authorize, nativeTools, budget) {
     let count = priorCount;
     async function claim(provider, text, maxLength, approval) {
       if (closed || !settings().autoDelegate) throw new Error('Делегирование отключено');
@@ -252,7 +263,7 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     ];
     if (settings().role === 'coordinator' && settings().autoDelegate && settings().providers.length) {
       tools.push(
-        providerTool('ask', 'Задать вопрос внешней модели и дождаться ответа.', ({ target, input }) => request(target, input, { signal, nativeTools })),
+        providerTool('ask', 'Задать вопрос внешней модели и дождаться ответа.', ({ target, input }) => request(target, input, { signal, nativeTools, budget })),
         providerTool('review', 'Запросить ревью и дождаться ответа.', ({ target, input }) => request(target, input, { signal, review: true })),
         providerTool('submit', 'Запусти независимую подзадачу в фоне, когда нужен совет или проверка сложного решения. Продолжай свою работу сразу после получения task_id. О завершении придёт уведомление.', ({ target, input }) => {
           const id = randomUUID();
@@ -267,9 +278,9 @@ function createDelegation({ file, settings, authorize, changed = () => {}, resol
     }
     return {
       tools, sendWorker,
-      async plan(provider, text) {
+      async plan(provider, text, budget) {
         const { target, input } = await claim(provider, text, maxTextBytes);
-        return request(target, input, { signal, planning: true,
+        return request(target, input, { signal, planning: true, budget,
           instruction: 'Верни только JSON указанной в запросе формы. При адресном исправлении верни только объект field и value.' });
       },
       count: () => count,

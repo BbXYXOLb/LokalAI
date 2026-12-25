@@ -18,6 +18,7 @@ function ipcError(payload) {
 
 function providerContext(provider) {
   if (provider.contextSize) return provider.contextSize;
+  if (!provider.url) return 32768;
   return new URL(provider.url).hostname === 'api.deepseek.com' ? 131072 : 32768;
 }
 

@@ -633,18 +633,25 @@ async function checkInput(messages, opts = {}) {
     } catch { /* Optional tokenizer; generation still uses the normal authenticated API. */ }
   }
   (opts.signal?.signal || opts.signal)?.throwIfAborted?.();
-  if (used > limit && opts.adaptive && budget - used >= 256) {
-    opts.maxTokens = opts.reserveTokens = Math.min(opts.maxTokens,budget-used);
-    if (opts.reasoningBudgetTokens) opts.reasoningBudgetTokens = Math.min(opts.reasoningBudgetTokens,Math.floor(opts.maxTokens/3));
-    opts.onAllocation?.(opts.maxTokens,opts.reasoningBudgetTokens);
-  } else if (used > limit) throw budgetError(used, limit);
+  if (!opts.adaptive) {
+    if (used > limit) throw budgetError(used,limit);
+    return;
+  }
+  const allocation = require('./generation').allocate({budget,output:opts.maxTokens},
+    {input:used,requested:opts.maxTokens});
+  if (allocation.output < Math.min(opts.maxTokens,256)) throw budgetError(used,limit);
+  opts.maxTokens = opts.reserveTokens = allocation.output;
+  if (opts.reasoningBudgetTokens) opts.reasoningBudgetTokens = Math.min(opts.reasoningBudgetTokens,Math.floor(opts.maxTokens/3));
+  opts.onAllocation?.(opts.maxTokens,opts.reasoningBudgetTokens);
+  const caps = {...opts.budgetCaps,context:budget-used};
+  opts.generationBudget = {...allocation,caps,ceiling:Math.min(...Object.values(caps))};
 }
 
 async function chatComplete(messages, opts = {}) {
   if (opts.adaptive) opts = {...opts};
   await checkInput(messages, opts);
   const result = await withOllama(rawChatComplete, messages, opts);
-  if (opts.adaptive) result.allocatedOutput = opts.maxTokens;
+  if (opts.adaptive) Object.assign(result,{allocatedOutput:opts.maxTokens,generationBudget:opts.generationBudget});
   return result;
 }
 
@@ -652,7 +659,7 @@ async function chatStream(messages, opts = {}) {
   if (opts.adaptive) opts = {...opts};
   await checkInput(messages, opts);
   const result = await withOllama(rawChatStream, messages, opts);
-  if (opts.adaptive) result.allocatedOutput = opts.maxTokens;
+  if (opts.adaptive) Object.assign(result,{allocatedOutput:opts.maxTokens,generationBudget:opts.generationBudget});
   return result;
 }
 

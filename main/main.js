@@ -437,7 +437,8 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     let compression = { did: false, before: 0, after: 0 };
     const gen = generation.resolve(cfg, profile, provider ? providerContext(provider) : currentSlotContext, remoteSafe);
     const route = projectFallback ? 'project' : 'action';
-    const adaptiveCeiling = provider ? gen.output : Math.min(gen.output,templateInfo?.outputLimit ?? Infinity);
+    const {ceiling:adaptiveCeiling,caps} = generation.allocate(gen,{engine:provider ? undefined : templateInfo?.outputLimit,
+      project:projectFallback?.config?.output});
     const initial = Math.min(adaptiveCeiling,generation.initialOutput(gen,{goal:prompt}));
     const effort = generation.effort(gen,route,prompt,initial);
     profile = gen.level;
@@ -455,7 +456,7 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
     async function callAgentModel(messages, opts) {
       if (feedback) {
         const prepared = await feedback.prepare(messages,opts);
-        if (prepared.toolCalls) return prepared;
+        if (prepared.toolCalls || prepared.recoveryUnavailable) return prepared;
         messages = prepared;
       }
       return activity.modelCall(async (options) => {
@@ -544,8 +545,8 @@ async function runAgentTurn({ convId, prompt, history, remoteSafe = false, provi
       } : undefined,
       safety: cfg.safety || {},
       limits: { ...cfg.limits, maxAgentSteps: gen.steps, maxToolResultChars: gen.toolChars },
-      generation: {...gen,output:initial,adaptiveCeiling}, checkBudgetInTransport: true,
-      onRepeatedAction: feedback?.recoverLoop, onRecovery: feedback?.recover,
+      generation: {...gen,output:initial,adaptiveCeiling,caps}, checkBudgetInTransport: true,
+      budgetAssistance: !!feedback, onRepeatedAction: feedback?.recoverLoop, onRecovery: feedback?.recover,
       signal: controller.signal,
       // Автоматическое сжатие контекста внутри цикла (ARCHITECTURE.md §4).
       compression: gen.compress ? {
@@ -1003,13 +1004,21 @@ function registerIpc() {
       };
       phase = 'transport';
       const gen = generation.resolve(cfg,input.level ?? input.profile,currentSlotContext);
-      const maxTokens = Math.min(1800, gen.output);
-      const effort = generation.effort(gen,'intent',original,maxTokens);
+      let requested = generation.initialOutput(gen,{goal:original});
+      let retry = false;
       const {spec,recovery} = await projectOrchestration.compileIntent({convId,workspaceId,policy,original,answers,context,mode,previous,
-        signal:controller.signal,generate:messages=>telegramGate.gate(()=>llm.chatStream(messages,{
-          signal:controller.signal,provider:null,contextBudget:gen.budget,
-          maxTokens,...inference(effort,null),temperature:0.15,timeoutMs:90000,
-        }),{signal:controller.signal})});
+        signal:controller.signal,generate:(messages,remaining)=>telegramGate.gate(async()=>{
+          const {output:maxTokens,caps}=generation.allocate(gen,{requested,engine:templateInfo?.outputLimit,
+            project:policy.output,input:compress.estimateTokens(messages),remaining});
+          if (!maxTokens) throw Object.assign(new Error('Недостаточно бюджета для ТЗ'),{code:'INPUT_BUDGET'});
+          const result=await llm.chatStream(messages,{
+            signal:controller.signal,provider:null,contextBudget:gen.budget,adaptive:true,budgetCaps:caps,
+            maxTokens,...inference(generation.effort(gen,'intent',original,maxTokens),null,retry),temperature:0.15,timeoutMs:90000,
+          });
+          retry = true;
+          if (result.finishReason==='length') requested = result.allocatedOutput*2;
+          return result;
+        },{signal:controller.signal})});
       controller.signal.throwIfAborted();
       const draft = { workspaceId, answers, spec, blocker:null, catalogHash:view?.hash, recovery };
       phase = 'storage';
@@ -1675,29 +1684,34 @@ function registerIpc() {
       let retries = 0;
       let loopStops = 0;
       let withoutThinking = false;
-      const effort = generation.effort(gen, 'chat', userText);
-      const sampling = lan ? { temperature: payload.temperature, maxTokens: payload.maxTokens } : generation.sampling(gen);
+      const chatBudget = generation.allocate(gen,{engine:provider ? undefined : templateInfo?.outputLimit,
+        requested:generation.initialOutput(gen,{goal:userText})});
+      const sampling = lan ? { temperature: payload.temperature, maxTokens: payload.maxTokens } :
+        {...generation.sampling(gen),maxTokens:chatBudget.output,reserveTokens:chatBudget.output,adaptive:true,budgetCaps:chatBudget.caps};
       try {
         for (;;) {
           result = await activity.modelCall((opts) => llm.chatStream(msgs, { ...opts, provider, contextBudget: gen.budget }), {
             ...retrySampling(sampling, retries),
             ...(withoutThinking ? { thinking: 'off' } : {}),
-            ...(!lan && inference(effort, provider, withoutThinking)),
+            ...(!lan && inference(generation.effort(gen,'chat',userText,sampling.maxTokens), provider, withoutThinking)),
             timeoutMs: lan ? 190000 : undefined,
             signal: controller.signal,
             onDelta: (delta, content) => batch('chat:delta', delta, content),
             onReasoningDelta: (delta, content) => batch('chat:reasoning', delta, content),
           });
           const reason = result.finishReason;
-          if (!['repetition', 'reasoning-limit'].includes(reason) || controller.signal.aborted) break;
+          const grow = !lan && reason==='length' && result.allocatedOutput < chatBudget.ceiling &&
+            result.allocatedOutput === sampling.maxTokens && retries < gen.retries;
+          if ((!grow && !['repetition','reasoning-limit'].includes(reason)) || controller.signal.aborted) break;
+          if (grow) sampling.maxTokens = sampling.reserveTokens = Math.min(chatBudget.ceiling,result.allocatedOutput*2);
           if (reason === 'repetition') loopStops++;
           pending.clear();
           publish('workspace:draft', { convId, discard: true });
           if (retries >= gen.retries || (reason === 'reasoning-limit' && withoutThinking)) break;
-          withoutThinking ||= reason === 'reasoning-limit';
+          withoutThinking ||= grow || reason === 'reasoning-limit';
           retries++;
           activity.legacyStep({ kind: 'retry', step: retries + 1, attempt: retries, channel: result.loopChannel || 'reasoning',
-            error: reason === 'repetition' ? 'Зацикливание генерации' : 'Достигнут лимит рассуждения' });
+            error: grow ? 'Увеличен бюджет ответа' : reason === 'repetition' ? 'Зацикливание генерации' : 'Достигнут лимит рассуждения' });
         }
       } finally {
         flush();
@@ -2556,16 +2570,16 @@ function initDb() {
       },
       tools: (convId, registry, signal, scope, unattended, observe) => workspace.turn(convId, observe).tools(registry, signal, scope?.id ? scope : undefined, projectPermissions.hasProjects(), true, unattended, scope?.sandbox),
       model: {
-        advisor: (convId, signal, used, approve, nativeTools) => delegation?.turn(String(convId), signal, used, approve, nativeTools)
+        advisor: (convId, signal, used, approve, nativeTools, budget) => delegation?.turn(String(convId), signal, used, approve, nativeTools, budget)
           .tools.find(tool => tool.name === 'delegate.ask'),
         providerReady: (id) => delegation?.providers().find((provider) => provider.id === id)?.ready ?? false,
         local: (messages, options) => llm.chatStream(messages, { ...options, timeoutMs: 120000 }),
-        async external(convId, provider, text, signal, used) {
+        async external(convId, provider, text, signal, used, budget) {
           const turn = delegationTools(convId, signal, used);
           const ask = turn.tools.find(({ name }) => name === 'delegate.ask');
           if (!ask) throw new Error('Делегирование отключено');
           // Keep the existing tool policies and confirmation for planning, while allowing a full specification.
-          const registry = createRegistry().register({ ...ask, run: ({ provider, text }) => turn.plan(provider, text) });
+          const registry = createRegistry().register({ ...ask, run: ({ provider, text }) => turn.plan(provider, text, budget) });
           const result = await workspace.turn(convId).tools(registry, signal).call('delegate.ask', { provider, text });
           if (!result.ok) throw Object.assign(new Error(result.error), { code: result.code });
           return result.result;

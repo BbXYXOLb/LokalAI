@@ -223,7 +223,7 @@ function createWorkspace({ emit, getRegistry, getExtraTools = () => [], getWindo
       const capacity = getContext();
       function withContext(result) {
         const metrics = modelMetrics(result, reserve);
-        return { ...metrics, context: metrics.context ?? capacity, outputLimit: asNumber(result.allocatedOutput ?? result.toolDiagnostic?.maxTokens ?? opts.maxTokens),
+        return { ...metrics, ...(result.generationBudget && {budgetCaps:result.generationBudget.caps}), context: metrics.context ?? capacity, outputLimit: asNumber(result.allocatedOutput ?? result.toolDiagnostic?.maxTokens ?? opts.maxTokens),
           ...(opts.budgetRetry && {budgetRetry:opts.budgetRetry}),
           ...(result.toolDiagnostic?.finish === 'length' && {cut:'length'}) };
       }

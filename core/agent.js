@@ -254,6 +254,7 @@ function createAgent(opts = {}) {
     }
 
     try {
+    let reasoningExhausted = false;
     agentLoop: while (true) {
       if (signal && signal.aborted) return finish(null, 'aborted');
       if (llmCalls >= maxAgentSteps) return pendingApproval
@@ -299,7 +300,7 @@ function createAgent(opts = {}) {
       let repair = false;
       let repairCall = '';
       let loopAttempt = 0;
-      let withoutThinking = false;
+      let withoutThinking = reasoningExhausted;
       let budgetRetry, allocation;
       const ceiling = generation?.adaptiveCeiling ?? maxAgentTokens;
       // A substantial recent result can require a proportionately larger
@@ -316,15 +317,15 @@ function createAgent(opts = {}) {
         repairCall = 'Продолжи прерванный вызов '+target+' заново с полными аргументами по цели и контрольным точкам. Не повторяй обследование.';
       } else target = undefined;
       let assistance = 0;
-      // Advice and execution are distinct turns, both gated by the existing
+      // Advice and external recovery are distinct turns, both gated by the existing
       // project policy, action ledger, model step count and provider limits.
-      const requestHelp = () => {
-        if (!opts.budgetAssistance || !target || assistance >= 2 || llmCalls >= maxAgentSteps) return false;
+      const requestHelp = reasoning => {
+        if (!opts.budgetAssistance || (!target && !reasoning) || assistance >= 2 || llmCalls >= maxAgentSteps) return false;
         parts = null;
         repair = withoutThinking = true;
         requested = ceiling;
-        budgetRetry = {target,mode:'assist',attempt:++assistance,from:allocation};
-        repairCall = 'Вызов '+target+' не исполнен. Примени разрешённую рекомендацию к незавершённому действию. Не повторяй обследование.';
+        budgetRetry = {target,reasoning,mode:'assist',attempt:++assistance,from:allocation};
+        repairCall = reasoning ? 'Лимит рассуждений исчерпан. Примени рекомендацию и выполни следующее действие.' : 'Вызов '+target+' не исполнен. Примени разрешённую рекомендацию к незавершённому действию. Не повторяй обследование.';
         return true;
       };
       const budgetFailure = message => finish(lastContent,'output-limit',
@@ -342,18 +343,19 @@ function createAgent(opts = {}) {
           const room = generation?.adaptiveCeiling ? generation.budget - compress.estimateTokens([...request,
             {role:'system',content:JSON.stringify(offered)}]) : ceiling;
           // The transport can refine the estimate using the engine tokenizer.
-          allocation = Math.min(requested, room >= 256 ? room : ceiling);
+          allocation = require('./generation').allocate({output:ceiling,budget:room >= 256 ? room : undefined},{requested}).output;
           res = await llm.chatComplete(request, {
             ...retrySampling(generation ? sampling(generation) : { temperature: opts.temperature ?? 0.2 }, loopAttempt),
             ...(withoutThinking ? { thinking: 'off' } : {}),
             tools: offered, signal,
             ...(opts.onCatalog ? { onCatalog: opts.onCatalog } : {}),
             maxTokens: allocation,
-            ...(generation?.adaptiveCeiling && {reserveTokens:allocation,adaptive:true}),
+            ...(generation?.adaptiveCeiling && {reserveTokens:allocation,adaptive:true,budgetCaps:generation.caps}),
             ...(budgetRetry && {budgetRetry}),
           });
           accumulateUsage(usage, res.usage);
           if (res.aborted) break;
+          if (res.recoveryUnavailable && budgetRetry?.reasoning) return finish(lastContent,'llm-error',Object.assign(new Error('Лимит рассуждений исчерпан, восстановление недоступно'),{code:'LLM_REASONING_LIMIT'}));
           if (res.recoveryUnavailable) return budgetFailure('Нет разрешённого способа продолжить вызов');
           if (outputCut(res)) {
             const interrupted = res.toolDiagnostic?.tool || res.toolCalls?.at(-1)?.name;
@@ -417,6 +419,7 @@ function createAgent(opts = {}) {
             res = {...res,content:'',toolCalls:[assembled],finishReason:'tool_calls'};
           }
           if (res.finishReason === 'reasoning-limit') {
+            reasoningExhausted = true;
             if (!withoutThinking && generation?.thinking !== 'off' && maxRetries > 0 && llmCalls < maxAgentSteps) {
               withoutThinking = true;
               requested = Math.min(ceiling,Math.max(requested,generation?.offOutput || 0));
@@ -426,6 +429,7 @@ function createAgent(opts = {}) {
               continue;
             }
             if (strategies && opts.recoverReasoningStream !== false && recoverStrategy('model-stream', schemas)) continue agentLoop;
+            if (requestHelp(true)) continue;
             return finish(lastContent, 'llm-error', Object.assign(new Error('Достигнут лимит рассуждения без завершения генерации'), { code: 'LLM_REASONING_LIMIT', cancelInitiator: 'reasoning-guard' }));
           }
           if (res.finishReason === 'repetition') {

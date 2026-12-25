@@ -120,6 +120,7 @@ window.TaskProgress = (() => {
       const role = {repair:'Исправление вызова',execute:'Внешнее исполнение'}[entry.level] || 'Консультация';
       item.append(node('summary', role + ' · ' + entry.reason + ' · ' + entry.status));
       if (entry.tool) item.append(node('p', entry.tool + ' · ' + (entry.result?.code || entry.status)));
+      if (entry.budget?.caps) item.append(node('p','Бюджет ответа '+entry.budget.output+' · '+Object.entries(entry.budget.caps).map(([k,v])=>k+' '+v).join(' · ')));
       if (entry.outcome) item.append(node('p',entry.outcome));
       if (entry.closed) item.append(node('p','Возврат управления · ' + entry.closed));
       item.append(node('p', (entry.task || 'План') + ' · ' + entry.provider + ' · ' + (entry.model || '—') +

@@ -186,7 +186,7 @@ function createEscalation({ providers, scopeFor, canShare, toolMode, tools, mode
     if (level) {
       // The provider never receives agent history, raw outputs or ambient credentials.
       const last = previous.at(-1);
-      const target = level === 'repair' ? (last?.repair?.name || recent.at(-1)?.request?.toolDiagnostic?.tool || [...names].at(-1)) : null;
+      const target = level === 'repair' ? (last?.repair?.name || recent.at(-1)?.request?.budgetRetry?.target || recent.at(-1)?.request?.toolDiagnostic?.tool || [...names].at(-1)) : null;
       if (level === 'repair' && !target) return skip('Нет определённого вызова для исправления');
       if (level === 'execute' && !data.goal && !data.stage) return skip('Для исполнения требуется разрешённая цель');
       const available = await takeover.eligible(schemas,scope,toolMode,target);
@@ -220,9 +220,22 @@ function createEscalation({ providers, scopeFor, canShare, toolMode, tools, mode
     // usage (including a crash in flight) never releases the reservation.
     const wire = text + (nativeTools ? JSON.stringify(nativeTools) : '');
     if (redact(wire) !== wire) return skip('Схема содержит закрытые данные');
-    event.reserve = Buffer.byteLength(wire) + 2048 + 512;
+    const inputBytes = Buffer.byteLength(wire) + 512;
     const spent = history.reduce((n,e)=>n+(e.sent ? e.tokens ?? e.reserve ?? 0 : 0),0);
     const priorCost = history.reduce((n,e)=>n+(e.sent ? (e.tokens ?? e.reserve ?? 0)*(e.price || policy.price || 0) : 0),0);
+    const generation = require('./generation');
+    const remote = generation.resolve(require('./config').getConfig(),run.level,require('./input-budget').providerContext(profile),true);
+    const moneyRoom = policy.price ? Math.floor((policy.costLimit*1e6-priorCost)/policy.price) : Infinity;
+    const external = Math.min((policy.tokenLimit || 60000)-spent,moneyRoom)-inputBytes;
+    const allocation = generation.allocate(remote,{input:inputBytes,requested:level ? remote.output : Math.min(2048,remote.output),
+      project:run.config.output,external});
+    if (allocation.output < Math.min(256,remote.output)) {
+      if (moneyRoom < inputBytes+256) return skip('Достигнут денежный лимит помощи');
+      if (remote.budget < inputBytes+256) return skip('Недостаточно контекста внешней модели');
+      return skip('Лимит расходов на помощь в токенах исчерпан');
+    }
+    event.reserve = inputBytes + allocation.output;
+    event.budget = allocation;
     if (policy.price && priorCost + event.reserve * policy.price > policy.costLimit * 1e6) return skip('Достигнут денежный лимит помощи');
     if (spent + event.reserve > (policy.tokenLimit || 60000)) return skip('Лимит расходов на помощь в токенах исчерпан');
     if (text.length > 8000 || redact(text) !== text) return skip('Контекст нельзя безопасно отправить');
@@ -245,7 +258,7 @@ function createEscalation({ providers, scopeFor, canShare, toolMode, tools, mode
         if (consumed || request.provider !== profile.id || request.model !== profile.model || request.text !== text || signal?.aborted || !allowed()) return false;
         consumed = true;
         return true;
-      },nativeTools);
+      },nativeTools,allocation);
       if (!ask) throw new Error('Профиль недоступен');
       const registry = createRegistry().register(ask);
       const journal = actionJournal({owner:task || run,save,peers:[run,...run.tasks]});
@@ -255,6 +268,7 @@ function createEscalation({ providers, scopeFor, canShare, toolMode, tools, mode
       event.actionId = response.actionId;
       if (!response.ok || !consumed) throw new Error(response.error || 'Нет подтверждения запроса');
       const result = response.result;
+      if (result?.generationBudget) event.budget=result.generationBudget;
       const tokens = result?.usage?.total_tokens;
       if (Number.isSafeInteger(tokens) && tokens >= 0) {
         event.tokens = tokens;
@@ -263,6 +277,11 @@ function createEscalation({ providers, scopeFor, canShare, toolMode, tools, mode
       }
       signal?.throwIfAborted();
       if (!allowed()) throw new Error('Отозвано');
+      if (result?.finishReason==='length') {
+        event.status='Внешний ответ оборван по лимиту генерации';
+        event.invalid=event.failed=true;
+        return;
+      }
       if (level) {
         let reply;
         try {

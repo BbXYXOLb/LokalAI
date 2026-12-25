@@ -203,3 +203,31 @@ test('second cutoff repeats only the missing frame, then dispatches one validate
   assert.deepEqual(indices,[undefined,1,2,2]);
   assert.deepEqual(effects,[['data.save',{rows:[1,2,3]}]]);
 });
+
+test('allocation accounts for each independent ceiling, including the remaining task budget',()=>{
+  const cfg={budget:131072,output:16384,reserve:32768};
+  const request={input:32000,project:8192,engine:10000,requested:16384};
+  assert.equal(gen.allocate(cfg,request).output,8192);
+  assert.equal(gen.allocate(cfg,{...request,remaining:32512}).output,512);
+  assert.equal(gen.allocate(cfg,{...request,input:131000}).output,72);
+  assert.equal(gen.allocate(cfg,{...request,external:1152}).output,1152);
+});
+
+test('failed final replacement leaves original intact and cleans only its own temporary file', t=>{
+  const fs=require('node:fs'),path=require('node:path');
+  const root=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'atomic-write-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const target=path.join(root,'original');
+  fs.writeFileSync(target,'before');
+  const tools=require('../core/tools/fs').createFsTools({sandboxRoot:root});
+  const rename=fs.renameSync;
+  t.mock.method(fs,'renameSync',(src,dest)=>{
+    if (dest===target) throw Object.assign(new Error('locked'),{code:'EPERM'});
+    return rename(src,dest);
+  });
+  for (const [name,args] of [['fs.write',{content:'after'}],['fs.edit',{before:'before',after:'after'}]]) {
+    assert.throws(()=>tools.find(t=>t.name===name).run({path:'original',...args}),{code:'EPERM'});
+    assert.deepEqual(fs.readdirSync(root),['original']);
+    assert.equal(fs.readFileSync(target,'utf8'),'before');
+  }
+});

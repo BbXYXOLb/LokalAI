@@ -64,7 +64,7 @@ function setup(t, respond, options={}) {
     reasoningSupport:()=>true,templateInfo:()=>({thinking:true}),
     providers:()=>cfg,toolMode:workspace.mode,
     tools:(id,tools,signal,scope,unattended,observe)=>workspace.turn(id,observe).tools(tools,signal,scope,true,true,unattended),
-    model:{advisor:(id,signal,count,approval,nativeTools)=>service.turn(String(id),signal,count,approval,nativeTools).tools.find(t=>t.name==='delegate.ask'),
+    model:{advisor:(id,signal,count,approval,nativeTools,budget)=>service.turn(String(id),signal,count,approval,nativeTools,budget).tools.find(t=>t.name==='delegate.ask'),
       local(messages,opts) {
         const advice = messages.some(m=>m.content?.includes('проверь структуру входа'));
         local.push({advice,stage:!!opts.tools});
@@ -716,10 +716,11 @@ test('проектный потолок не превышается, лимит 
   assert.ok(!fs.existsSync(path.join(f.root,'result.txt')));
 });
 
-test('nightly.161 — жёсткий потолок, SSE, сборка частей до единственной проверенной записи',async t=>{
-  const pieces=Array.from({length:6},(_,i)=>'verified '+i+'\n'+require('node:crypto').randomBytes(1450).toString('base64')+'\n');
+test('жёсткий потолок, SSE, 18 частей исходного кода до единственной проверенной записи',async t=>{
+  const pieces=Array.from({length:18},(_,i)=>'// verified '+i+'\nconst row'+i+' = ['+
+    Array.from({length:500},(_,j)=>(i*31+j)%1000).join(',')+'];\n');
   const f=setup(t,()=>plan,{...takeoverOptions,stream:true,level:'deep',context:131072,
-    runtime:{context:32000,output:4096,noProgress:1,progressRetries:0,steps:12}});
+    runtime:{context:32000,output:4096,noProgress:1,progressRetries:0,steps:24}});
   const file=path.join(f.root,'result.txt');
   fs.writeFileSync(file,'original');
   const frames=[];
@@ -728,6 +729,7 @@ test('nightly.161 — жёсткий потолок, SSE, сборка част�
     for await(const chunk of req) chunks.push(chunk);
     const body=JSON.parse(Buffer.concat(chunks));
     const n=frames.length;
+    if (req.url!=="/v1/chat/completions") {res.writeHead(404);res.end();return;}
     frames.push({max:body.max_tokens,names:body.tools.map(s=>s.function.name),before:fs.readFileSync(file,'utf8')});
     res.writeHead(200,{'Content-Type':'text/event-stream'});
     const frame=(delta,finish_reason,usage)=>res.write('data: '+JSON.stringify({choices:[{delta,finish_reason}],usage})+'\n\n');
@@ -752,6 +754,7 @@ test('nightly.161 — жёсткий потолок, SSE, сборка част�
   assert.ok(frames.every(frame=>frame.max<=4096));
   assert.ok(frames.slice(1,-1).every(frame=>frame.names.join()==='runtime_part' && frame.before==='original'));
   assert.equal(fs.readFileSync(file,'utf8'),pieces.join(''));
+  new (require('node:vm').Script)(fs.readFileSync(file,'utf8'));
   const saved=f.store.getOrchestration(f.convId).tasks[0];
   assert.equal(saved.progressDiagnostics.flatMap(r=>r.tools).filter(t=>t.name==='fs.write').length,1);
   assert.equal(saved.progressDiagnostics[1].request.caps.project,4096);
@@ -774,7 +777,7 @@ test('пропуск части не изменяет существующий �
   assert.equal(f.requests.length,0);
 });
 
-test('nightly.162 — обрыв, уход к обследованию, совет и внешнее исполнение через единый журнал', async t=>{
+test('обрыв, уход к обследованию, совет, отклонённая правка и внешнее исполнение через единый журнал', async t=>{
   const bodies=[];
   const server=require('node:http').createServer(async(req,res)=>{
     const chunks=[];
@@ -795,17 +798,18 @@ test('nightly.162 — обрыв, уход к обследованию, сове
   const engine=require('../core/config').getConfig().engine,old={...engine};
   t.after(()=>{server.close();Object.assign(engine,old);});
   Object.assign(engine,{host:'127.0.0.1',port:server.address().port,backend:'llama'});
+  let attempt=0;
   const f=setup(t,()=>plan,{...takeoverOptions,level:'deep',context:131072,stream:true,restart:true,
-    runtime:{context:32000,output:16384,tokenBudget:3000000,noProgress:1,progressRetries:0},external:()=>response(repair)});
+    runtime:{context:32000,output:16384,tokenBudget:3000000,noProgress:1,progressRetries:0},external:()=>response(attempt++ ? repair : {name:'fs.write',arguments:{}})});
   const run=await f.run();
   assert.equal(run.status,'done',JSON.stringify([run.errors,run.escalationDecisions]));
   assert.deepEqual(bodies.map(b=>b.max_tokens),[4096,8192,8192]);
   assert.ok(bodies.slice(1).every(b=>b.reasoning_budget_tokens===0 && !b.chat_template_kwargs.enable_thinking &&
     b.tools.map(s=>s.function.name).join()==='fs.write'));
   assert.ok(bodies[2].messages.some(m=>m.content?.includes('проверь структуру входа')));
-  assert.deepEqual(run.consultations.map(e=>e.level),['advice','execute']);
+  assert.deepEqual(run.consultations.map(e=>e.level),['advice','repair','execute']);
   const saved=f.store.getOrchestration(f.convId).tasks[0];
-  assert.deepEqual(saved.actions.map(a=>[a.name,a.state]),[['delegate.ask','completed'],['delegate.ask','completed'],['fs.write','completed']]);
+  assert.deepEqual(saved.actions.map(a=>[a.name,a.state]),[['delegate.ask','completed'],['delegate.ask','completed'],['delegate.ask','completed'],['fs.write','completed']]);
   assert.equal(saved.progressDiagnostics[1].request.wire.maxTokens,8192);
   assert.equal(saved.progressDiagnostics[1].request.useful,8192);
   assert.equal(saved.progressDiagnostics[1].request.caps.project,16384);
@@ -873,4 +877,27 @@ test('этап с APPROVAL_REQUIRED может выбрать разрешённ
   assert.equal(run.tasks[0].progressDiagnostics[0].cause,'permission');
   assert.equal(run.tasks[0].progressDiagnostics[0].stagnant,0);
   assert.equal(f.requests.length,0);
+});
+
+test('планировщик после отсечки увеличивает лимит без ложного INVALID_PLAN и консультации', async t=>{
+  const limits=[];
+  const f=setup(t,({stage,n,opts})=>{
+    if (stage) return n===1 ? write('verified') : {content:'Готово'};
+    limits.push(opts.maxTokens);
+    return limits.length===1 ? {content:'{"tasks":[{',finishReason:'length'} : plan;
+  },{...takeoverOptions,runtime:{maxTasks:5,output:8192}});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify(run.errors));
+  assert.deepEqual(limits,[2300,4600]);
+  assert.equal(f.requests.length,0);
+});
+
+test('повторный обрыв рассуждений → разрешённая помощь → подтверждённая запись',async t=>{
+  const f=setup(t,({stage,n,advice})=>!stage ? plan : n===3 && advice ? write('verified') :
+    n<=2 ? {finishReason:'reasoning-limit'} : {content:'Готово'},
+    {...takeoverOptions,level:'deep'});
+  const run=await f.run();
+  assert.equal(run.status,'done',JSON.stringify(run.errors));
+  assert.equal(f.requests.length,1);
+  assert.equal(fs.readFileSync(path.join(f.root,'result.txt'),'utf8'),'verified');
 });

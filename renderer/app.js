@@ -1032,6 +1032,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
     const details = element('details');
     details.append(element('summary', '', 'Попытка ' + attempt.number + ' · ' + attempt.source));
     if (attempt.issues?.length>1) for (const issue of attempt.issues.slice(1)) details.append(element('p','',issue.field+' · '+issue.expected));
+    if (attempt.budget) details.append(element('p','muted','max_tokens '+attempt.budget.output+' · '+Object.entries(attempt.budget.caps).map(([k,v])=>k+' '+v).join(' · ')));
     if (attempt.escalation) details.append(element('p', '', 'Эскалация · ' + attempt.escalation));
     if (attempt.error) details.append(element('p', '', [({incomplete:'Неполный ответ',syntax:'Синтаксис JSON',schema:'Схема',semantic:'Смысл плана'})[attempt.kind], attempt.error].filter(Boolean).join(' · ')));
     if (attempt.repairField) details.append(element('p', '', 'Повторная проверка поля ' + attempt.repairField));
@@ -1156,7 +1157,7 @@ function drawProjectPlan({ run: plan, active, budget, progress, legacyRoot }) {
             ' · сгенерировано ' + (round.request.completion ?? 'нет данных') + ' · из них рассуждения ' + (round.request.reasoningUsed ?? 'нет данных') +
             ' · завершение ' + (round.request.finish || '—') : '') +
           (round.request.caps ? '\nОграничения ответа · проект ' + round.request.caps.project + ' · генерация ' + round.request.caps.generation +
-            ' · движок ' + (round.request.caps.engine ?? 'не указан') + ' · окно после входа ≈ ' + round.request.caps.context +
+            ' · резерв ' + (round.request.caps.reserve ?? '—') + ' · движок ' + (round.request.caps.engine ?? 'не указан') + ' · окно после входа ≈ ' + round.request.caps.context +
             ' · остаток задачи после входа ≈ ' + round.request.caps.remaining : '') +
           (round.request.budgetRetry?.part ? '\nСборка аргументов · часть ' + round.request.budgetRetry.part + '/' + (round.request.budgetRetry.total ?? '?') : '') +
           (round.request.budgetRetry ? '\nПовтор №' + round.request.budgetRetry.attempt + ' · ' + round.request.budgetRetry.from +

@@ -844,7 +844,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           !takeover.modelFailure({request:reply})) return false;
       const prev = latest();
       if (prev && (prev.failed || prev.closed)) return false;
-      const key = prev?.state || 'initial';
+      const key = prev ? prev.level + '/' + prev.state : 'initial';
       if (forced) return true;
       if (tried.has(key)) return false;
       forced = origin === 'arguments' ? 'Повреждённые аргументы после локальной правки' : 'Повтор стратегии';
@@ -901,10 +901,10 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       }
       const policy = providers().escalation;
       let level = takeover.nextLevel(run,task,policy,reason);
-      if (level === 'repair' && policy.mode === 'execute' && (options.budgetRetry?.mode === 'assist' ||
-          ['repeated','no-new-data','no-action'].includes(previous?.cause))) level = 'execute';
-      if (level === 'repair' && !latest()?.repair && !previous?.request?.toolDiagnostic?.tool &&
-          (reason === 'Повтор стратегии' || !previous?.tools?.length) && policy.mode === 'execute') level = 'execute';
+      if (level === 'repair' && policy.mode === 'execute' && !options.budgetRetry?.target &&
+          !latest()?.repair && !previous?.request?.toolDiagnostic?.tool &&
+          (reason === 'Повтор стратегии' || ['repeated','no-new-data','no-action'].includes(previous?.cause) ||
+            !previous?.tools?.length)) level = 'execute';
       if (level) {
         const request = async kind => consult(run,task,reason || (kind === 'repair' ? 'Совет не помог' : 'Проверка и продолжение этапа'),
           signal,save,options.tools,lastCheck,invalidCall?.shape,kind);
@@ -962,6 +962,10 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
     return {observe,prepare,deliver,recover,release};
   }
 
+  function exhaustedReason(options) {
+    return options.budgetRetry?.reasoning ? 'Лимит рассуждений исчерпан' : 'Не удалось восстановить вызов после обрыва';
+  }
+
   function directRecovery({run, save, scope, prompt, policy, schemas, names, signal, delegated, steps}) {
     if (!scope?.id || run.lane !== 'chat' || policy.mode !== 'autonomous' || !providers().escalation?.enabled) return;
     if (run.workspaceId && run.workspaceId !== scope.id) return;
@@ -995,7 +999,9 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       async prepare(messages,options) {
         guard.flush();
         run.providerRequests = delegated.count();
-        const reason = strategy ? 'Повтор стратегии' : difficulty(run,sensitivity());
+        const assist = options.budgetRetry?.mode === 'assist';
+        if (assist && run.progressDiagnostics?.length) run.progressDiagnostics.at(-1).localExhausted = true;
+        const reason = assist ? exhaustedReason(options) : strategy ? 'Повтор стратегии' : difficulty(run,sensitivity());
         strategy = false;
         let advice;
         try {
@@ -1005,11 +1011,14 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             advice = await feedback.prepare(options,reason);
           }
         } finally { delegated.syncCount(run.providerRequests); }
+        if (assist && !advice) return {recoveryUnavailable:true};
         guard.next(!!advice);
         const turn = feedback.deliver(messages,options,advice);
         trace = {advised:turn.advised,budgetRetry:options.budgetRetry};
         guard.request(trace);
         if (turn.reply) { guard.response('tool-calls'); return turn.reply; }
+        const focus = options.budgetRetry?.target;
+        if (focus && !options.budgetRetry.part) options.tools = options.tools.filter(s=>s.function.name===focus);
         return turn.messages;
       },
       response(reply) {
@@ -1018,7 +1027,8 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           trace.argumentFault = reply.argumentFault;
           trace.toolDiagnostic = reply.toolDiagnostic;
         }
-        guard.response(trace?.budgetRetry?.part ? 'argument-part' : outputCut(reply) ? 'generation-budget' : badToolBatch(reply) ? 'invalid-call' : reply.toolCalls?.length ? 'tool-calls' : reply.finishReason || 'text');
+        const diverted = trace?.budgetRetry?.target && !trace.budgetRetry.part && !reply.toolCalls?.some(call=>call.name===trace.budgetRetry.target);
+        guard.response(outputCut(reply) ? 'generation-budget' : trace?.budgetRetry?.part ? 'argument-part' : diverted ? 'no-action' : badToolBatch(reply) ? 'invalid-call' : reply.toolCalls?.length ? 'tool-calls' : reply.finishReason || 'text');
       },
       finish() {
         feedback.release('Завершение хода · локальная проверка');
@@ -1055,13 +1065,23 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
   async function local(run, messages, options, save) {
     options.signal?.throwIfAborted();
     const schema = options.tools?.length ? [{ role: 'system', content: JSON.stringify(options.tools) }] : [];
-    const reserve = estimateTokens([...messages, ...schema]) + options.maxTokens;
+    const input = estimateTokens([...messages,...schema]);
+    const cfg = generation.resolve(config.getConfig(),run.level,context());
+    const budget = generation.allocate(cfg,{requested:options.maxTokens,input,engine:templateInfo()?.outputLimit,
+      project:run.config.output,remaining:projectBudget(run).remaining});
+    if (budget.output < Math.min(options.maxTokens,256)) {
+      if (budget.caps.remaining < Math.min(options.maxTokens,256))
+        throw Object.assign(new Error('Исчерпан бюджет токенов проекта'), {code:'PROJECT_BUDGET'});
+      throw require('../core/input-budget').budgetError(input,cfg.budget-256);
+    }
+    const reserve = input + budget.output;
     const { used, limit: ceiling } = projectBudget(run);
     if (used + reserve > ceiling) throw Object.assign(new Error('Исчерпан бюджет токенов проекта'), { code: 'PROJECT_BUDGET' });
     run.localTokens = used + reserve;
     save();
-    const { budget } = generation.resolve(config.getConfig(), run.level, context());
-    const response = await model.local(messages, { ...options, contextBudget: Math.min(options.contextBudget || budget, budget) });
+    const response = await model.local(messages,{...options,adaptive:true,budgetCaps:budget.caps,
+      maxTokens:budget.output,reserveTokens:budget.output,contextBudget:Math.min(cfg.budget,ceiling-used)});
+    response.generationBudget ??= budget;
     const actual = response.usage?.total_tokens;
     if (Number.isSafeInteger(actual) && actual > 0) {
       run.localTokens += actual - reserve;
@@ -1090,7 +1110,8 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
     }
     const previous = run.providerRequests++;
     save();
-    const result = await model.external(run.convId, id, text, signal, previous);
+    const remote = generation.resolve(config.getConfig(),run.level,require('../core/input-budget').providerContext(cfg.providers.find(p=>p.id===id)));
+    const result = await model.external(run.convId,id,text,signal,previous,generation.allocate(remote,{project:run.config.output}));
     const total = result.usage?.total_tokens;
     if (Number.isSafeInteger(total) && total >= 0) {
       run.providerTokens = (run.providerTokens || 0) + total;
@@ -1117,8 +1138,9 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       const spec = await require('../core/intent').compile({original,answers,context:input,mode,signal,threshold:sensitivity(),
         async generate(messages) {
           if (projectBudget(run).remaining<=0) throw Object.assign(new Error('Исчерпан бюджет проекта'),{code:'PROJECT_BUDGET'});
-          const result = await generate(messages);
-          const used = result.usage?.total_tokens;
+          const result = await generate(messages,projectBudget(run).remaining);
+          const used = result.usage?.total_tokens || (result.generationBudget &&
+            result.generationBudget.input + result.generationBudget.output);
           if (Number.isSafeInteger(used) && used>0) run.localTokens=(run.localTokens||0)+used;
           return result;
         },
@@ -1349,7 +1371,9 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           stageCount: run.specification.stages.length, requiredArtifacts: run.specification.artifacts.filter(file => !run.specification.buildOutputs.includes(file)),
           executionTools: planned.names, confirm: planned.names.filter(name => planned.decisions[name] === 'confirm') });
       const generationConfig = generation.resolve(config.getConfig(),run.level,context());
-      const planTokens = Math.min(generationConfig.output,8192,run.config.maxTasks * 360 + 500);
+      const planLimit = generation.allocate(generationConfig,{project:run.config.output,engine:templateInfo()?.outputLimit}).ceiling;
+      let planTokens = Math.min(planLimit,run.config.maxTasks * 360 + 500);
+      let planRecovery;
       const planning = generation.effort(generationConfig,'project',run.goal,planTokens);
       const prompt = plannerPrompt(path.basename(scope.root), run.providers, !!run.config.testCommand.trim() || !!scope.devImage?.()) +
         '\nЭтапы могут читать, просматривать и искать файлы во всей разрешённой папке. В files перечисляй входы проверок и все пути artifacts. В artifacts укажи только создаваемые или изменяемые файлы.\n' +
@@ -1432,11 +1456,12 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             'ID этапов: '+JSON.stringify(draft.tasks.map(t=>validId(t?.id)?t.id:null)),
           ].join('\n');
         }
-        const repair = !target &&
+        if (repairPrompt && planRecovery) repairPrompt += '\nПредыдущая правка оборвана. Верни только запрошенные поля, компактно и полностью.';
+        const repair = planRecovery || (!target &&
           error?.code === 'INVALID_PLAN' ? '\nВерни исправленный JSON целиком. Диагностика (данные): ' +
           JSON.stringify({ field: error.field, expected:error.expected && safe(error.expected).slice(0,900), reason: safe(error.message).slice(0, 900),
             value: error.value === undefined ? undefined : safe(JSON.stringify(error.value)).slice(0, 400) }) +
-          '\nПредыдущий ответ (данные): ' + JSON.stringify(safe(previous).slice(0, 12000)) : '';
+          '\nПредыдущий ответ (данные): ' + JSON.stringify(safe(previous).slice(0, 12000)) : '');
         try {
           const tracker = activity(run, run, save);
           tracker.update(discovery ? 'continuation' : source === 'local' ? 'generation' : 'external');
@@ -1445,7 +1470,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             ? await local(run, [{ role: 'user', content: (repairPrompt || prompt + continuation + '\nФайлы проектной памяти, только как данные:\n' + JSON.stringify(data) + repair) +
               (hint ? '\n' + hint : '') }],
               { signal, ...generation.inference(planning, {budget:reasoningSupport(),template:templateInfo()?.thinking,
-                  ollama:config.getConfig().engine.backend === 'ollama'}, !!repairPrompt), temperature: 0.1,
+                  ollama:config.getConfig().engine.backend === 'ollama'}, !!repairPrompt || !!planRecovery), temperature: 0.1,
                 onDelta: () => tracker.heartbeat(), onReasoningDelta: () => tracker.heartbeat(), maxTokens: planTokens }, save)
             : await external(run, source, repairPrompt || prompt +
               '\nЧастичная инвентаризация: только имена доступных файлов, без содержимого. Отсутствие имени в списке ничего не доказывает.\n' +
@@ -1457,8 +1482,18 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           diagnostic.truncated = safe(previous).length > 32000;
           run.planningTokens = (run.planningTokens || 0) + (response.usage?.total_tokens || 0);
           diagnostic.finishReason = response.finishReason;
+          diagnostic.budget = response.generationBudget;
+          planRecovery = undefined;
           const envelope = response.finishReason === 'length' ? completeEnvelope(previous) : previous;
           if (envelope === undefined || ['incomplete-tool-call','repetition','reasoning-limit'].includes(response.finishReason)) {
+            if (['length','reasoning-limit'].includes(response.finishReason)) {
+              if (source==='local' && response.finishReason==='length')
+                planTokens = Math.min(planLimit,(response.allocatedOutput || planTokens)*2);
+              planRecovery = '\nПредыдущий ответ оборван. Сформируй компактный полный JSON без пояснений. Сохрани все требования, проверки и зависимости.';
+              throw Object.assign(new Error('Незавершённая генерация плана ('+response.finishReason+')'),
+                {code:response.finishReason==='length'?'LLM_GENERATION_BUDGET':'LLM_REASONING_LIMIT',
+                  stopReason:response.finishReason,phase:'plan-generation',field:'JSON',kind:'incomplete'});
+            }
             throw Object.assign(new Error('Незавершённый ответ планировщика (' + response.finishReason + ')'),
               { stopReason:response.finishReason, code:'INVALID_PLAN', phase:'plan-validation', field:'JSON', kind:'incomplete' });
           }
@@ -1494,6 +1529,10 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           signal?.throwIfAborted();
           error = problem instanceof Error ? problem : new Error('Вызов модели завершился отклонением Promise');
           error.phase ||= source === 'local' ? 'local-planner' : 'external-planner';
+          if (error.phase==='plan-generation') {
+            diagnostic.kind='incomplete';
+            diagnostic.code=error.code;
+          }
           if (error.code === 'INVALID_PLAN') {
             error.field ||= 'tasks';
             if (!pending) {
@@ -1511,7 +1550,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             diagnostic.kind = error.kind || 'semantic';
             diagnostic.expected = safe(error.expected || error.message).slice(0,900);
           }
-          diagnostic.error = error.code === 'INVALID_PLAN' ? safe(error.message).slice(0, 1500) :
+          diagnostic.error = error.code === 'INVALID_PLAN' || error.phase==='plan-generation' ? safe(error.message).slice(0, 1500) :
             (error.phase === 'plan-validation' ? 'Ошибка проверки плана' :
               /^(?:PROVIDER_|ACCESS_DENIED|ENGINE_AUTH_REQUIRED|INPUT_BUDGET)/.test(error.code || '') ? error.message :
               'Ошибка запроса к планировщику' + (/HTTP (?:401|429|503)\b/.exec(error.message)?.[0] ? ' · ' + /HTTP (?:401|429|503)\b/.exec(error.message)[0] : ''));
@@ -1599,7 +1638,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
       const base = estimateTokens([{ content: JSON.stringify(input) }, { content: JSON.stringify(schemas) }]);
       const demand = base + Math.ceil(toolChars / 3) + 2048;
       const inputLimit = Math.min(cfg.input, Math.max(task.context, demand));
-      const adaptiveCeiling = Math.min(run.config.output,cfg.output,templateInfo()?.outputLimit ?? Infinity);
+      const adaptiveCeiling = generation.allocate(cfg,{project:run.config.output,engine:templateInfo()?.outputLimit}).ceiling;
       // Old snapshots have no pendingGeneration. Only recover a named call
       // from an uninterrupted tail of budget failures in the same revision.
       const oldRound = !revision && !task.pendingGeneration && task.progressDiagnostics?.findLast(round =>
@@ -1712,6 +1751,10 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
           save(state) { task.strategyState = state; save(); },
           context: () => ({ records: recordsState(), datasets: store.listDatasets(run.convId, run.id),
             files: (task.checkpoint || []).filter(({ type }) => type === 'write').slice(-8).map(({ path }) => path),
+            observations: (task.checkpoint || []).slice(-6),
+            interrupted: task.pendingGeneration?.tool,
+            attempts: (task.progressDiagnostics || []).slice(-3).map(r=>({cause:r.cause,
+              tools:r.tools?.map(({name,code})=>({name,code}))})),
             remaining: task.criteria }),
         },
         onStep(info) {
@@ -1769,7 +1812,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             guard.flush();
             const assist = options.budgetRetry?.mode === 'assist';
             if (assist && task.progressDiagnostics?.length) task.progressDiagnostics.at(-1).localExhausted = true;
-            const reason = assist ? 'Не удалось восстановить вызов после обрыва' :
+            const reason = assist ? exhaustedReason(options) :
               guard.exhausted() ? 'Локальная стратегия исчерпана' :
               semanticRecovery ? 'Повтор стратегии' : failedChecks >= sensitivity() ?
               'Повторные ошибки проверки результата' : difficulty(task, sensitivity());
@@ -1842,11 +1885,13 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
               ? (options.thinking === 'off' ? 0 : reasoningBudget) : undefined;
             const estimated = estimateTokens([...messages, { role:'system', content: JSON.stringify(options.tools) }]);
             const { used, limit } = projectBudget(run);
-            const available = Math.min(cfg.budget, limit - used) - estimated;
+            const allocation = generation.allocate(cfg,{input:estimated,project:run.config.output,engine:templateInfo()?.outputLimit,
+              requested:options.maxTokens,remaining:limit-used});
             const minimum = Math.min(256,options.maxTokens);
             if (limit-used-estimated < minimum)
               throw Object.assign(new Error('Недостаточно токенов проекта для следующего вызова'),{code:'PROJECT_BUDGET'});
-            const maxTokens = Math.min(options.maxTokens, Math.max(minimum, available));
+            if (allocation.output<minimum) throw require('../core/input-budget').budgetError(estimated,cfg.budget-minimum);
+            const maxTokens = allocation.output;
             const liveInput = Math.min(cfg.budget - maxTokens, Math.max(profile.input, estimated));
             if (reasoningBudgetTokens) reasoningBudgetTokens = Math.min(reasoningBudgetTokens, Math.floor(maxTokens / 3));
             const maxReasoningBytes = Math.min(liveInput, supportsReasoningBudget || templateInfo()?.thinking
@@ -1856,8 +1901,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
             trace = { advised, catalogHash: requestCatalog.hash, skipped, attempt: task.attempts,
               thinking: options.thinking, reasoningBudgetTokens, maxReasoningBytes, input: liveInput,
               estimated, capacity: cfg.budget, toolChars, initial, output: options.maxTokens, ceiling:adaptiveCeiling,
-              caps:{project:run.config.output,generation:cfg.output,engine:templateInfo()?.outputLimit,
-                context:cfg.budget-estimated,remaining:limit-used-estimated},
+              caps:allocation.caps,
               useful:maxTokens-(reasoningBudgetTokens || 0), budgetRetry:options.budgetRetry };
             guard.request(trace);
             options.onCatalog = wire => { trace.wire = wire; };
@@ -1872,6 +1916,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
               maxReasoningBytes,
             }, save);
             if (revision !== (run.updates?.length || 0)) throw changedInput();
+            trace.caps = {...allocation.caps,...response.generationBudget?.caps};
             trace.completion = response.usage?.completion_tokens ?? response.toolDiagnostic?.completionTokens;
             trace.reasoningBytes = response.reasoningBytes ?? response.toolDiagnostic?.reasoningBytes;
             trace.reasoningUsed = response.usage?.completion_tokens_details?.reasoning_tokens;
@@ -1897,7 +1942,7 @@ function createProjectOrchestration({ confirmProject, store, model, tools, provi
               response.content?.trim() ? 'text' : 'empty');
             tracker.update('analysis');
             tokens += response.usage?.total_tokens || 0;
-            return {...response,allocatedOutput:trace.output,outputRoom:trace.output < maxTokens ? trace.output : Math.min(adaptiveCeiling, Math.max(trace.output,available))};
+            return {...response,allocatedOutput:trace.output,outputRoom:trace.output < maxTokens ? trace.output : allocation.ceiling};
           } catch (error) {
             if (supportsReasoningBudget && run.nativeReasoningBudget !== false && /HTTP (400|422)\b/.test(error.message) && /reasoning_budget_tokens/i.test(error.message)) {
               run.nativeReasoningBudget = false;
