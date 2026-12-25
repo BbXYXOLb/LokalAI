@@ -215,14 +215,20 @@ test('allocation accounts for each independent ceiling, including the remaining 
 
 test('failed final replacement leaves original intact and cleans only its own temporary file', t=>{
   const fs=require('node:fs'),path=require('node:path');
-  const root=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'atomic-write-'));
+  // Windows TEMP may use an 8.3 alias. Exercise the final rename, not
+  // fs.edit's independent guard against a noncanonical sandbox root.
+  const root=fs.realpathSync.native(fs.mkdtempSync(path.join(require('node:os').tmpdir(),'atomic-write-')));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
   const target=path.join(root,'original');
   fs.writeFileSync(target,'before');
   const tools=require('../core/tools/fs').createFsTools({sandboxRoot:root});
   const rename=fs.renameSync;
+  const attempted=[];
   t.mock.method(fs,'renameSync',(src,dest)=>{
-    if (dest===target) throw Object.assign(new Error('locked'),{code:'EPERM'});
+    if (dest===target) {
+      attempted.push(fs.readFileSync(src,'utf8'));
+      throw Object.assign(new Error('locked'),{code:'EPERM'});
+    }
     return rename(src,dest);
   });
   for (const [name,args] of [['fs.write',{content:'after'}],['fs.edit',{before:'before',after:'after'}]]) {
@@ -230,6 +236,7 @@ test('failed final replacement leaves original intact and cleans only its own te
     assert.deepEqual(fs.readdirSync(root),['original']);
     assert.equal(fs.readFileSync(target,'utf8'),'before');
   }
+  assert.deepEqual(attempted,['after','after']);
 });
 
 test('edit closes the original before Windows replacement and exclusive creation reports EEXIST', t=>{
