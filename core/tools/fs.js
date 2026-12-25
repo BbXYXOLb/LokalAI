@@ -150,7 +150,8 @@ function createFsTools(opts = {}) {
         const resolved = checkWrite(args.path, createOnly ? 'create' : 'write');
         fs.mkdirSync(path.dirname(resolved), { recursive: true });
         const existing = fs.lstatSync(resolved,{throwIfNoEntry:false});
-        if (existing && (createOnly || !existing.isFile() || existing.nlink !== 1))
+        if (existing && createOnly) throw Object.assign(new Error('Файл уже существует'),{code:'EEXIST'});
+        if (existing && (!existing.isFile() || existing.nlink !== 1))
           throw new Error('Запись требует обычный файл без ссылок либо новый путь');
         const verify = () => {
           if (opts.check && opts.check(resolved,existing?'edit':'create') !== resolved)
@@ -198,7 +199,7 @@ function createFsTools(opts = {}) {
           }
         }
         if (!fs.lstatSync(target).isFile()) throw new Error('Для редактирования нужен обычный файл');
-        const fd = fs.openSync(target, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+        let fd = fs.openSync(target, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
         try {
           verify(fd);
           const size = fs.fstatSync(fd).size;
@@ -215,14 +216,24 @@ function createFsTools(opts = {}) {
           }
           const result = Buffer.from(content.slice(0, offset) + after + content.slice(offset + before.length), 'utf8');
           if (result.length > 1024 * 1024) throw new Error('Результат редактирования превышает 1 МБ');
-          commitFile(target,result,fs.fstatSync(fd),()=>{
+          const original = fs.fstatSync(fd);
+          commitFile(target,result,original,()=>{
             verify(fd);
             const latest = Buffer.alloc(bytes.length);
             if (fs.fstatSync(fd).size !== bytes.length || fs.readSync(fd,latest,0,latest.length,0) !== bytes.length ||
                 !latest.equals(bytes)) throw new Error('Файл изменился после чтения');
+            // Windows can reject replacement while our own read/write handle is open.
+            fs.closeSync(fd);
+            fd = undefined;
+            checkRead(target);
+            checkWrite(target, 'edit');
+            const current = fs.lstatSync(target);
+            if (!current.isFile() || current.nlink !== 1 || current.ino !== original.ino ||
+                current.dev !== original.dev || current.ctimeMs !== original.ctimeMs)
+              throw new Error('Файл изменился перед заменой');
           });
           return { path: target, replacements: 1, bytes: result.length };
-        } finally { fs.closeSync(fd); }
+        } finally { if (fd !== undefined) fs.closeSync(fd); }
       },
     },
     {

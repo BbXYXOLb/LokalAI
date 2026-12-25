@@ -231,3 +231,27 @@ test('failed final replacement leaves original intact and cleans only its own te
     assert.equal(fs.readFileSync(target,'utf8'),'before');
   }
 });
+
+test('edit closes the original before Windows replacement and exclusive creation reports EEXIST', t=>{
+  const fs=require('node:fs'),path=require('node:path');
+  const root=fs.realpathSync.native(fs.mkdtempSync(path.join(require('node:os').tmpdir(),'edit-handle-')));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const target=path.join(root,'item');
+  fs.writeFileSync(target,'before');
+  const tools=require('../core/tools/fs').createFsTools({sandboxRoot:root});
+  const {openSync,closeSync,renameSync}=fs;
+  const handles=new Set();
+  t.mock.method(fs,'openSync',(file,...args)=>{
+    const fd=openSync(file,...args);
+    if (file===target) handles.add(fd);
+    return fd;
+  });
+  t.mock.method(fs,'closeSync',fd=>{handles.delete(fd);return closeSync(fd);});
+  t.mock.method(fs,'renameSync',(src,dest)=>{
+    if (dest===target) assert.equal(handles.size,0);
+    return renameSync(src,dest);
+  });
+  assert.throws(()=>tools.find(t=>t.name==='fs.write').run({path:'item',content:'other'},{createOnly:true}),{code:'EEXIST'});
+  tools.find(t=>t.name==='fs.edit').run({path:'item',before:'before',after:'after'});
+  assert.equal(fs.readFileSync(target,'utf8'),'after');
+});
